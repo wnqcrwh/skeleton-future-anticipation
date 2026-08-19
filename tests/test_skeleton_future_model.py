@@ -9,6 +9,7 @@ from htpn import (
     SkeletonFutureConfig,
     SkeletonFutureLoss,
     TemporalSlice,
+    TubeCropper,
     X3DFeatureEncoder,
     coco17_parts,
     future_3d_onset_target,
@@ -62,6 +63,65 @@ def small_model() -> SkeletonFutureAnticipator:
         scene_encoder=DINOv2Encoder(FakeDINOv2(), patch_size=8),
         tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"num_classes": 0},
+        {"num_joints": 10},
+        {"fps": 0},
+        {"skeleton_dim": 0},
+        {"skeleton_dim": 33, "num_heads": 3},
+        {"num_heads": 0},
+        {"skeleton_layers": 0},
+        {"future_layers": 0},
+        {"mlp_ratio": 0},
+        {"patch_size": 0},
+        {"crop_size": 0},
+        {"dropout": 1.0},
+        {"transition_prior_weight": float("nan")},
+        {"min_pose_confidence": float("nan")},
+        {"crop_fraction": float("nan")},
+        {"slices": ()},
+    ),
+)
+def test_config_rejects_invalid_model_contracts(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        SkeletonFutureConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"transition_weight": -1.0},
+        {"view_weight": float("nan")},
+        {"teacher_fps": 0.0},
+        {"onset_threshold_z": 0.0},
+        {"onset_min_speed": -1.0},
+        {"onset_min_duration": 0.0},
+        {"max_root_gap_seconds": -1.0},
+        {"num_joints": 16},
+    ),
+)
+def test_loss_rejects_invalid_training_contracts(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        SkeletonFutureLoss(**kwargs)
+
+
+def test_public_visual_modules_reject_invalid_shapes_and_sizes() -> None:
+    with pytest.raises(ValueError, match="patch_size"):
+        DINOv2Encoder(FakeDINOv2(), patch_size=0)
+    with pytest.raises(ValueError, match="output_dim"):
+        X3DFeatureEncoder(fake_x3d(), output_dim=0)
+    with pytest.raises(ValueError, match="crop_size"):
+        TubeCropper(crop_size=0, crop_fraction=0.5)
+
+    router = ObjectRouter(visual_dim=2)
+    with pytest.raises(ValueError, match="future_view"):
+        router(torch.ones(1, 1, 2), torch.ones(1, 1, 1, 2), (1, 1))
+    with pytest.raises(ValueError, match="positive"):
+        router(torch.ones(1, 2), torch.ones(1, 1, 1, 2), (0, 1))
 
 
 def past_inputs(model: SkeletonFutureAnticipator, batch: int = 2) -> tuple[torch.Tensor, ...]:
@@ -762,6 +822,24 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             boundary_index=torch.tensor([15.0]),
             search_start_index=torch.tensor([15.0]),
             fps=float("nan"),
+        )
+    with pytest.raises(ValueError, match="boolean"):
+        future_3d_onset_target(
+            pose3d,
+            valid3d.float(),
+            membership,
+            num_steps=15,
+            boundary_index=torch.tensor([15.0]),
+            search_start_index=torch.tensor([15.0]),
+        )
+    with pytest.raises(ValueError, match="COCO-17"):
+        future_3d_onset_target(
+            pose3d[:, :, :12],
+            valid3d[:, :, :12],
+            membership[:, :12],
+            num_steps=15,
+            boundary_index=torch.tensor([15.0]),
+            search_start_index=torch.tensor([15.0]),
         )
 
 
