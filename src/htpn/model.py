@@ -476,6 +476,10 @@ class SkeletonTransitionEncoder(nn.Module):
                 f"Expected at least {self.config.observation_frames} pose frames, "
                 f"received {pose.shape[1]}"
             )
+        model_parameter = self.joint_projection[0].weight
+        if pose.device != model_parameter.device:
+            raise ValueError("pose and skeleton encoder must be on the same device")
+        pose = pose[:, -self.config.observation_frames :].to(dtype=model_parameter.dtype)
         horizon = horizon.reshape(-1).to(device=pose.device, dtype=pose.dtype)
         if horizon.shape[0] != pose.shape[0]:
             raise ValueError("horizon must contain one value per sample")
@@ -699,7 +703,9 @@ class ObjectRouter(nn.Module):
         )
         local_attention = attention * local
         local_attention = local_attention / local_attention.sum(dim=-1, keepdim=True)
-        centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
+        local_centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
+        soft_centers = torch.einsum("ban,nc->bac", attention, coordinates)
+        centers = soft_centers + (local_centers - soft_centers).detach()
         return {"attention": attention, "centers": centers, "confidence": confidence}
 
 
@@ -831,7 +837,13 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video and tracked_pose batch sizes differ")
         if tracked_pose.device != exo_video.device:
             raise ValueError("exo_video and tracked_pose must be on the same device")
-        horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=exo_video.dtype)
+        model_parameter = self.classifier.weight
+        if exo_video.device != model_parameter.device:
+            raise ValueError("model and inputs must be on the same device")
+        model_dtype = model_parameter.dtype
+        exo_video = exo_video.to(dtype=model_dtype)
+        tracked_pose = tracked_pose.to(dtype=model_dtype)
+        horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=model_dtype)
         if horizon.shape[0] != exo_video.shape[0]:
             raise ValueError("horizon must contain one value per sample")
         if not torch.isfinite(horizon).all() or (horizon < 0.5).any():
@@ -866,6 +878,7 @@ class SkeletonFutureAnticipator(nn.Module):
             )
             if (valid_pixels & invalid_values).any():
                 raise ValueError("valid future ego frames must contain RGB in [0, 1]")
+            future_ego_video = future_ego_video.to(dtype=model_dtype)
             safe_future_ego_video = torch.where(
                 valid_pixels, future_ego_video, torch.zeros_like(future_ego_video)
             )

@@ -770,8 +770,38 @@ def test_rejects_all_masked_final_observation_window() -> None:
     frames = model.config.observation_frames
     pose = torch.zeros(1, 2 * frames, 17, 3)
     pose[:, :frames, :, 2] = 1
-    with pytest.raises(ValueError, match="final observation window"):
+    with pytest.raises(ValueError, match="valid skeleton frame"):
         model.skeleton_encoder(pose, torch.ones(1))
+
+
+def test_long_pose_is_cropped_to_the_configured_observation_window() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    older_pose = pose.clone()
+    older_pose[..., :2] *= -1
+    long_pose = torch.cat((older_pose, pose), dim=1)
+    with torch.no_grad():
+        baseline = model(exo, pose, horizon)
+        outputs = model(exo, long_pose, horizon)
+    assert outputs["frame_part_weights"].shape[1] == model.config.observation_frames
+    assert torch.allclose(outputs["body_centers"], baseline["body_centers"])
+    assert torch.allclose(outputs["logits"], baseline["logits"])
+
+
+def test_floating_inputs_are_cast_to_model_dtype() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, future = past_inputs(model, batch=1)
+    future_valid = torch.ones(future.shape[:2], dtype=torch.bool)
+    with torch.no_grad():
+        outputs = model(
+            exo.double(),
+            pose.double(),
+            horizon.double(),
+            future.double(),
+            future_valid,
+        )
+    assert outputs["logits"].dtype == model.classifier.weight.dtype
+    assert outputs["teacher_view"].dtype == model.classifier.weight.dtype
 
 
 def test_object_route_is_identical_in_train_and_eval() -> None:
@@ -800,13 +830,16 @@ def test_object_router_stays_near_one_mode_for_bimodal_attention() -> None:
         router.key_projection.weight.copy_(torch.eye(2))
         router.key_projection.bias.zero_()
     patches = torch.tensor(
-        [[[[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0]]]]
+        [[[[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.99, 0.01]]]],
+        requires_grad=True,
     )
     routed = router(torch.tensor([[1.0, 0.0]]), patches, (1, 5))
     assert torch.allclose(
         routed["attention"][0, 0, [0, 4]], torch.tensor([0.5, 0.5]), atol=1e-3
     )
     assert routed["centers"][0, 0, 0] < -0.7
+    routed["centers"][0, 0, 0].backward()
+    assert patches.grad[0, 0, 4].abs().sum() > 1e-6
 
 
 def test_rejects_short_or_fully_missing_pose() -> None:
