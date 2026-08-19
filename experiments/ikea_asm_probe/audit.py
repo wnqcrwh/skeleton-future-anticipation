@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Audit IKEA ASM segment annotations and temporal-window feasibility."""
 
 from __future__ import annotations
@@ -6,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -13,7 +13,7 @@ def load_segments(path: Path) -> tuple[list[dict], list[str]]:
     data = json.loads(path.read_text())
     database = data.get("database")
     if not isinstance(database, dict):
-        raise ValueError("expected an ActivityNet-style top-level 'database' object")
+        raise TypeError("expected an ActivityNet-style top-level 'database' object")
 
     rows: list[dict] = []
     errors: list[str] = []
@@ -72,7 +72,7 @@ def summarize(rows: list[dict], errors: list[str], observation: int, horizons: l
     usable = {str(horizon): 0 for horizon in horizons}
     for segments in by_video.values():
         segments.sort(key=lambda row: row["start"])
-        for left, right in zip(segments, segments[1:]):
+        for left, right in pairwise(segments):
             if left["label"] != right["label"]:
                 transitions[f"{left['label']} -> {right['label']}"] += 1
         final_frame = max(row["end"] for row in segments)

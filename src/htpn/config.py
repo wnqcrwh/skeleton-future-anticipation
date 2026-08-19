@@ -4,9 +4,7 @@ from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
-class TemporalScale:
-    """A temporal slicing scale expressed in frames."""
-
+class TemporalSlice:
     name: str
     history_frames: int
     slice_frames: int
@@ -22,36 +20,64 @@ class TemporalScale:
         return self.history_frames // self.slice_frames
 
 
-def default_scales(fps: int = 30) -> tuple[TemporalScale, ...]:
-    """Recent, intermediate, and long-term slicing branches.
-
-    At the default 30 FPS, the short branch uses exact 0.2-second slices because
-    0.25 seconds would contain a non-integral 7.5 frames.
-    """
-
-    if fps % 10 or fps % 2:
-        raise ValueError("The default scales require fps to be divisible by ten")
+def default_slices() -> tuple[TemporalSlice, ...]:
     return (
-        TemporalScale("short", fps, fps // 5),
-        TemporalScale("medium", 2 * fps, fps // 2),
-        TemporalScale("long", 4 * fps, fps),
+        TemporalSlice("short", history_frames=8, slice_frames=2),
+        TemporalSlice("medium", history_frames=30, slice_frames=5),
+        TemporalSlice("long", history_frames=60, slice_frames=10),
     )
 
 
-@dataclass
-class HTPNConfig:
-    num_joints: int = 25
-    in_channels: int = 3
-    num_classes: int = 51
-    fps: int = 30
-    dim: int = 128
-    num_heads: int = 4
-    num_layers: int = 3
+@dataclass(frozen=True)
+class SkeletonFutureConfig:
+    num_classes: int = 278
+    num_joints: int = 17
+    pose_channels: int = 3
+    fps: int = 15
+    skeleton_dim: int = 192
+    visual_dim: int = 384
+    video_dim: int = 256
+    num_heads: int = 6
+    skeleton_layers: int = 6
+    future_layers: int = 2
+    future_transition_steps: int = 15
+    transition_prior_weight: float = 0.5
+    min_pose_confidence: float = 0.2
+    root_smoothing_frames: int = 3
+    max_root_gap_frames: int = 3
     mlp_ratio: int = 4
+    scout_frames: int = 4
+    patch_size: int = 14
+    crop_size: int = 112
+    crop_fraction: float = 0.5
     dropout: float = 0.1
-    root_joint: int = 0
-    scales: tuple[TemporalScale, ...] = field(default_factory=default_scales)
+    freeze_scene_encoder: bool = True
+    slices: tuple[TemporalSlice, ...] = field(default_factory=default_slices)
+
+    def __post_init__(self) -> None:
+        if self.pose_channels != 3:
+            raise ValueError("pose_channels must be 3 for normalized x, y, confidence")
+        if self.skeleton_dim % self.num_heads:
+            raise ValueError("skeleton_dim must be divisible by num_heads")
+        if self.scout_frames < 2:
+            raise ValueError("scout_frames must be at least 2 for trajectory routing")
+        if self.future_transition_steps < 2:
+            raise ValueError("future_transition_steps must be at least 2")
+        if self.transition_prior_weight < 0:
+            raise ValueError("transition_prior_weight must be non-negative")
+        if not 0 <= self.min_pose_confidence < 1:
+            raise ValueError("min_pose_confidence must be in [0, 1)")
+        if self.root_smoothing_frames < 1 or self.root_smoothing_frames % 2 == 0:
+            raise ValueError("root_smoothing_frames must be a positive odd number")
+        if self.max_root_gap_frames < 0:
+            raise ValueError("max_root_gap_frames must be non-negative")
+        if not 0 < self.crop_fraction <= 1:
+            raise ValueError("crop_fraction must be in (0, 1]")
 
     @property
     def observation_frames(self) -> int:
-        return max(scale.history_frames for scale in self.scales)
+        return max(spec.history_frames for spec in self.slices)
+
+    @property
+    def num_slice_tokens(self) -> int:
+        return sum(spec.num_slices for spec in self.slices)

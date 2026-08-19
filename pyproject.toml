@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "htpn-action-anticipation"
+name = "skeleton-future-anticipation"
 version = "0.1.0"
-description = "Horizon-conditioned transition-aware part network for skeleton action anticipation"
+description = "Skeleton-driven future-view routing for semantic action anticipation"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -29,4 +29,3 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-

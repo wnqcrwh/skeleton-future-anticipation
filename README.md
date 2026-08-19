@@ -1,59 +1,192 @@
-# HTPN: Horizon-Conditioned Transition-Aware Part Network
+# Skeleton-Driven Future-View Action Anticipation
 
-HTPN predicts a future semantic action label directly from an observed 3D skeleton sequence:
+This repository predicts a future Ego-Exo4D keystep label from causal past input:
 
 \[
-P(a_{t+h}\mid X_{1:t}, h)
+P(a_{t+h}\mid S^{2D}_{1:t}, V^{exo}_{1:t}, h)
 \]
 
-It does **not** generate future poses. The central representation is a grid of temporal slices and
-anatomical body parts. The model learns which part changes first during an action transition and
-selects different evidence for different prediction horizons.
+The deployed student uses only past exo RGB, tracked 2D skeleton, and the prediction horizon.
+Training can additionally use actual future 3D body motion and synchronized future ego RGB as
+privileged teachers.
 
-## Architecture
-
-```text
-Past skeleton [B, T, V, C]
-        |
-Root-relative coordinates + velocity
-        |
-Joint encoder -> anatomical part pooling
-        |
-Multi-scale temporal slicing
-  short: fine recent motion
-  mid:   part activation order
-  long:  action context
-        |
-Inter-slice transition tokens (state, first difference, second difference)
-        |
-Part-time Transformer
-        |
-Horizon-conditioned slice/part selection
-        |
-Future semantic label logits
-```
-
-The default NTU-style setup observes 4 seconds at 30 FPS:
-
-| Scale | History | Slice size | Purpose |
-|---|---:|---:|---|
-| short | 1 s | 0.2 s | local onset cues |
-| medium | 2 s | 0.5 s | part activation order |
-| long | 4 s | 1 s | action history/context |
-
-## Repository layout
+## Model flow
 
 ```text
-src/htpn/config.py      Model and temporal-scale configuration
-src/htpn/parts.py       Skeleton-to-body-part definitions
-src/htpn/model.py       HTPN model
-src/htpn/data.py        Sliding-window dataset for frame-labelled sequences
-src/htpn/losses.py      Classification and transition-boundary losses
-scripts/train.py        Minimal training entry point
-tests/                  Shape, slicing, and training smoke tests
+Deployment preprocessing
+exo RGB -> person detector -> 2D pose -> identity tracking -> [60, 17, 3] skeleton
+
+Past 2D skeleton
+ -> 16 multi-scale slices x (10 fine body parts + 1 root-motion unit) = 176 tokens
+ -> zero-initialized parent/child anatomical message passing
+ -> 6-layer skeleton Transformer
+ -> Future Transition Decoder
+ -> 15 future-time bins x (10 parts + root motion)
+ -> horizon-conditioned dynamic body route [60, 10]
+
+4 past exo scout frames -> frozen DINOv2-S patches
+past skeleton + scene + horizon -> predicted future-view embedding
+predicted future view -> soft object route
+
+past exo RGB -> dynamic body tube + soft object tube -> shared headless X3D-S
+             -> fuse tube, skeleton, future-view, and horizon features
+             -> one of 278 official keystep labels
+
+Training only
+actual future 3D skeleton -> part-wise first-onset and censoring targets
+actual future ego RGB     -> frozen DINOv2 semantic target
 ```
 
-## Quick start
+This is an Ego-Exo4D-derived anticipation protocol, not the official trimmed-clip recognition
+protocol. It reuses the official 278-label vocabulary and train/validation splits while
+constructing half-open causal windows `[s-h-L, s-h)` that end `h` seconds before the target
+keystep. The teacher onset search starts at `s-0.5`, so the minimum-horizon student and teacher
+never consume the same frame.
+
+## Temporal and anatomical representation
+
+The past skeleton covers 4 seconds at 15 FPS. Every joint supplies normalized `x`, `y`, and a
+confidence/validity value; velocity and acceleration are computed inside the model.
+
+| Branch | History / slice | Slices |
+|---|---:|---:|
+| Short | 8 / 2 frames | 4 |
+| Medium | 30 / 5 frames | 6 |
+| Long | 60 / 10 frames | 6 |
+
+The ten non-overlapping parts are head, torso, left/right elbow, left/right wrist, left/right knee,
+and left/right ankle. A directed anatomical tree connects root to torso, torso to proximal parts,
+and elbows/knees to wrists/ankles. Zero-initialized gates let the model learn how strongly parent
+and child messages matter instead of imposing a fixed onset direction.
+
+The person-centric reference is fixed for the whole sample. Use the unweighted bilateral pelvis
+midpoint when it has at least half as many valid frames as the shoulder pair; otherwise use the
+better-covered bilateral shoulder midpoint. Fall back to the unweighted centre of visible joints
+only when neither pair exists. Pose-confidence fluctuations therefore cannot move the reference.
+Missing reference frames are interpolated without switching anchor type. Body scale likewise uses
+one canonical bilateral width for the sample. This prevents a missing hip from becoming a false
+whole-body transition. An additional root-motion stream retains normalized image-plane body
+velocity, acceleration, and scale change that would otherwise disappear under centring.
+Interpolation is bounded to `max_root_gap_frames` (three frames by default); longer or one-sided
+reference gaps mask the affected skeleton frames instead of inventing motion.
+The all-visible-joint centre remains a last-resort local coordinate reference, but it never
+supervises or activates the global root-motion token; root motion requires a bilateral pelvis or
+shoulder anchor. Body crops interpolate only across the same short-gap limit and otherwise fall
+back to the image centre.
+
+The Future Transition Decoder predicts an independent discrete hazard for each body part:
+
+```text
+future_hazard_logits: [B, 15, 11]
+future_onset_probs:   [B, 15, 11]
+future_part_activity: [B, 10]
+future_root_activity: [B]
+```
+
+Hazards are converted to first-onset probabilities with a discrete survival model. The model
+fuses each part's activity and activity-gated expected onset into an order-sensitive transition
+embedding. That embedding conditions both the body router and final action classifier, so two
+futures with the same active parts but opposite start order remain distinguishable. The router
+combines it with past frame features and the horizon to produce:
+
+```text
+frame_part_weights: [B, 60, 10]
+body_route_supported: [B, 60]
+```
+
+These time-varying weights generate the body tube. Expected transition phase remains a learned
+latent target rather than a human-annotated onset label.
+
+## Training-only teachers and loss
+
+For a target action beginning at `s`, the requested future 3D teacher window is
+`[s-1.0, s+1.0]`, independent of the prediction horizon. `[s-1.0, s-0.5)` estimates the motion
+baseline and onset search begins at `s-0.5`, so preparatory motion before the annotated action
+start can be supervised. Horizons shorter than 0.5 seconds are rejected to keep this search
+interval out of the student's observation. The safe observed end is clipped at the target action
+end or available pose data; the remainder is right-censored rather than padded.
+
+The objective is:
+
+```text
+action CE
++ 0.30 * skeleton-only CE
++ 0.20 * future-ego cosine loss
++ 0.10 * part-wise discrete survival NLL
++ 0.05 * pairwise part-order loss
++ 0.05 * anatomical parent-child timing loss
++ 0.02 * body/object route curvature
++ optional body-route entropy (disabled by default)
+```
+
+The transition likelihood begins at the explicit onset-search index and stops at the observed
+onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
+without enough valid 3D context are masked out. After onset search begins, the first invalid bin
+right-censors that part; later valid frames cannot resume supervision across the gap. Source frames
+and onset events share the same frame-to-bin map, so a real event cannot land in an unobserved bin.
+The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
+routing is soft in both training and inference. Its crop centre is a differentiable local centroid
+around the strongest attention mode, preventing two distant peaks from routing to empty space
+between objects.
+
+## Input contract
+
+```python
+outputs = model(
+    exo_video,          # [B, T_video, 3, H, W], RGB in [0, 1]
+    tracked_pose,       # [B, 60, 17, 3], past 2D x/y/confidence
+    horizon,            # [B], seconds before target action
+    future_ego_video,   # optional training-only [B, T_future, 3, H, W]
+    future_ego_valid,   # optional training-only [B, T_future] padding mask
+)
+
+losses = criterion(
+    outputs,
+    action_labels,                 # contiguous official label_id in [0, 277]
+    future_pose3d=future_pose3d,   # training-only [B, T_teacher, 17, 3]
+    future_pose3d_valid=valid3d,   # optional [B, T_teacher, 17]
+    future_pose3d_boundary_index=boundary_index,  # action-start frame in teacher
+    future_pose3d_search_start_index=search_start_index,
+)
+```
+
+Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. The default
+is 30 FPS; velocity thresholds are expressed in normalized body scales per second. Teacher root
+interpolation is independently bounded by `max_root_gap_seconds=0.2`.
+
+`tracked_pose[..., :2]` must be in `[-1, 1]` in the exo frame coordinate system used by
+`grid_sample`. Non-finite coordinates and confidence below `min_pose_confidence` are masked before
+motion computation; finite, confident coordinates outside this range are rejected. Consecutive
+frames must belong to the same target person. A sequence with no valid skeleton frame is rejected
+rather than silently routing to the image centre.
+
+Raw `step_unique_id` values are not class indices. The annotation loader requires the official
+`label_mapping.csv` when processed `label_id` values are absent.
+
+For a clipped 3D teacher window, use `build_teacher_timeline(window, fps=pose_fps)`. Load or pad
+pose on its returned fixed timestamp axis, combine `timeline.valid` with per-joint validity, and
+pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` and
+`timeline.boundary_index` to their corresponding loss arguments; this separates baseline,
+pre-action onset search, and post-boundary motion without stretching a censored suffix. Use
+`timestamp_to_frame` for the same deterministic half-up timestamp mapping used by the audit.
+
+## Backbones and downloads
+
+No import downloads data or weights. Pass already-loaded official backbones:
+
+```python
+from htpn import DINOv2Encoder, SkeletonFutureAnticipator, X3DFeatureEncoder
+
+scene = DINOv2Encoder(already_loaded_dinov2_vits14)
+tubes = X3DFeatureEncoder(already_loaded_headless_x3d_s, output_dim=256)
+model = SkeletonFutureAnticipator(scene_encoder=scene, tube_encoder=tubes)
+```
+
+DINOv2-S is frozen by default; the shared X3D-S remains trainable. Tiny backbones exist only inside
+tests. Dataset download commands are isolated in
+[`download_subset.sh`](experiments/ego_exo4d_probe/download_subset.sh) and default to a dry run.
+
+## Run validation
 
 ```bash
 python3 -m venv .venv
@@ -61,39 +194,27 @@ source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 python3 -m pip install -e . --no-deps
 pytest -q
-python3 scripts/train.py --synthetic --epochs 2
 ```
 
-Tested baseline environment:
+The CPU tests verify pre-action and wrist-to-elbow-to-head onset order, static-noise rejection,
+smoothed global root motion, hierarchy/root gradients, hazard censoring, non-finite confidence,
+masked future-view padding, missing-frame route interpolation, right-censored teacher windows,
+bounded root and crop gaps, rejection of single-joint root supervision, bimodal object routing,
+causal windows, joint-level EgoPose coverage, and official label mapping behavior.
 
-- Python 3.10 or 3.11;
-- PyTorch 2.1–2.x;
-- NumPy 1.24–2.x;
-- CUDA is optional; CPU execution supports tests and smoke training.
+## Repository layout
 
-## Expected dataset format
-
-Training data can be stored as one `.npz` file containing object arrays:
-
-```python
-sequences[i]  # float32 [T_i, V, C]
-labels[i]     # int64   [T_i], semantic label for every frame
+```text
+src/htpn/config.py          dimensions and multi-scale slices
+src/htpn/parts.py           fine COCO-17 anatomical partition
+src/htpn/model.py           skeleton student, transition/view predictors, routers, tubes
+src/htpn/losses.py          future 3D target generator and complete objective
+src/htpn/ego_exo4d.py       label parser, mapping, and causal anticipation windows
+src/htpn/temporal.py        shared missing-frame interpolation
+experiments/ego_exo4d_probe metadata audit and guarded download command
+tests/                      CPU-only causality, order, gradient, and routing tests
 ```
 
-```bash
-python3 scripts/train.py --data path/to/train.npz --num-classes 51
-```
-
-The loader creates samples for every valid observation endpoint and prediction horizon. For a
-horizon of 1 second at 30 FPS, the target is the semantic label 30 frames after the final observed
-frame.
-
-## Research ablations
-
-Recommended ablations isolate the actual contributions:
-
-1. single-scale versus multi-scale slicing;
-2. static part tokens versus transition tokens;
-3. fixed pooling versus horizon-conditioned selection;
-4. no part hierarchy versus anatomical parts;
-5. first-order versus first- and second-order slice differences.
+The remaining real-data work is an EgoPose adapter that maps named joints, missing values, camera
+coordinates, and fixed future boundary windows into the tensor contract above. It should be written
+against actual downloaded annotations rather than guessed from synthetic media.

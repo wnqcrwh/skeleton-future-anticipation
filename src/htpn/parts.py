@@ -7,53 +7,67 @@ import torch
 
 @dataclass(frozen=True)
 class PartDefinition:
-    """A named anatomical body part containing zero-based joint indices."""
-
     name: str
     joints: tuple[int, ...]
 
 
-def ntu25_parts() -> tuple[PartDefinition, ...]:
-    """A non-overlapping six-part split for the 25-joint NTU skeleton.
-
-    The split is intentionally simple and should be replaced when another dataset uses a
-    different joint convention. Every NTU joint appears exactly once.
-    """
+def coco17_parts() -> tuple[PartDefinition, ...]:
+    """Fine parts that can express distal-to-proximal transition order."""
 
     return (
-        PartDefinition("head", (2, 3, 20)),
-        PartDefinition("torso", (0, 1, 4, 8, 12, 16)),
-        PartDefinition("left_arm", (5, 6, 7, 21, 22)),
-        PartDefinition("right_arm", (9, 10, 11, 23, 24)),
-        PartDefinition("left_leg", (13, 14, 15)),
-        PartDefinition("right_leg", (17, 18, 19)),
+        PartDefinition("head", (0, 1, 2, 3, 4)),
+        PartDefinition("torso", (5, 6, 11, 12)),
+        PartDefinition("left_elbow", (7,)),
+        PartDefinition("left_wrist", (9,)),
+        PartDefinition("right_elbow", (8,)),
+        PartDefinition("right_wrist", (10,)),
+        PartDefinition("left_knee", (13,)),
+        PartDefinition("left_ankle", (15,)),
+        PartDefinition("right_knee", (14,)),
+        PartDefinition("right_ankle", (16,)),
     )
 
 
-def validate_parts(parts: tuple[PartDefinition, ...], num_joints: int) -> None:
+def anatomical_edges(
+    parts: tuple[PartDefinition, ...], *, include_root: bool = False
+) -> tuple[tuple[int, int], ...]:
+    """Return directed parent-to-child edges for the available named parts."""
+
+    indices = {part.name: index for index, part in enumerate(parts)}
+    named_edges = (
+        ("torso", "head"),
+        ("torso", "left_elbow"),
+        ("left_elbow", "left_wrist"),
+        ("torso", "right_elbow"),
+        ("right_elbow", "right_wrist"),
+        ("torso", "left_knee"),
+        ("left_knee", "left_ankle"),
+        ("torso", "right_knee"),
+        ("right_knee", "right_ankle"),
+    )
+    edges = tuple(
+        (indices[parent], indices[child])
+        for parent, child in named_edges
+        if parent in indices and child in indices
+    )
+    if include_root and "torso" in indices:
+        edges = ((len(parts), indices["torso"]),) + edges
+    return edges
+
+
+def part_membership_matrix(
+    parts: tuple[PartDefinition, ...], num_joints: int
+) -> torch.Tensor:
+    matrix = torch.zeros(len(parts), num_joints)
     seen: set[int] = set()
-    for part in parts:
+    for part_index, part in enumerate(parts):
         if not part.joints:
             raise ValueError(f"Part {part.name!r} contains no joints")
         for joint in part.joints:
-            if joint < 0 or joint >= num_joints:
-                raise ValueError(f"Joint {joint} in {part.name!r} is outside [0, {num_joints})")
-            if joint in seen:
-                raise ValueError(f"Joint {joint} occurs in more than one part")
+            if joint < 0 or joint >= num_joints or joint in seen:
+                raise ValueError(f"Invalid or repeated joint {joint} in part {part.name!r}")
+            matrix[part_index, joint] = 1
             seen.add(joint)
-    missing = set(range(num_joints)) - seen
-    if missing:
-        raise ValueError(f"Part definition does not cover joints: {sorted(missing)}")
-
-
-def part_pool_matrix(
-    parts: tuple[PartDefinition, ...], num_joints: int, *, dtype: torch.dtype = torch.float32
-) -> torch.Tensor:
-    """Return a mean-pooling matrix with shape [num_parts, num_joints]."""
-
-    validate_parts(parts, num_joints)
-    matrix = torch.zeros(len(parts), num_joints, dtype=dtype)
-    for index, part in enumerate(parts):
-        matrix[index, list(part.joints)] = 1.0 / len(part.joints)
+    if len(seen) != num_joints:
+        raise ValueError("Part definitions must cover every joint exactly once")
     return matrix
-
