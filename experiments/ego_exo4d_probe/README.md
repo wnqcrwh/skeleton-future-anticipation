@@ -15,10 +15,11 @@ produce enough causal anticipation windows. It does not download or decode video
 4. Use synchronized future Aria RGB `[s, s+d]` only as a semantic training-time teacher.
 5. Encode local parts and global root motion with anatomical parent/child message passing and the
    multi-scale skeleton Transformer.
-6. Predict independent local-part/root onset hazards and a future-view embedding conditioned on
-   `h`.
+6. Predict independent local-part/root motion-change onset hazards and a future-view embedding
+   conditioned on `h`; the 3D teacher detects sustained velocity-vector changes, including
+   direction reversals.
 7. Route a dynamic body tube from predicted future parts and a soft object tube from the predicted
-   view, then encode both with one shared X3D-S.
+   view, uniformly sample 16 frames, then encode both with one shared X3D-S.
 8. Predict the official whole keystep label. At inference, remove both future teachers.
 9. Report Top-1/Top-5, class-mean recall, visibility retrieval, and accuracy/FLOPs curves at
    `h={0.5,1,2,4}` seconds.

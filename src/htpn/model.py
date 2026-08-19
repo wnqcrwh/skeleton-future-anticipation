@@ -836,6 +836,8 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video must have shape [B, T, 3, H, W]")
         if exo_video.shape[1] < self.config.scout_frames:
             raise ValueError("exo_video does not contain enough scout frames")
+        if exo_video.shape[1] < self.config.tube_frames:
+            raise ValueError("exo_video does not contain enough tube frames")
         if not exo_video.is_floating_point():
             raise ValueError("exo_video must be floating point RGB in [0, 1]")
         if not torch.isfinite(exo_video).all() or (
@@ -970,8 +972,12 @@ class SkeletonFutureAnticipator(nn.Module):
             predicted_view, scene["patches"], scene["grid_size"]
         )
 
-        body_tube = self.cropper(exo_video, body_centers)
-        object_tube = self.cropper(exo_video, object_route["centers"])
+        tube_indices = torch.linspace(
+            0, exo_video.shape[1] - 1, self.config.tube_frames, device=exo_video.device
+        ).round().long()
+        tube_video = exo_video.index_select(1, tube_indices)
+        body_tube = self.cropper(tube_video, body_centers)
+        object_tube = self.cropper(tube_video, object_route["centers"])
         tubes = torch.stack((body_tube, object_tube), dim=1)
         batch = exo_video.shape[0]
         tube_features = self.tube_encoder(tubes.flatten(0, 1)).reshape(batch, 2, -1)

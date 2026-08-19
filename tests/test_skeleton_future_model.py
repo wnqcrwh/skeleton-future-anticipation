@@ -51,6 +51,7 @@ def small_model() -> SkeletonFutureAnticipator:
         future_layers=1,
         future_transition_steps=6,
         scout_frames=2,
+        tube_frames=4,
         crop_size=16,
         dropout=0.0,
         slices=(
@@ -89,6 +90,7 @@ def loss_without_pose_teacher(**kwargs: float) -> SkeletonFutureLoss:
         {"future_layers": 0},
         {"mlp_ratio": 0},
         {"crop_size": 0},
+        {"tube_frames": 1},
         {"dropout": 1.0},
         {"transition_prior_weight": float("nan")},
         {"min_pose_confidence": float("nan")},
@@ -273,6 +275,38 @@ def test_future_3d_teacher_rejects_static_noise_and_detects_root_motion() -> Non
     )
     assert not events[0, :-1].any()
     assert events[0, -1]
+
+
+def test_future_3d_teacher_detects_direction_change_not_constant_motion() -> None:
+    membership = part_membership_matrix(coco17_parts(), 17)
+    continuing = torch.zeros(1, 46, 17, 3)
+    continuing[:, :, 5, 0], continuing[:, :, 6, 0] = -0.5, 0.5
+    continuing[:, :, 11, 0], continuing[:, :, 12, 0] = -0.3, 0.3
+    for frame in range(46):
+        continuing[:, frame, 10, 0] = 0.03 * frame
+    reversing = continuing.clone()
+    for frame in range(18, 46):
+        reversing[:, frame, 10, 0] = 0.03 * 18 - 0.03 * (frame - 18)
+
+    _, continuing_events, _, continuing_supervised = future_3d_onset_target(
+        continuing,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    _, reversing_events, _, reversing_supervised = future_3d_onset_target(
+        reversing,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    right_wrist = 5
+    assert continuing_supervised[0, right_wrist]
+    assert reversing_supervised[0, right_wrist]
+    assert not continuing_events[0, right_wrist]
+    assert reversing_events[0, right_wrist]
 
 
 def test_transition_order_changes_routing_and_action_logits() -> None:
@@ -832,6 +866,10 @@ def test_training_forward_loss_and_backward() -> None:
     assert losses["transition"] > 0
     assert losses["order"] > 0
     assert losses["hierarchy"] > 0
+    assert losses["view_supervised_samples"] == 2
+    assert losses["transition_supervised_parts"] > 0
+    assert losses["order_supervised_pairs"] > 0
+    assert losses["hierarchy_supervised_edges"] > 0
     assert model.skeleton_encoder.joint_projection[0].weight.grad is not None
     assert model.skeleton_encoder.root_projection[0].weight.grad is not None
     assert model.skeleton_encoder.hierarchy_parent_gate.grad is not None
@@ -842,6 +880,22 @@ def test_training_forward_loss_and_backward() -> None:
     assert model.tube_encoder.backbone[0].weight.grad is not None
     assert model.classifier.weight.grad is not None
     assert all(parameter.grad is None for parameter in model.scene_encoder.parameters())
+
+
+def test_tube_encoder_receives_fixed_frame_count() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    captured: list[torch.Size] = []
+    hook = model.tube_encoder.register_forward_pre_hook(
+        lambda _module, inputs: captured.append(inputs[0].shape)
+    )
+    with torch.no_grad():
+        model(exo, pose, horizon)
+    hook.remove()
+    assert captured == [torch.Size((2, 3, model.config.tube_frames, 16, 16))]
+
+    with pytest.raises(ValueError, match="tube frames"):
+        model(exo[:, : model.config.tube_frames - 1], pose, horizon)
 
 
 def test_batch_one_view_teacher_has_gradient() -> None:
@@ -901,6 +955,8 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     assert original["teacher_view_valid"].tolist() == [True, False]
     losses = loss_without_pose_teacher()(original, torch.tensor([1, 2]))
     assert torch.isfinite(losses["loss"])
+    assert losses["view_supervised_samples"] == 1
+    assert losses["transition_supervised_parts"] == 0
 
     without_teacher = model(exo, pose2d, horizon)
     no_view_losses = loss_without_pose_teacher(view_weight=0)(

@@ -28,12 +28,12 @@ Past 2D skeleton
 past skeleton + scene + horizon -> predicted future-view embedding
 predicted future view -> soft object route
 
-past exo RGB -> dynamic body tube + soft object tube -> shared headless X3D-S
+past exo RGB -> dynamic body tube + soft object tube -> 16-frame shared headless X3D-S
              -> fuse tube, skeleton, and horizon features
              -> one of 278 official keystep labels
 
 Training only
-actual future 3D skeleton -> part-wise first-onset and censoring targets
+actual future 3D skeleton -> part-wise first motion-change onset and censoring targets
 actual future ego RGB     -> frozen DINOv2 semantic target
 ```
 
@@ -74,7 +74,7 @@ supervises or activates the global root-motion token; root motion requires a bil
 shoulder anchor. Body crops interpolate only across the same short-gap limit and otherwise fall
 back to the image centre.
 
-The Future Transition Decoder predicts an independent discrete hazard for each body part:
+The Future Transition Decoder predicts an independent motion-change hazard for each body part:
 
 ```text
 future_hazard_logits: [B, 15, 11]
@@ -120,7 +120,13 @@ action CE
 + 0.02 * body/object route curvature
 ```
 
-The transition likelihood begins at the explicit onset-search index and stops at the observed
+The loss also returns `view_supervised_samples`, `transition_supervised_parts`,
+`order_supervised_pairs`, and `hierarchy_supervised_edges`. Log these counts during training and
+fail an experiment at the epoch level if privileged supervision coverage is unexpectedly zero.
+
+The 3D teacher compares each part's velocity vector with its robust baseline velocity, so both
+speed changes and direction changes can trigger an onset while unchanged continuous motion does
+not. The transition likelihood begins at the explicit onset-search index and stops at the observed
 onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
 without enough valid 3D context are masked out. After onset search begins, the first missing
 source-frame interval right-censors that part; later valid frames cannot resume supervision across
@@ -161,7 +167,8 @@ losses = criterion(
 ```
 
 Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. The default
-is 30 FPS; velocity thresholds are expressed in normalized body scales per second. Teacher root
+is 30 FPS; minimum velocity-change thresholds are expressed in normalized body scales per second.
+Teacher root
 interpolation is independently bounded by `max_root_gap_seconds=0.2`. Enabled privileged losses
 require their corresponding teacher tensors; forgetting a teacher raises an error instead of
 silently training a weaker baseline. To train an explicit ablation without a teacher, set that
@@ -174,7 +181,8 @@ frames must belong to the same target person. A sequence with no valid skeleton 
 rather than silently routing to the image centre. If more than 60 pose frames are supplied, only
 the most recent configured observation window is used; `exo_video` must cover that same time
 interval even when RGB is temporally subsampled. Floating inputs are cast to the model parameter
-dtype after range and finiteness validation.
+dtype after range and finiteness validation. `exo_video` must contain at least `tube_frames`
+(16 by default); the model uniformly selects exactly that many frames for both routed X3D tubes.
 
 Raw `step_unique_id` values are not class indices. The annotation loader requires the official
 `label_mapping.csv` when processed `label_id` values are absent.

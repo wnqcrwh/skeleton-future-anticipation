@@ -155,13 +155,12 @@ def future_3d_onset_target(
     velocity[:, 1:] = (normalized[:, 1:] - normalized[:, :-1]) * fps
     velocity_valid = torch.zeros_like(valid)
     velocity_valid[:, 1:] = valid[:, 1:] & valid[:, :-1]
-    joint_speed = torch.where(velocity_valid, velocity.norm(dim=-1), 0)
     weights = membership[None, None].to(
         device=pose3d.device, dtype=pose3d.dtype
     ) * velocity_valid[:, :, None]
     denominator = weights.sum(dim=-1)
-    part_speed = torch.einsum("btpv,btv->btp", weights, joint_speed)
-    part_speed = part_speed / denominator.clamp_min(1)
+    part_velocity = torch.einsum("btpv,btvc->btpc", weights, velocity)
+    part_velocity = part_velocity / denominator.clamp_min(1)[..., None]
     part_valid = denominator > 0
 
     root_velocity = torch.zeros_like(root_normalized)
@@ -172,8 +171,7 @@ def future_3d_onset_target(
     root_velocity_valid[:, 1:] = (
         root_frame_valid[:, 1:] & root_frame_valid[:, :-1]
     )
-    root_speed = torch.where(root_velocity_valid, root_velocity.norm(dim=-1), 0)
-    motion_speed = torch.cat((part_speed, root_speed[..., None]), dim=-1)
+    motion_velocity = torch.cat((part_velocity, root_velocity[:, :, None]), dim=2)
     motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
 
     batch, source_steps = pose3d.shape[:2]
@@ -230,15 +228,20 @@ def future_3d_onset_target(
             ):
                 continue
             supervision_valid[sample, part] = True
-            baseline = motion_speed[sample, baseline_valid, part]
-            median = torch.quantile(baseline, 0.5)
-            mad = torch.quantile((baseline - median).abs(), 0.5)
+            baseline_velocity = motion_velocity[sample, baseline_valid, part]
+            baseline_center = torch.quantile(baseline_velocity, 0.5, dim=0)
+            velocity_change = (
+                motion_velocity[sample, :, part] - baseline_center
+            ).norm(dim=-1)
+            baseline_change = velocity_change[baseline_valid]
+            median = torch.quantile(baseline_change, 0.5)
+            mad = torch.quantile((baseline_change - median).abs(), 0.5)
             threshold = torch.maximum(
                 median + threshold_z * 1.4826 * mad,
                 torch.as_tensor(min_motion_speed, device=pose3d.device),
             )
             active = (
-                (motion_speed[sample, :, part] > threshold)
+                (velocity_change > threshold)
                 & motion_valid[sample, :, part]
             )
             if active.numel() < sustained_frames:
@@ -356,6 +359,9 @@ class SkeletonFutureLoss(nn.Module):
         final = F.cross_entropy(outputs["logits"], targets, label_smoothing=0.1)
         skeleton = F.cross_entropy(outputs["skeleton_logits"], targets, label_smoothing=0.1)
         view = outputs["predicted_view"].sum() * 0
+        view_supervised_samples = torch.zeros(
+            (), device=outputs["logits"].device, dtype=torch.long
+        )
         if self.view_weight > 0:
             view_per_sample = 1 - F.cosine_similarity(
                 outputs["predicted_view"], outputs["teacher_view"], dim=-1
@@ -363,6 +369,7 @@ class SkeletonFutureLoss(nn.Module):
             teacher_view_valid = outputs.get(
                 "teacher_view_valid", torch.ones_like(view_per_sample, dtype=torch.bool)
             ).to(device=view_per_sample.device, dtype=torch.bool)
+            view_supervised_samples = teacher_view_valid.sum()
             view = (view_per_sample * teacher_view_valid).sum()
             view = view / teacher_view_valid.sum().clamp_min(1)
 
@@ -420,6 +427,11 @@ class SkeletonFutureLoss(nn.Module):
         transition = zero
         order = zero
         hierarchy = zero
+        transition_supervised_parts = torch.zeros(
+            (), device=hazard_logits.device, dtype=torch.long
+        )
+        order_supervised_pairs = transition_supervised_parts.clone()
+        hierarchy_supervised_edges = transition_supervised_parts.clone()
         if future_pose3d is not None and any(weight > 0 for weight in pose_teacher_weights):
             with torch.no_grad():
                 onset_bins, event_observed, time_valid, supervision_valid = (
@@ -440,6 +452,7 @@ class SkeletonFutureLoss(nn.Module):
             event_observed = event_observed.to(hazard_logits.device)
             time_valid = time_valid.to(hazard_logits.device)
             supervision_valid = supervision_valid.to(hazard_logits.device)
+            transition_supervised_parts = supervision_valid.sum()
             event_targets = torch.zeros_like(hazard_logits)
             event_targets.scatter_(
                 1,
@@ -475,6 +488,9 @@ class SkeletonFutureLoss(nn.Module):
                     dtype=hazard_logits.dtype,
                 )[None]
             )
+            order_supervised_pairs = torch.triu(
+                pair_weight.to(torch.bool), diagonal=1
+            ).sum()
             order_error = F.smooth_l1_loss(
                 student_order, teacher_order, reduction="none"
             )
@@ -483,6 +499,7 @@ class SkeletonFutureLoss(nn.Module):
             if self.hierarchy_edges.numel():
                 parent, child = self.hierarchy_edges.unbind(dim=1)
                 edge_valid = event_observed[:, parent] & event_observed[:, child]
+                hierarchy_supervised_edges = edge_valid.sum()
                 student_delta = student_time[:, child] - student_time[:, parent]
                 teacher_delta = teacher_time[:, child] - teacher_time[:, parent]
                 edge_error = F.smooth_l1_loss(
@@ -509,4 +526,8 @@ class SkeletonFutureLoss(nn.Module):
             "order": order,
             "hierarchy": hierarchy,
             "smoothness": smoothness,
+            "view_supervised_samples": view_supervised_samples,
+            "transition_supervised_parts": transition_supervised_parts,
+            "order_supervised_pairs": order_supervised_pairs,
+            "hierarchy_supervised_edges": hierarchy_supervised_edges,
         }
