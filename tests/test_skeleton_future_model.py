@@ -459,6 +459,29 @@ def test_sparse_teacher_event_bin_remains_valid() -> None:
     assert time_valid[0, onset[0, 5], 5]
 
 
+def test_empty_quantization_bins_do_not_censor_low_rate_teacher() -> None:
+    pose = torch.zeros(1, 20, 17, 3)
+    pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+    pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+    for frame in range(12, 20):
+        pose[:, frame, 10, 0] = 0.1 * (frame - 11)
+    membership = part_membership_matrix(coco17_parts(), 17)
+    onset, events, time_valid, supervised = future_3d_onset_target(
+        pose,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([10.0]),
+        fps=10.0,
+        min_duration_seconds=0.1,
+    )
+    right_wrist = 5
+    assert supervised[0, right_wrist] and events[0, right_wrist]
+    assert time_valid[0, -1, right_wrist]
+    assert not time_valid[0, :, right_wrist].all()
+    assert time_valid[0, onset[0, right_wrist], right_wrist]
+
+
 def test_missing_3d_teacher_sample_is_masked_without_breaking_batch() -> None:
     pose, valid = future_pose(batch=2)
     valid[1] = False
@@ -630,10 +653,18 @@ def test_route_curvature_is_sampling_rate_invariant() -> None:
         "future_hazard_logits": torch.zeros(1, 3, 11),
     }
     losses = SkeletonFutureLoss()(outputs, torch.tensor([1]))
-    assert torch.allclose(losses["smoothness"], torch.tensor(8.0), atol=1e-4)
+    assert torch.allclose(
+        losses["smoothness"], torch.tensor(8 / 81), atol=2e-4
+    )
 
 
-def test_loss_rejects_parts_that_do_not_match_the_model() -> None:
+def test_model_and_loss_share_fixed_parts() -> None:
+    model = small_model()
+    criterion = SkeletonFutureLoss()
+    assert torch.equal(model.skeleton_encoder.membership, criterion.membership)
+
+
+def test_loss_rejects_wrong_hazard_part_count() -> None:
     outputs = {
         "logits": torch.zeros(1, 3),
         "skeleton_logits": torch.zeros(1, 3),

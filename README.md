@@ -120,11 +120,14 @@ action CE
 
 The transition likelihood begins at the explicit onset-search index and stops at the observed
 onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
-without enough valid 3D context are masked out. After onset search begins, the first invalid bin
-right-censors that part; later valid frames cannot resume supervision across the gap. Source frames
-and onset events share the same frame-to-bin map over `[s-0.5, s+1.0]`, so baseline-only bins are
-not predicted and a real event cannot land in an unobserved bin. Body and object route curvature
-is normalized to a common unit-duration time axis before the two sampling rates are combined.
+without enough valid 3D context are masked out. After onset search begins, the first missing
+source-frame interval right-censors that part; later valid frames cannot resume supervision across
+the gap. Source frames and onset events share the same frame-to-bin map over `[s-0.5, s+1.0]`, so
+baseline-only bins are
+not predicted and a real event cannot land in an unobserved bin. Right-censoring is determined on
+the source-frame axis, so an empty bin caused only by temporal quantization is not mistaken for
+missing pose. Body and object routes are resampled to the same temporal grid before their curvature
+is combined.
 The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
 routing uses the local centroid around the strongest mode in the forward pass, preventing two
 distant peaks from routing to empty space between objects. A straight-through global soft centroid
@@ -172,9 +175,8 @@ pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` to 
 before it estimate the noise baseline, while the fixed requested suffix maps to all hazard bins
 without stretching a censored suffix. `timeline.boundary_index` remains available for reporting
 pre/post-action phase metrics but is not an additional training label. Use `timestamp_to_frame`
-for the same deterministic half-up timestamp mapping used by the audit. If custom anatomical parts
-are used, pass the same tuple to both `SkeletonFutureAnticipator(parts=...)` and
-`SkeletonFutureLoss(parts=...)`; the loss rejects a mismatched hazard-head size.
+for the same deterministic half-up timestamp mapping used by the audit. The model and loss both use
+the fixed COCO-17 part hierarchy defined in `parts.py`.
 
 ## Backbones and downloads
 

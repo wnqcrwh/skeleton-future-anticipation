@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membership_matrix
+from .parts import anatomical_edges, coco17_parts, part_membership_matrix
 from .temporal import bounded_interpolation_valid, interpolate_missing
 
 
@@ -197,7 +197,12 @@ def future_3d_onset_target(
         / (source_steps - 1 - search_start_frames)[:, None]
     ).round().long()
     searchable = source_time >= search_start_frames[:, None]
-    binned_motion_valid = motion_valid & searchable[:, :, None]
+    source_time_valid = motion_valid & searchable[:, :, None]
+    started = source_time_valid.long().cumsum(dim=1) > 0
+    censored = (
+        (~motion_valid) & searchable[:, :, None] & started
+    ).long().cumsum(dim=1) > 0
+    source_time_valid &= ~censored
     time_valid_counts = torch.zeros(
         batch,
         num_steps,
@@ -208,12 +213,9 @@ def future_3d_onset_target(
     time_valid_counts.scatter_add_(
         1,
         source_bins[:, :, None].expand_as(motion_valid),
-        binned_motion_valid.long(),
+        source_time_valid.long(),
     )
     time_valid = time_valid_counts > 0
-    started = time_valid.long().cumsum(dim=1) > 0
-    censored = ((~time_valid) & started).long().cumsum(dim=1) > 0
-    time_valid &= ~censored
 
     onset_bins = torch.zeros(
         batch, membership.shape[0] + 1, device=pose3d.device, dtype=torch.long
@@ -226,10 +228,12 @@ def future_3d_onset_target(
         search_start = int(search_start_frames[sample].item())
         for part in range(membership.shape[0] + 1):
             baseline_valid = torch.where(motion_valid[sample, :search_start, part])[0]
-            searchable = torch.where(motion_valid[sample, search_start:, part])[0]
+            searchable_frames = torch.where(
+                source_time_valid[sample, search_start:, part]
+            )[0]
             if (
                 baseline_valid.numel() < minimum_baseline
-                or not searchable.numel()
+                or not searchable_frames.numel()
                 or not time_valid[sample, :, part].any()
             ):
                 continue
@@ -249,7 +253,11 @@ def future_3d_onset_target(
                 continue
             sustained = active.unfold(0, sustained_frames, 1).all(dim=-1)
             candidate_time = torch.arange(sustained.shape[0], device=pose3d.device)
-            candidates = torch.where(sustained & (candidate_time >= search_start))[0]
+            candidates = torch.where(
+                sustained
+                & (candidate_time >= search_start)
+                & source_time_valid[sample, : sustained.shape[0], part]
+            )[0]
             if candidates.numel():
                 event_bin = source_bins[sample, candidates[0]]
                 if time_valid[sample, event_bin, part]:
@@ -279,7 +287,6 @@ class SkeletonFutureLoss(nn.Module):
         onset_min_speed: float = 0.05,
         onset_min_duration: float = 0.1,
         max_root_gap_seconds: float = 0.2,
-        parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
         loss_weights = (
@@ -316,7 +323,7 @@ class SkeletonFutureLoss(nn.Module):
         self.onset_min_speed = onset_min_speed
         self.onset_min_duration = onset_min_duration
         self.max_root_gap_seconds = max_root_gap_seconds
-        selected_parts = parts or coco17_parts()
+        selected_parts = coco17_parts()
         self.register_buffer(
             "membership",
             part_membership_matrix(selected_parts, 17),
@@ -353,24 +360,48 @@ class SkeletonFutureLoss(nn.Module):
             view = view / teacher_view_valid.sum().clamp_min(1)
 
         body_centers = outputs["body_centers"]
-        body_valid = outputs["body_route_valid"]
-        body_curve = body_centers[:, 2:] - 2 * body_centers[:, 1:-1] + body_centers[:, :-2]
-        body_curve = body_curve * max(body_centers.shape[1] - 1, 1) ** 2
-        body_curve_valid = body_valid[:, 2:] & body_valid[:, 1:-1] & body_valid[:, :-2]
-        body_smooth = (body_curve.square().sum(dim=-1) * body_curve_valid).sum()
-        body_smooth = body_smooth / body_curve_valid.sum().clamp_min(1)
         object_centers = outputs["object_centers"]
-        if object_centers.shape[1] >= 3:
+        smooth_steps = min(body_centers.shape[1], object_centers.shape[1])
+        smoothness = (body_centers.sum() + object_centers.sum()) * 0
+        if smooth_steps >= 3:
+            body_centers = F.interpolate(
+                body_centers.transpose(1, 2),
+                size=smooth_steps,
+                mode="linear",
+                align_corners=True,
+            ).transpose(1, 2)
+            object_centers = F.interpolate(
+                object_centers.transpose(1, 2),
+                size=smooth_steps,
+                mode="linear",
+                align_corners=True,
+            ).transpose(1, 2)
+            body_valid = outputs.get(
+                "body_route_supported", outputs["body_route_valid"]
+            )
+            body_valid = F.interpolate(
+                body_valid[:, None].to(body_centers.dtype),
+                size=smooth_steps,
+                mode="linear",
+                align_corners=True,
+            )[:, 0] > 1 - 1e-6
+            body_curve = (
+                body_centers[:, 2:]
+                - 2 * body_centers[:, 1:-1]
+                + body_centers[:, :-2]
+            )
+            body_curve_valid = (
+                body_valid[:, 2:] & body_valid[:, 1:-1] & body_valid[:, :-2]
+            )
+            body_smooth = (body_curve.square().sum(dim=-1) * body_curve_valid).sum()
+            body_smooth = body_smooth / body_curve_valid.sum().clamp_min(1)
             object_curve = (
                 object_centers[:, 2:]
                 - 2 * object_centers[:, 1:-1]
                 + object_centers[:, :-2]
             )
-            object_curve = object_curve * (object_centers.shape[1] - 1) ** 2
             object_smooth = object_curve.square().sum(dim=-1).mean()
-        else:
-            object_smooth = object_centers.sum() * 0
-        smoothness = body_smooth + object_smooth
+            smoothness = body_smooth + object_smooth
 
         hazard_logits = outputs["future_hazard_logits"]
         expected_parts = self.membership.shape[0] + 1

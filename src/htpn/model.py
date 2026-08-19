@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import SkeletonFutureConfig, TemporalSlice
-from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membership_matrix
+from .parts import anatomical_edges, coco17_parts, part_membership_matrix
 from .temporal import bounded_interpolation_valid, interpolate_missing
 
 
@@ -90,14 +90,10 @@ class X3DFeatureEncoder(nn.Module):
 class SkeletonTransitionEncoder(nn.Module):
     """Encode causal past 2D part motion without inventing onset labels."""
 
-    def __init__(
-        self,
-        config: SkeletonFutureConfig,
-        parts: tuple[PartDefinition, ...] | None = None,
-    ) -> None:
+    def __init__(self, config: SkeletonFutureConfig) -> None:
         super().__init__()
         self.config = config
-        self.parts = parts or coco17_parts()
+        self.parts = coco17_parts()
         self.num_parts = len(self.parts)
         self.register_buffer(
             "membership",
@@ -766,13 +762,12 @@ class SkeletonFutureAnticipator(nn.Module):
         *,
         scene_encoder: nn.Module,
         tube_encoder: nn.Module,
-        parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
         self.config = config or SkeletonFutureConfig()
         self.scene_encoder = scene_encoder
         self.tube_encoder = tube_encoder
-        self.skeleton_encoder = SkeletonTransitionEncoder(self.config, parts)
+        self.skeleton_encoder = SkeletonTransitionEncoder(self.config)
         self.future_transition = FutureTransitionPredictor(
             self.config, self.skeleton_encoder.num_parts + 1
         )
