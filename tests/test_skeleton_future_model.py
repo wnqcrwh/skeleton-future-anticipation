@@ -191,10 +191,10 @@ def test_future_3d_teacher_recovers_first_part_onsets() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([15.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert time_valid.any()
+    assert time_valid[0, :, 5].all()
     assert supervised[0, [0, 4, 5]].all()
     assert observed[0, [0, 4, 5]].all()
     head, right_elbow, right_wrist = onset[0, 0], onset[0, 4], onset[0, 5]
@@ -206,7 +206,6 @@ def test_future_3d_teacher_recovers_first_part_onsets() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([15.0]),
         search_start_index=torch.tensor([15.0]),
     )[0]
     assert later_peak_onset[0, 5] == right_wrist
@@ -224,12 +223,12 @@ def test_future_3d_teacher_finds_pre_action_onset_after_baseline() -> None:
         None,
         membership,
         num_steps=46,
-        boundary_index=torch.tensor([15.0]),
         search_start_index=torch.tensor([8.0]),
     )
     assert observed[0, 5]
-    assert 9 <= onset[0, 5] <= 10  # symmetric 3-frame smoothing may shift one frame
-    assert onset[0, 5] < 15
+    action_boundary_bin = round((15 - 8) * 45 / (45 - 8))
+    assert 1 <= onset[0, 5] <= 2  # symmetric 3-frame smoothing may shift one frame
+    assert onset[0, 5] < action_boundary_bin
 
 
 def test_future_3d_teacher_rejects_static_noise_and_detects_root_motion() -> None:
@@ -245,7 +244,6 @@ def test_future_3d_teacher_rejects_static_noise_and_detects_root_motion() -> Non
         None,
         membership,
         num_steps=15,
-        boundary_index=torch.full((32,), 15.0),
         search_start_index=torch.full((32,), 15.0),
     )
     false_event_rate = (noisy_events & supervised).sum() / supervised.sum()
@@ -259,7 +257,6 @@ def test_future_3d_teacher_rejects_static_noise_and_detects_root_motion() -> Non
         None,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([15.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert not events[0, :-1].any()
@@ -327,7 +324,6 @@ def test_fixed_pelvis_track_rejects_anchor_switch_motion() -> None:
         valid3d,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([30.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert not events.any()
@@ -355,7 +351,6 @@ def test_reference_uses_better_covered_bilateral_anchor() -> None:
         valid3d,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([15.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert supervised[0, 5]
@@ -417,15 +412,13 @@ def test_long_teacher_root_gap_censors_later_motion() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([30.0]),
         search_start_index=torch.tensor([15.0]),
         max_root_gap_seconds=0.1,
     )
     right_wrist = 5
     assert supervised[0, right_wrist]
     assert not events[0, right_wrist]
-    search_bin = round(15 * 14 / 60)
-    first_gap = torch.where(~time_valid[0, search_bin:, right_wrist])[0][0] + search_bin
+    first_gap = torch.where(~time_valid[0, :, right_wrist])[0][0]
     assert not time_valid[0, first_gap:, right_wrist].any()
 
 
@@ -440,7 +433,6 @@ def test_single_joint_cannot_supervise_global_root_motion() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([30.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert not supervised.any()
@@ -461,7 +453,6 @@ def test_sparse_teacher_event_bin_remains_valid() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([30.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert events[0, 5]
@@ -477,7 +468,6 @@ def test_missing_3d_teacher_sample_is_masked_without_breaking_batch() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.full((2,), 15.0),
         search_start_index=torch.full((2,), 15.0),
     )
     assert events[0].any()
@@ -500,14 +490,11 @@ def test_pose_gap_right_censors_instead_of_resuming_supervision() -> None:
         valid,
         membership,
         num_steps=15,
-        boundary_index=torch.tensor([30.0]),
         search_start_index=torch.tensor([15.0]),
     )
     assert supervised[0, 5]
     assert not events[0, 5]
-    search_bin = round(15 * 14 / 60)
-    assert not time_valid[0, :search_bin, 5].any()
-    first_gap = torch.where(~time_valid[0, search_bin:, 5])[0][0] + search_bin
+    first_gap = torch.where(~time_valid[0, :, 5])[0][0]
     assert not time_valid[0, first_gap:, 5].any()
 
 
@@ -622,11 +609,42 @@ def test_route_curvature_does_not_penalize_constant_velocity() -> None:
         "body_centers": body_centers,
         "body_route_valid": torch.ones(1, 4, dtype=torch.bool),
         "object_centers": object_centers,
-        "frame_part_weights": torch.full((1, 4, 10), 0.1),
         "future_hazard_logits": torch.zeros(1, 3, 11),
     }
     losses = SkeletonFutureLoss()(outputs, torch.tensor([1]))
     assert torch.allclose(losses["smoothness"], torch.tensor(0.0))
+
+
+def test_route_curvature_is_sampling_rate_invariant() -> None:
+    def quadratic(steps: int) -> torch.Tensor:
+        time = torch.linspace(0, 1, steps)
+        return torch.stack((time.square(), torch.zeros_like(time)), dim=-1)[None]
+
+    outputs = {
+        "logits": torch.zeros(1, 3),
+        "skeleton_logits": torch.zeros(1, 3),
+        "predicted_view": torch.ones(1, 4),
+        "body_centers": quadratic(60),
+        "body_route_valid": torch.ones(1, 60, dtype=torch.bool),
+        "object_centers": quadratic(4),
+        "future_hazard_logits": torch.zeros(1, 3, 11),
+    }
+    losses = SkeletonFutureLoss()(outputs, torch.tensor([1]))
+    assert torch.allclose(losses["smoothness"], torch.tensor(8.0), atol=1e-4)
+
+
+def test_loss_rejects_parts_that_do_not_match_the_model() -> None:
+    outputs = {
+        "logits": torch.zeros(1, 3),
+        "skeleton_logits": torch.zeros(1, 3),
+        "predicted_view": torch.ones(1, 4),
+        "body_centers": torch.zeros(1, 3, 2),
+        "body_route_valid": torch.ones(1, 3, dtype=torch.bool),
+        "object_centers": torch.zeros(1, 3, 2),
+        "future_hazard_logits": torch.zeros(1, 3, 10),
+    }
+    with pytest.raises(ValueError, match="loss parts"):
+        SkeletonFutureLoss()(outputs, torch.tensor([1]))
 
 
 def test_training_forward_loss_and_backward() -> None:
@@ -661,7 +679,6 @@ def test_training_forward_loss_and_backward() -> None:
         torch.tensor([1, 4]),
         future_pose3d=pose3d,
         future_pose3d_valid=valid3d,
-        future_pose3d_boundary_index=torch.full((2,), 15.0),
         future_pose3d_search_start_index=torch.full((2,), 15.0),
     )
     losses["loss"].backward()
@@ -691,7 +708,6 @@ def test_batch_one_view_teacher_has_gradient() -> None:
         torch.tensor([1]),
         future_pose3d=pose3d,
         future_pose3d_valid=valid3d,
-        future_pose3d_boundary_index=torch.tensor([15.0]),
         future_pose3d_search_start_index=torch.tensor([15.0]),
     )
     losses["loss"].backward()
@@ -728,6 +744,26 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     invalid_valid_frame[0, 0] = float("nan")
     with pytest.raises(ValueError, match="valid future ego"):
         model(exo, pose2d, horizon, invalid_valid_frame, valid)
+
+
+def test_training_only_teacher_cannot_change_student_logits() -> None:
+    torch.manual_seed(13)
+    model = small_model().eval()
+    exo, pose, horizon, future = past_inputs(model, batch=1)
+    with torch.no_grad():
+        first = model(exo, pose, horizon, future)
+        second = model(exo, pose, horizon, 1 - future)
+    assert torch.equal(first["logits"], second["logits"])
+
+
+def test_horizon_changes_the_student_prediction() -> None:
+    torch.manual_seed(17)
+    model = small_model().eval()
+    exo, pose, _, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        near = model(exo, pose, torch.tensor([0.5]))
+        far = model(exo, pose, torch.tensor([2.0]))
+    assert not torch.allclose(near["logits"], far["logits"])
 
 
 def test_root_smoothing_reduces_stationary_tracking_jitter() -> None:
@@ -813,7 +849,6 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             valid3d,
             membership,
             num_steps=15,
-            boundary_index=torch.tensor([15.0]),
             search_start_index=torch.tensor([15.0]),
             fps=float("nan"),
         )
@@ -823,7 +858,6 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             valid3d.float(),
             membership,
             num_steps=15,
-            boundary_index=torch.tensor([15.0]),
             search_start_index=torch.tensor([15.0]),
         )
     with pytest.raises(ValueError, match="COCO-17"):
@@ -832,8 +866,15 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             valid3d[:, :, :12],
             membership[:, :12],
             num_steps=15,
-            boundary_index=torch.tensor([15.0]),
             search_start_index=torch.tensor([15.0]),
+        )
+    with pytest.raises(ValueError, match="outside"):
+        future_3d_onset_target(
+            pose3d,
+            valid3d,
+            membership,
+            num_steps=15,
+            search_start_index=torch.tensor([pose3d.shape[1] - 1.0]),
         )
 
 

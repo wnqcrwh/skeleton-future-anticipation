@@ -282,6 +282,8 @@ def _segment_from_row(
     label_id = int(raw_label) if raw_label is not None else None
     if label_id is None and label_mapping is not None:
         label_id = label_mapping.get(step_unique_id)
+    if label_id is not None and label_id < 0:
+        raise ValueError("label_id must be non-negative")
     segment = KeystepSegment(
         take_uid=str(row.get("take_uid", take.get("take_uid", ""))),
         take_name=str(row.get("take_name", take.get("take_name", ""))),
@@ -311,6 +313,8 @@ def load_keystep_segments(
 
     with Path(path).open(encoding="utf-8") as file:
         payload = json.load(file)
+    if not isinstance(payload, dict):
+        raise TypeError("keystep annotations must contain a top-level object")
 
     if isinstance(payload.get("segments"), list):
         return [

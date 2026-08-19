@@ -122,7 +122,9 @@ The transition likelihood begins at the explicit onset-search index and stops at
 onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
 without enough valid 3D context are masked out. After onset search begins, the first invalid bin
 right-censors that part; later valid frames cannot resume supervision across the gap. Source frames
-and onset events share the same frame-to-bin map, so a real event cannot land in an unobserved bin.
+and onset events share the same frame-to-bin map over `[s-0.5, s+1.0]`, so baseline-only bins are
+not predicted and a real event cannot land in an unobserved bin. Body and object route curvature
+is normalized to a common unit-duration time axis before the two sampling rates are combined.
 The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
 routing uses the local centroid around the strongest mode in the forward pass, preventing two
 distant peaks from routing to empty space between objects. A straight-through global soft centroid
@@ -144,7 +146,6 @@ losses = criterion(
     action_labels,                 # contiguous official label_id in [0, 277]
     future_pose3d=future_pose3d,   # training-only [B, T_teacher, 17, 3]
     future_pose3d_valid=valid3d,   # optional [B, T_teacher, 17]
-    future_pose3d_boundary_index=boundary_index,  # action-start frame in teacher
     future_pose3d_search_start_index=search_start_index,
 )
 ```
@@ -167,10 +168,13 @@ Raw `step_unique_id` values are not class indices. The annotation loader require
 
 For a clipped 3D teacher window, use `build_teacher_timeline(window, fps=pose_fps)`. Load or pad
 pose on its returned fixed timestamp axis, combine `timeline.valid` with per-joint validity, and
-pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` and
-`timeline.boundary_index` to their corresponding loss arguments; this separates baseline,
-pre-action onset search, and post-boundary motion without stretching a censored suffix. Use
-`timestamp_to_frame` for the same deterministic half-up timestamp mapping used by the audit.
+pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` to the loss; frames
+before it estimate the noise baseline, while the fixed requested suffix maps to all hazard bins
+without stretching a censored suffix. `timeline.boundary_index` remains available for reporting
+pre/post-action phase metrics but is not an additional training label. Use `timestamp_to_frame`
+for the same deterministic half-up timestamp mapping used by the audit. If custom anatomical parts
+are used, pass the same tuple to both `SkeletonFutureAnticipator(parts=...)` and
+`SkeletonFutureLoss(parts=...)`; the loss rejects a mismatched hazard-head size.
 
 ## Backbones and downloads
 

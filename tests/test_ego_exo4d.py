@@ -207,3 +207,31 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
     mapping = load_label_mapping(mapping_path)
     mapped = load_keystep_segments(annotation_path, label_mapping=mapping)
     assert mapped[0].target_id == 0
+
+
+def test_keystep_loader_rejects_invalid_top_level_and_label(tmp_path: Path) -> None:
+    path = tmp_path / "annotations.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="top-level object"):
+        load_keystep_segments(path)
+
+    path.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "take_uid": "take-1",
+                        "take_name": "take-1",
+                        "start_time": 5.0,
+                        "end_time": 6.0,
+                        "step_unique_id": 1,
+                        "label_id": -1,
+                        "step_name": "step",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        load_keystep_segments(path)

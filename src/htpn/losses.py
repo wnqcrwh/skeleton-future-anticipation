@@ -16,7 +16,6 @@ def future_3d_onset_target(
     membership: torch.Tensor,
     *,
     num_steps: int,
-    boundary_index: torch.Tensor | None = None,
     search_start_index: torch.Tensor | None = None,
     threshold_z: float = 3.0,
     fps: float = 30.0,
@@ -55,8 +54,8 @@ def future_3d_onset_target(
         raise ValueError("num_steps, threshold_z, and fps must be positive")
     if min_motion_speed < 0 or min_duration_seconds <= 0 or max_root_gap_seconds < 0:
         raise ValueError("motion threshold and duration are invalid")
-    if boundary_index is None or search_start_index is None:
-        raise ValueError("boundary_index and search_start_index are required")
+    if search_start_index is None:
+        raise ValueError("search_start_index is required")
 
     valid = valid3d.to(device=pose3d.device, dtype=torch.bool)
     valid = valid & torch.isfinite(pose3d).all(dim=-1)
@@ -178,34 +177,27 @@ def future_3d_onset_target(
     motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
 
     batch, source_steps = pose3d.shape[:2]
-    boundary_index = boundary_index.reshape(-1).to(
-        device=pose3d.device, dtype=pose3d.dtype
-    )
-    if boundary_index.shape[0] != batch:
-        raise ValueError("boundary_index must contain one value per sample")
-    if not torch.isfinite(boundary_index).all() or (
-        (boundary_index < 1) | (boundary_index > source_steps - 1)
-    ).any():
-        raise ValueError("boundary_index is outside the teacher timeline")
-    boundary_frames = boundary_index.round().long()
     search_start_index = search_start_index.reshape(-1).to(
         device=pose3d.device, dtype=pose3d.dtype
     )
     if search_start_index.shape[0] != batch:
         raise ValueError("search_start_index must contain one value per sample")
     if not torch.isfinite(search_start_index).all() or (
-        (search_start_index < 1) | (search_start_index > source_steps - 1)
+        (search_start_index < 1) | (search_start_index >= source_steps - 1)
     ).any():
         raise ValueError("search_start_index is outside the teacher timeline")
     search_start_frames = search_start_index.round().long()
-    if (search_start_frames > boundary_frames).any():
-        raise ValueError("search_start_index must not be after boundary_index")
 
+    source_time = torch.arange(
+        source_steps, device=pose3d.device, dtype=pose3d.dtype
+    )[None]
     source_bins = (
-        torch.arange(source_steps, device=pose3d.device, dtype=pose3d.dtype)
+        (source_time - search_start_frames[:, None]).clamp_min(0)
         * (num_steps - 1)
-        / (source_steps - 1)
+        / (source_steps - 1 - search_start_frames)[:, None]
     ).round().long()
+    searchable = source_time >= search_start_frames[:, None]
+    binned_motion_valid = motion_valid & searchable[:, :, None]
     time_valid_counts = torch.zeros(
         batch,
         num_steps,
@@ -215,16 +207,13 @@ def future_3d_onset_target(
     )
     time_valid_counts.scatter_add_(
         1,
-        source_bins[None, :, None].expand_as(motion_valid),
-        motion_valid.long(),
+        source_bins[:, :, None].expand_as(motion_valid),
+        binned_motion_valid.long(),
     )
     time_valid = time_valid_counts > 0
-    search_start_bins = source_bins[search_start_frames]
-    for sample in range(batch):
-        start_bin = int(search_start_bins[sample].item())
-        time_valid[sample, :start_bin] = False
-        continuous = time_valid[sample, start_bin:].long().cumprod(dim=0).bool()
-        time_valid[sample, start_bin:] &= continuous
+    started = time_valid.long().cumsum(dim=1) > 0
+    censored = ((~time_valid) & started).long().cumsum(dim=1) > 0
+    time_valid &= ~censored
 
     onset_bins = torch.zeros(
         batch, membership.shape[0] + 1, device=pose3d.device, dtype=torch.long
@@ -238,11 +227,10 @@ def future_3d_onset_target(
         for part in range(membership.shape[0] + 1):
             baseline_valid = torch.where(motion_valid[sample, :search_start, part])[0]
             searchable = torch.where(motion_valid[sample, search_start:, part])[0]
-            start_bin = int(search_start_bins[sample].item())
             if (
                 baseline_valid.numel() < minimum_baseline
                 or not searchable.numel()
-                or not time_valid[sample, start_bin:, part].any()
+                or not time_valid[sample, :, part].any()
             ):
                 continue
             supervision_valid[sample, part] = True
@@ -263,7 +251,7 @@ def future_3d_onset_target(
             candidate_time = torch.arange(sustained.shape[0], device=pose3d.device)
             candidates = torch.where(sustained & (candidate_time >= search_start))[0]
             if candidates.numel():
-                event_bin = source_bins[candidates[0]]
+                event_bin = source_bins[sample, candidates[0]]
                 if time_valid[sample, event_bin, part]:
                     onset_bins[sample, part] = event_bin
                     event_observed[sample, part] = True
@@ -349,7 +337,6 @@ class SkeletonFutureLoss(nn.Module):
         *,
         future_pose3d: torch.Tensor | None = None,
         future_pose3d_valid: torch.Tensor | None = None,
-        future_pose3d_boundary_index: torch.Tensor | None = None,
         future_pose3d_search_start_index: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         final = F.cross_entropy(outputs["logits"], targets, label_smoothing=0.1)
@@ -368,6 +355,7 @@ class SkeletonFutureLoss(nn.Module):
         body_centers = outputs["body_centers"]
         body_valid = outputs["body_route_valid"]
         body_curve = body_centers[:, 2:] - 2 * body_centers[:, 1:-1] + body_centers[:, :-2]
+        body_curve = body_curve * max(body_centers.shape[1] - 1, 1) ** 2
         body_curve_valid = body_valid[:, 2:] & body_valid[:, 1:-1] & body_valid[:, :-2]
         body_smooth = (body_curve.square().sum(dim=-1) * body_curve_valid).sum()
         body_smooth = body_smooth / body_curve_valid.sum().clamp_min(1)
@@ -378,12 +366,18 @@ class SkeletonFutureLoss(nn.Module):
                 - 2 * object_centers[:, 1:-1]
                 + object_centers[:, :-2]
             )
+            object_curve = object_curve * (object_centers.shape[1] - 1) ** 2
             object_smooth = object_curve.square().sum(dim=-1).mean()
         else:
             object_smooth = object_centers.sum() * 0
         smoothness = body_smooth + object_smooth
 
         hazard_logits = outputs["future_hazard_logits"]
+        expected_parts = self.membership.shape[0] + 1
+        if hazard_logits.ndim != 3 or hazard_logits.shape[-1] != expected_parts:
+            raise ValueError(
+                "future_hazard_logits must match the loss parts plus the root token"
+            )
         zero = hazard_logits.sum() * 0
         transition = zero
         order = zero
@@ -396,7 +390,6 @@ class SkeletonFutureLoss(nn.Module):
                         future_pose3d_valid,
                         self.membership,
                         num_steps=hazard_logits.shape[1],
-                        boundary_index=future_pose3d_boundary_index,
                         search_start_index=future_pose3d_search_start_index,
                         threshold_z=self.onset_threshold_z,
                         fps=self.teacher_fps,
