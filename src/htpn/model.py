@@ -416,7 +416,7 @@ class SkeletonTransitionEncoder(nn.Module):
         valid: torch.Tensor,
         spec: TemporalSlice,
         scale_index: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         history = features[:, -spec.history_frames :]
         history_valid = valid[:, -spec.history_frames :]
         batch, _, parts, dim = history.shape
@@ -464,9 +464,7 @@ class SkeletonTransitionEncoder(nn.Module):
         tokens = tokens + self.time_embedding(centers)[None, :, None]
         tokens = tokens + self.scale_embedding[scale_index][None, None, None]
         tokens = torch.where(slice_valid[..., None], tokens, torch.zeros_like(tokens))
-        part_ids = torch.arange(parts, device=features.device).repeat(spec.num_slices)
-        scale_ids = torch.full_like(part_ids, scale_index)
-        return tokens.flatten(1, 2), part_ids, scale_ids, slice_valid.flatten(1)
+        return tokens.flatten(1, 2), slice_valid.flatten(1)
 
     def forward(self, pose: torch.Tensor, horizon: torch.Tensor) -> dict[str, torch.Tensor]:
         if pose.ndim != 4 or pose.shape[2:] != (
@@ -501,20 +499,9 @@ class SkeletonTransitionEncoder(nn.Module):
             )
             for i, spec in enumerate(self.config.slices)
         ]
-        root_groups = [
-            (
-                group[0],
-                torch.full_like(group[1], self.num_parts),
-                group[2],
-                group[3],
-            )
-            for group in root_groups
-        ]
         groups = part_groups + root_groups
         tokens = torch.cat([group[0] for group in groups], dim=1)
-        part_ids = torch.cat([group[1] for group in groups])
-        scale_ids = torch.cat([group[2] for group in groups])
-        token_valid = torch.cat([group[3] for group in groups], dim=1)
+        token_valid = torch.cat([group[1] for group in groups], dim=1)
         if not token_valid.any(dim=1).all():
             raise ValueError("The final observation window contains no valid skeleton token")
         encoded = self.order_encoder(tokens, src_key_padding_mask=~token_valid)
@@ -539,8 +526,6 @@ class SkeletonTransitionEncoder(nn.Module):
             "part_valid": part_valid,
             "root_features": root_features,
             "root_valid": root_valid,
-            "part_ids": part_ids,
-            "scale_ids": scale_ids,
             "token_valid": token_valid,
         }
 
@@ -600,7 +585,6 @@ class FutureTransitionPredictor(nn.Module):
         expected_phase = torch.einsum("btp,t->bp", conditional, phases)
         return {
             "hazard_logits": logits,
-            "hazards": hazards,
             "onset_probabilities": onset_probabilities,
             "part_activity": part_activity,
             "expected_phase": expected_phase,
@@ -693,7 +677,6 @@ class ObjectRouter(nn.Module):
         keys = F.normalize(self.key_projection(patch_tokens), dim=-1)
         logits = torch.einsum("bd,band->ban", query, keys) / self.temperature
         attention = logits.softmax(dim=-1)
-        confidence = attention.amax(dim=-1).mean(dim=1)
         ys = torch.linspace(
             -1 + 1 / height,
             1 - 1 / height,
@@ -722,7 +705,7 @@ class ObjectRouter(nn.Module):
         local_centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
         soft_centers = torch.einsum("ban,nc->bac", attention, coordinates)
         centers = soft_centers + (local_centers - soft_centers).detach()
-        return {"attention": attention, "centers": centers, "confidence": confidence}
+        return {"attention": attention, "centers": centers}
 
 
 class TubeCropper(nn.Module):
@@ -1002,16 +985,13 @@ class SkeletonFutureAnticipator(nn.Module):
             "skeleton_logits": skeleton["skeleton_logits"],
             "predicted_view": predicted_view,
             "future_hazard_logits": future_transition["hazard_logits"],
-            "future_hazards": future_transition["hazards"],
             "future_onset_probs": future_transition["onset_probabilities"],
             "future_part_activity": future_transition["part_activity"][
                 :, : self.skeleton_encoder.num_parts
             ],
             "future_root_activity": future_transition["part_activity"][:, -1],
             "expected_transition_phase": future_transition["expected_phase"],
-            "transition_embedding": transition_embedding,
             "frame_part_weights": frame_part_weights,
-            "part_weights": frame_part_weights.mean(dim=1),
             "token_attention": skeleton["token_attention"],
             "token_valid": skeleton["token_valid"],
             "body_centers": body_centers,
@@ -1019,7 +999,6 @@ class SkeletonFutureAnticipator(nn.Module):
             "body_route_supported": body_route_supported,
             "object_centers": object_route["centers"],
             "object_attention": object_route["attention"],
-            "object_confidence": object_route["confidence"],
             "tube_features": tube_features,
         }
         if future_ego_video is not None:

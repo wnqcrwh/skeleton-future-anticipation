@@ -49,13 +49,12 @@ def small_model() -> SkeletonFutureAnticipator:
         future_layers=1,
         future_transition_steps=6,
         scout_frames=2,
-        patch_size=8,
         crop_size=16,
         dropout=0.0,
         slices=(
-            TemporalSlice("short", 4, 2),
-            TemporalSlice("medium", 8, 2),
-            TemporalSlice("long", 12, 3),
+            TemporalSlice(4, 2),
+            TemporalSlice(8, 2),
+            TemporalSlice(12, 3),
         ),
     )
     return SkeletonFutureAnticipator(
@@ -77,7 +76,6 @@ def small_model() -> SkeletonFutureAnticipator:
         {"skeleton_layers": 0},
         {"future_layers": 0},
         {"mlp_ratio": 0},
-        {"patch_size": 0},
         {"crop_size": 0},
         {"dropout": 1.0},
         {"transition_prior_weight": float("nan")},
@@ -101,7 +99,6 @@ def test_config_rejects_invalid_model_contracts(kwargs: dict[str, object]) -> No
         {"onset_min_speed": -1.0},
         {"onset_min_duration": 0.0},
         {"max_root_gap_seconds": -1.0},
-        {"num_joints": 16},
     ),
 )
 def test_loss_rejects_invalid_training_contracts(kwargs: dict[str, object]) -> None:
@@ -180,7 +177,6 @@ class FixedTransition(nn.Module):
         )
         return {
             "hazard_logits": torch.zeros_like(onset),
-            "hazards": torch.zeros_like(onset),
             "onset_probabilities": onset,
             "part_activity": activity,
             "expected_phase": torch.einsum("btp,t->bp", conditional, phases),
@@ -565,8 +561,8 @@ def test_fully_missing_slice_is_masked_without_reappearance_velocity() -> None:
     right_wrist = 5
     first_wrist = right_wrist
     second_wrist = model.skeleton_encoder.num_parts + right_wrist
-    assert not missing_slice[3][0, first_wrist]
-    assert missing_slice[3][0, second_wrist]
+    assert not missing_slice[1][0, first_wrist]
+    assert missing_slice[1][0, second_wrist]
     assert torch.allclose(
         clean_slice[0][:, second_wrist], missing_slice[0][:, second_wrist], atol=1e-6
     )
@@ -643,7 +639,6 @@ def test_training_forward_loss_and_backward() -> None:
     assert outputs["skeleton_logits"].shape == (2, 7)
     assert outputs["predicted_view"].shape == (2, 32)
     assert outputs["teacher_view"].shape == (2, 32)
-    assert outputs["future_hazards"].shape == (2, 6, 11)
     assert outputs["future_onset_probs"].shape == (2, 6, 11)
     assert torch.allclose(
         outputs["future_onset_probs"][:, :, :-1].sum(dim=1),
@@ -747,11 +742,10 @@ def test_root_smoothing_reduces_stationary_tracking_jitter() -> None:
         skeleton_layers=1,
         future_layers=1,
         scout_frames=2,
-        patch_size=8,
         crop_size=16,
         dropout=0.0,
         root_smoothing_frames=1,
-        slices=(TemporalSlice("long", 12, 3),),
+        slices=(TemporalSlice(12, 3),),
     )
     unsmoothed = type(smoothed)(unsmoothed_config)
     frames = smoothed.config.observation_frames

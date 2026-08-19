@@ -286,14 +286,12 @@ class SkeletonFutureLoss(nn.Module):
         order_weight: float = 0.05,
         hierarchy_weight: float = 0.05,
         smoothness_weight: float = 0.02,
-        entropy_weight: float = 0.0,
         onset_threshold_z: float = 3.0,
         teacher_fps: float = 30.0,
         onset_min_speed: float = 0.05,
         onset_min_duration: float = 0.1,
         max_root_gap_seconds: float = 0.2,
         parts: tuple[PartDefinition, ...] | None = None,
-        num_joints: int = 17,
     ) -> None:
         super().__init__()
         loss_weights = (
@@ -303,7 +301,6 @@ class SkeletonFutureLoss(nn.Module):
             order_weight,
             hierarchy_weight,
             smoothness_weight,
-            entropy_weight,
         )
         if not all(math.isfinite(weight) and weight >= 0 for weight in loss_weights):
             raise ValueError("loss weights must be finite and non-negative")
@@ -320,15 +317,12 @@ class SkeletonFutureLoss(nn.Module):
             raise ValueError("onset_threshold_z and teacher_fps must be positive")
         if onset_min_speed < 0 or onset_min_duration <= 0 or max_root_gap_seconds < 0:
             raise ValueError("teacher motion threshold and duration are invalid")
-        if num_joints != 17:
-            raise ValueError("num_joints must be 17 for COCO-17 teacher targets")
         self.skeleton_weight = skeleton_weight
         self.view_weight = view_weight
         self.transition_weight = transition_weight
         self.order_weight = order_weight
         self.hierarchy_weight = hierarchy_weight
         self.smoothness_weight = smoothness_weight
-        self.entropy_weight = entropy_weight
         self.onset_threshold_z = onset_threshold_z
         self.teacher_fps = teacher_fps
         self.onset_min_speed = onset_min_speed
@@ -337,7 +331,7 @@ class SkeletonFutureLoss(nn.Module):
         selected_parts = parts or coco17_parts()
         self.register_buffer(
             "membership",
-            part_membership_matrix(selected_parts, num_joints),
+            part_membership_matrix(selected_parts, 17),
             persistent=False,
         )
         self.register_buffer(
@@ -388,10 +382,6 @@ class SkeletonFutureLoss(nn.Module):
         else:
             object_smooth = object_centers.sum() * 0
         smoothness = body_smooth + object_smooth
-
-        route = outputs["frame_part_weights"].clamp_min(1e-6)
-        route_entropy = -(route * route.log()).sum(dim=-1)
-        entropy = (route_entropy * body_valid).sum() / body_valid.sum().clamp_min(1)
 
         hazard_logits = outputs["future_hazard_logits"]
         zero = hazard_logits.sum() * 0
@@ -478,7 +468,6 @@ class SkeletonFutureLoss(nn.Module):
             + self.order_weight * order
             + self.hierarchy_weight * hierarchy
             + self.smoothness_weight * smoothness
-            + self.entropy_weight * entropy
         )
         return {
             "loss": total,
@@ -489,5 +478,4 @@ class SkeletonFutureLoss(nn.Module):
             "order": order,
             "hierarchy": hierarchy,
             "smoothness": smoothness,
-            "entropy": entropy,
         }

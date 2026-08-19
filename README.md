@@ -116,7 +116,6 @@ action CE
 + 0.05 * pairwise part-order loss
 + 0.05 * anatomical parent-child timing loss
 + 0.02 * body/object route curvature
-+ optional body-route entropy (disabled by default)
 ```
 
 The transition likelihood begins at the explicit onset-search index and stops at the observed

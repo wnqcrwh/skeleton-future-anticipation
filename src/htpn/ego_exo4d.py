@@ -44,7 +44,6 @@ class AnticipationWindow:
 class TeacherTimeline:
     timestamps: tuple[float, ...]
     valid: tuple[bool, ...]
-    baseline_end_index: int
     search_start_index: int
     boundary_index: int
 
@@ -408,7 +407,6 @@ def build_teacher_timeline(
     return TeacherTimeline(
         timestamps=timestamps,
         valid=valid,
-        baseline_end_index=search_start_index,
         search_start_index=search_start_index,
         boundary_index=boundary_index,
     )
