@@ -29,7 +29,7 @@ past skeleton + scene + horizon -> predicted future-view embedding
 predicted future view -> soft object route
 
 past exo RGB -> dynamic body tube + soft object tube -> shared headless X3D-S
-             -> fuse tube, skeleton, future-view, and horizon features
+             -> fuse tube, skeleton, and horizon features
              -> one of 278 official keystep labels
 
 Training only
@@ -85,9 +85,11 @@ future_root_activity: [B]
 
 Hazards are converted to first-onset probabilities with a discrete survival model. The model
 fuses each part's activity and activity-gated expected onset into an order-sensitive transition
-embedding. That embedding conditions both the body router and final action classifier, so two
-futures with the same active parts but opposite start order remain distinguishable. The router
-combines it with past frame features and the horizon to produce:
+embedding. That embedding conditions the body router, so two futures with the same active parts
+but opposite start order produce different body tubes. The final classifier never receives the
+transition or predicted-view embedding directly; both signals must affect the action through their
+routed video tubes. The router combines transition order with past frame features and the horizon
+to produce:
 
 ```text
 frame_part_weights: [B, 60, 10]
@@ -126,12 +128,17 @@ the gap. Source frames and onset events share the same frame-to-bin map over `[s
 baseline-only bins are
 not predicted and a real event cannot land in an unobserved bin. Right-censoring is determined on
 the source-frame axis, so an empty bin caused only by temporal quantization is not mistaken for
-missing pose. Body and object routes are resampled to the same temporal grid before their curvature
-is combined.
+missing pose. Quantization-only empty bins inside a continuously observed source interval remain
+at risk, while a missing source frame at the search boundary disables that part instead of silently
+left-truncating its likelihood. Body and object routes are resampled to the same temporal grid
+before their curvature is combined.
 The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
 routing uses the local centroid around the strongest mode in the forward pass, preventing two
 distant peaks from routing to empty space between objects. A straight-through global soft centroid
 supplies backward gradients to every patch, including candidates outside the selected local mode.
+Past scout-frame tokens receive their relative timestamps, so future-view prediction can distinguish
+opposite scene progressions. Future ego supervision is uniformly capped at the configured scout
+frame count before DINO encoding.
 
 ## Input contract
 
@@ -155,7 +162,10 @@ losses = criterion(
 
 Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. The default
 is 30 FPS; velocity thresholds are expressed in normalized body scales per second. Teacher root
-interpolation is independently bounded by `max_root_gap_seconds=0.2`.
+interpolation is independently bounded by `max_root_gap_seconds=0.2`. Enabled privileged losses
+require their corresponding teacher tensors; forgetting a teacher raises an error instead of
+silently training a weaker baseline. To train an explicit ablation without a teacher, set that
+teacher's loss weights to zero.
 
 `tracked_pose[..., :2]` must be in `[-1, 1]` in the exo frame coordinate system used by
 `grid_sample`. Non-finite coordinates and confidence below `min_pose_confidence` are masked before

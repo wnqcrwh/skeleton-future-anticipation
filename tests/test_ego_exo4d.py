@@ -166,8 +166,19 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     )
     assert sparse["teacher_windows_with_pose_file"] == 1
     assert sparse["teacher_windows_with_search"] == 1
-    assert sparse["teacher_windows_with_bounded_search_gaps"] == 0
+    assert sparse["teacher_windows_with_contiguous_search"] == 0
     assert sparse["teacher_usable_windows"] == 0
+
+    short_gap_frames = [frame for frame in range(40, 53) if frame != 46]
+    pose_path.write_text(
+        json.dumps(annotation(short_gap_frames, joint_names)), encoding="utf-8"
+    )
+    short_gap = audit_egopose_coverage(
+        window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
+    )
+    assert short_gap["teacher_windows_with_search"] == 1
+    assert short_gap["teacher_windows_with_contiguous_search"] == 0
+    assert short_gap["teacher_usable_windows"] == 0
 
 
 def test_timestamp_to_frame_uses_half_up_rounding() -> None:

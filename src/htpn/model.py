@@ -592,6 +592,7 @@ class FutureViewPredictor(nn.Module):
         super().__init__()
         dim = config.skeleton_dim
         self.scene_projection = nn.Linear(config.visual_dim, dim)
+        self.scene_time_embedding = ContinuousTimeEmbedding(dim)
         self.horizon_embedding = ContinuousTimeEmbedding(dim)
         layer = nn.TransformerDecoderLayer(
             d_model=dim,
@@ -612,10 +613,20 @@ class FutureViewPredictor(nn.Module):
         skeleton_tokens: torch.Tensor,
         intention: torch.Tensor,
         scene_tokens: torch.Tensor,
+        scene_times: torch.Tensor,
         horizon: torch.Tensor,
         token_valid: torch.Tensor,
     ) -> torch.Tensor:
-        memory = torch.cat((skeleton_tokens, self.scene_projection(scene_tokens)), dim=1)
+        if scene_tokens.ndim != 3:
+            raise ValueError("scene_tokens must have shape [B, T, D]")
+        if scene_times.ndim == 1:
+            scene_times = scene_times[None].expand(scene_tokens.shape[0], -1)
+        if scene_times.shape != scene_tokens.shape[:2]:
+            raise ValueError("scene_times must have shape [T] or [B, T]")
+        scene_times = scene_times.to(device=scene_tokens.device, dtype=scene_tokens.dtype)
+        scene_memory = self.scene_projection(scene_tokens)
+        scene_memory = scene_memory + self.scene_time_embedding(scene_times)
+        memory = torch.cat((skeleton_tokens, scene_memory), dim=1)
         memory_valid = torch.cat(
             (
                 token_valid,
@@ -787,8 +798,6 @@ class SkeletonFutureAnticipator(nn.Module):
         fusion_input = (
             2 * self.config.video_dim
             + 2 * self.config.skeleton_dim
-            + self.config.visual_dim
-            + self.config.skeleton_dim
         )
         self.fusion = nn.Sequential(
             nn.LayerNorm(fusion_input),
@@ -945,10 +954,15 @@ class SkeletonFutureAnticipator(nn.Module):
         scene = self._scene_features(exo_video.index_select(1, scout_indices))
         if scene["global"].shape[-1] != self.config.visual_dim:
             raise ValueError("scene encoder output does not match config.visual_dim")
+        observation_seconds = self.config.observation_frames / self.config.fps
+        scene_times = (
+            scout_indices.to(dtype=model_dtype) / (exo_video.shape[1] - 1) - 1
+        ) * observation_seconds
         predicted_view = self.future_predictor(
             skeleton["tokens"],
             skeleton["intention"],
             scene["global"],
+            scene_times,
             horizon,
             skeleton["token_valid"],
         )
@@ -969,8 +983,6 @@ class SkeletonFutureAnticipator(nn.Module):
                 body_features,
                 object_features,
                 skeleton["intention"],
-                transition_embedding,
-                predicted_view,
                 self.horizon_embedding(horizon),
             ),
             dim=-1,
@@ -997,16 +1009,44 @@ class SkeletonFutureAnticipator(nn.Module):
             "tube_features": tube_features,
         }
         if future_ego_video is not None:
-            teacher = self._scene_features(safe_future_ego_video)
-            sample_valid = future_ego_valid.any(dim=1)
-            masked_teacher = torch.where(
-                future_ego_valid[..., None],
-                teacher["global"],
-                torch.zeros_like(teacher["global"]),
+            valid_counts = future_ego_valid.sum(dim=1)
+            selected_counts = valid_counts.clamp_max(self.config.scout_frames)
+            slots = torch.arange(self.config.scout_frames, device=exo_video.device)
+            selected_teacher_valid = slots[None] < selected_counts[:, None]
+            target_ranks = (
+                slots[None]
+                * (valid_counts - 1).clamp_min(0)[:, None]
+                / (selected_counts - 1).clamp_min(1)[:, None]
+            ).round().long()
+            frame_ranks = future_ego_valid.long().cumsum(dim=1) - 1
+            selected_indices = (
+                future_ego_valid[:, :, None]
+                & (frame_ranks[:, :, None] == target_ranks[:, None])
+            ).long().argmax(dim=1)
+            selected_teacher_video = safe_future_ego_video[
+                torch.arange(batch, device=exo_video.device)[:, None], selected_indices
+            ]
+            selected_teacher_video = torch.where(
+                selected_teacher_valid[:, :, None, None, None],
+                selected_teacher_video,
+                torch.zeros_like(selected_teacher_video),
             )
-            outputs["teacher_view"] = (
-                masked_teacher.sum(dim=1)
-                / future_ego_valid.sum(dim=1, keepdim=True).clamp_min(1)
-            ).detach()
+            sample_valid = selected_counts > 0
+            teacher_view = predicted_view.new_zeros(batch, self.config.visual_dim)
+            if sample_valid.any():
+                with torch.no_grad():
+                    teacher = self.scene_encoder(selected_teacher_video[sample_valid])
+                if teacher["global"].shape[-1] != self.config.visual_dim:
+                    raise ValueError("scene teacher output does not match config.visual_dim")
+                valid_teacher_mask = selected_teacher_valid[sample_valid]
+                masked_teacher = torch.where(
+                    valid_teacher_mask[..., None],
+                    teacher["global"],
+                    torch.zeros_like(teacher["global"]),
+                )
+                teacher_view[sample_valid] = masked_teacher.sum(dim=1) / (
+                    valid_teacher_mask.sum(dim=1, keepdim=True).clamp_min(1)
+                )
+            outputs["teacher_view"] = teacher_view.detach()
             outputs["teacher_view_valid"] = sample_valid
         return outputs

@@ -197,25 +197,17 @@ def future_3d_onset_target(
         / (source_steps - 1 - search_start_frames)[:, None]
     ).round().long()
     searchable = source_time >= search_start_frames[:, None]
-    source_time_valid = motion_valid & searchable[:, :, None]
-    started = source_time_valid.long().cumsum(dim=1) > 0
-    censored = (
-        (~motion_valid) & searchable[:, :, None] & started
-    ).long().cumsum(dim=1) > 0
-    source_time_valid &= ~censored
-    time_valid_counts = torch.zeros(
-        batch,
-        num_steps,
-        motion_valid.shape[-1],
-        device=pose3d.device,
-        dtype=torch.long,
+    censored = ((~motion_valid) & searchable[:, :, None]).long().cumsum(dim=1) > 0
+    source_time_valid = motion_valid & searchable[:, :, None] & ~censored
+    last_valid_bin = torch.where(
+        source_time_valid,
+        source_bins[:, :, None],
+        torch.full_like(source_bins[:, :, None], -1),
+    ).amax(dim=1)
+    time_ids = torch.arange(num_steps, device=pose3d.device)[None, :, None]
+    time_valid = (last_valid_bin[:, None] >= 0) & (
+        time_ids <= last_valid_bin[:, None]
     )
-    time_valid_counts.scatter_add_(
-        1,
-        source_bins[:, :, None].expand_as(motion_valid),
-        source_time_valid.long(),
-    )
-    time_valid = time_valid_counts > 0
 
     onset_bins = torch.zeros(
         batch, membership.shape[0] + 1, device=pose3d.device, dtype=torch.long
@@ -346,10 +338,25 @@ class SkeletonFutureLoss(nn.Module):
         future_pose3d_valid: torch.Tensor | None = None,
         future_pose3d_search_start_index: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        pose_teacher_weights = (
+            self.transition_weight,
+            self.order_weight,
+            self.hierarchy_weight,
+        )
+        if future_pose3d is None:
+            if future_pose3d_valid is not None or future_pose3d_search_start_index is not None:
+                raise ValueError("3D teacher metadata requires future_pose3d")
+            if any(weight > 0 for weight in pose_teacher_weights):
+                raise ValueError(
+                    "future_pose3d is required while transition/order/hierarchy losses are enabled"
+                )
+        if self.view_weight > 0 and "teacher_view" not in outputs:
+            raise ValueError("teacher_view is required while future-view loss is enabled")
+
         final = F.cross_entropy(outputs["logits"], targets, label_smoothing=0.1)
         skeleton = F.cross_entropy(outputs["skeleton_logits"], targets, label_smoothing=0.1)
         view = outputs["predicted_view"].sum() * 0
-        if "teacher_view" in outputs:
+        if self.view_weight > 0:
             view_per_sample = 1 - F.cosine_similarity(
                 outputs["predicted_view"], outputs["teacher_view"], dim=-1
             )
@@ -413,7 +420,7 @@ class SkeletonFutureLoss(nn.Module):
         transition = zero
         order = zero
         hierarchy = zero
-        if future_pose3d is not None:
+        if future_pose3d is not None and any(weight > 0 for weight in pose_teacher_weights):
             with torch.no_grad():
                 onset_bins, event_observed, time_valid, supervision_valid = (
                     future_3d_onset_target(

@@ -21,8 +21,10 @@ class FakeDINOv2(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.patch_projection = nn.Conv2d(3, 32, kernel_size=8, stride=8)
+        self.batch_sizes: list[int] = []
 
     def forward_features(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
+        self.batch_sizes.append(images.shape[0])
         patches = self.patch_projection(images).flatten(2).transpose(1, 2)
         return {"x_norm_clstoken": patches.mean(1), "x_norm_patchtokens": patches}
 
@@ -62,6 +64,16 @@ def small_model() -> SkeletonFutureAnticipator:
         scene_encoder=DINOv2Encoder(FakeDINOv2(), patch_size=8),
         tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
     )
+
+
+def loss_without_pose_teacher(**kwargs: float) -> SkeletonFutureLoss:
+    options = {
+        "transition_weight": 0.0,
+        "order_weight": 0.0,
+        "hierarchy_weight": 0.0,
+    }
+    options.update(kwargs)
+    return SkeletonFutureLoss(**options)
 
 
 @pytest.mark.parametrize(
@@ -292,6 +304,92 @@ def test_transition_order_changes_routing_and_action_logits() -> None:
     assert not torch.allclose(forward_order["logits"], reverse_order["logits"])
 
 
+def test_transition_signal_cannot_bypass_routed_tube_features() -> None:
+    class ConstantTube(nn.Module):
+        def forward(self, tubes: torch.Tensor) -> torch.Tensor:
+            return tubes.new_zeros(tubes.shape[0], 24)
+
+    class ConstantView(nn.Module):
+        def __init__(self, value: float, dim: int) -> None:
+            super().__init__()
+            self.value = value
+            self.dim = dim
+
+        def forward(
+            self,
+            skeleton_tokens: torch.Tensor,
+            intention: torch.Tensor,
+            scene_tokens: torch.Tensor,
+            scene_times: torch.Tensor,
+            horizon: torch.Tensor,
+            token_valid: torch.Tensor,
+        ) -> torch.Tensor:
+            del skeleton_tokens, scene_tokens, scene_times, horizon, token_valid
+            return intention.new_full((intention.shape[0], self.dim), self.value)
+
+    torch.manual_seed(8)
+    model = small_model().eval()
+    model.tube_encoder = ConstantTube()
+    exo, pose2d, horizon, _ = past_inputs(model, batch=1)
+    parts = model.skeleton_encoder.num_parts + 1
+    model.future_transition = FixedTransition(
+        model.config.future_transition_steps, parts, reverse=False
+    )
+    with torch.no_grad():
+        forward_order = model(exo, pose2d, horizon)
+    model.future_transition = FixedTransition(
+        model.config.future_transition_steps, parts, reverse=True
+    )
+    with torch.no_grad():
+        reverse_order = model(exo, pose2d, horizon)
+
+    assert not torch.allclose(
+        forward_order["frame_part_weights"], reverse_order["frame_part_weights"]
+    )
+    assert torch.allclose(forward_order["logits"], reverse_order["logits"], atol=1e-6)
+
+    model.future_transition = FixedTransition(
+        model.config.future_transition_steps, parts, reverse=False
+    )
+    model.future_predictor = ConstantView(1.0, model.config.visual_dim)
+    with torch.no_grad():
+        positive_view = model(exo, pose2d, horizon)
+    model.future_predictor = ConstantView(-1.0, model.config.visual_dim)
+    with torch.no_grad():
+        negative_view = model(exo, pose2d, horizon)
+    assert not torch.allclose(
+        positive_view["predicted_view"], negative_view["predicted_view"]
+    )
+    assert torch.allclose(positive_view["logits"], negative_view["logits"], atol=1e-6)
+
+
+def test_future_view_predictor_uses_scout_frame_order() -> None:
+    torch.manual_seed(9)
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        skeleton = model.skeleton_encoder(pose, horizon)
+        scene = model._scene_features(exo[:, [0, -1]])["global"]
+        scene_times = torch.tensor([-3.0, 0.0])
+        forward = model.future_predictor(
+            skeleton["tokens"],
+            skeleton["intention"],
+            scene,
+            scene_times,
+            horizon,
+            skeleton["token_valid"],
+        )
+        reverse = model.future_predictor(
+            skeleton["tokens"],
+            skeleton["intention"],
+            scene.flip(1),
+            scene_times,
+            horizon,
+            skeleton["token_valid"],
+        )
+    assert not torch.allclose(forward, reverse, atol=1e-6)
+
+
 def test_fixed_pelvis_track_rejects_anchor_switch_motion() -> None:
     model = small_model()
     frames = model.config.observation_frames
@@ -446,7 +544,7 @@ def test_sparse_teacher_event_bin_remains_valid() -> None:
     for frame in range(17, 61):
         pose[:, frame, 10, 0] = 0.1 * (frame - 16)
     valid = torch.ones(1, 61, 17, dtype=torch.bool)
-    valid[:, 15, 10] = False
+    valid[:, 13, 10] = False
     membership = part_membership_matrix(coco17_parts(), 17)
     onset, events, time_valid, _ = future_3d_onset_target(
         pose,
@@ -478,8 +576,25 @@ def test_empty_quantization_bins_do_not_censor_low_rate_teacher() -> None:
     right_wrist = 5
     assert supervised[0, right_wrist] and events[0, right_wrist]
     assert time_valid[0, -1, right_wrist]
-    assert not time_valid[0, :, right_wrist].all()
+    assert time_valid[0, :, right_wrist].all()
     assert time_valid[0, onset[0, right_wrist], right_wrist]
+
+
+def test_missing_motion_at_search_start_disables_part_supervision() -> None:
+    pose, valid = future_pose(batch=1)
+    valid[:, 15, 10] = False
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, time_valid, supervised = future_3d_onset_target(
+        pose,
+        valid,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    right_wrist = 5
+    assert not supervised[0, right_wrist]
+    assert not events[0, right_wrist]
+    assert not time_valid[0, :, right_wrist].any()
 
 
 def test_missing_3d_teacher_sample_is_masked_without_breaking_batch() -> None:
@@ -634,7 +749,7 @@ def test_route_curvature_does_not_penalize_constant_velocity() -> None:
         "object_centers": object_centers,
         "future_hazard_logits": torch.zeros(1, 3, 11),
     }
-    losses = SkeletonFutureLoss()(outputs, torch.tensor([1]))
+    losses = loss_without_pose_teacher(view_weight=0)(outputs, torch.tensor([1]))
     assert torch.allclose(losses["smoothness"], torch.tensor(0.0))
 
 
@@ -652,7 +767,7 @@ def test_route_curvature_is_sampling_rate_invariant() -> None:
         "object_centers": quadratic(4),
         "future_hazard_logits": torch.zeros(1, 3, 11),
     }
-    losses = SkeletonFutureLoss()(outputs, torch.tensor([1]))
+    losses = loss_without_pose_teacher(view_weight=0)(outputs, torch.tensor([1]))
     assert torch.allclose(
         losses["smoothness"], torch.tensor(8 / 81), atol=2e-4
     )
@@ -675,7 +790,7 @@ def test_loss_rejects_wrong_hazard_part_count() -> None:
         "future_hazard_logits": torch.zeros(1, 3, 10),
     }
     with pytest.raises(ValueError, match="loss parts"):
-        SkeletonFutureLoss()(outputs, torch.tensor([1]))
+        loss_without_pose_teacher(view_weight=0)(outputs, torch.tensor([1]))
 
 
 def test_training_forward_loss_and_backward() -> None:
@@ -746,6 +861,28 @@ def test_batch_one_view_teacher_has_gradient() -> None:
     assert model.future_predictor.output_projection[1].weight.grad.norm() > 0
 
 
+def test_enabled_teacher_losses_reject_silent_teacher_omission() -> None:
+    outputs = {
+        "logits": torch.zeros(1, 3),
+        "skeleton_logits": torch.zeros(1, 3),
+        "predicted_view": torch.ones(1, 4),
+        "body_centers": torch.zeros(1, 3, 2),
+        "body_route_valid": torch.ones(1, 3, dtype=torch.bool),
+        "object_centers": torch.zeros(1, 3, 2),
+        "future_hazard_logits": torch.zeros(1, 3, 11),
+    }
+    with pytest.raises(ValueError, match="future_pose3d is required"):
+        SkeletonFutureLoss(view_weight=0)(outputs, torch.tensor([1]))
+    with pytest.raises(ValueError, match="teacher_view is required"):
+        loss_without_pose_teacher()(outputs, torch.tensor([1]))
+    with pytest.raises(ValueError, match="metadata requires"):
+        loss_without_pose_teacher(view_weight=0)(
+            outputs,
+            torch.tensor([1]),
+            future_pose3d_search_start_index=torch.tensor([1.0]),
+        )
+
+
 def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> None:
     torch.manual_seed(11)
     model = small_model().eval()
@@ -762,11 +899,11 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     assert torch.allclose(original["teacher_view"][0], changed["teacher_view"][0])
     assert torch.isfinite(changed["teacher_view"]).all()
     assert original["teacher_view_valid"].tolist() == [True, False]
-    losses = SkeletonFutureLoss()(original, torch.tensor([1, 2]))
+    losses = loss_without_pose_teacher()(original, torch.tensor([1, 2]))
     assert torch.isfinite(losses["loss"])
 
     without_teacher = model(exo, pose2d, horizon)
-    no_view_losses = SkeletonFutureLoss(view_weight=0)(
+    no_view_losses = loss_without_pose_teacher(view_weight=0)(
         without_teacher, torch.tensor([1, 2])
     )
     assert no_view_losses["view"] == 0
@@ -775,6 +912,17 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     invalid_valid_frame[0, 0] = float("nan")
     with pytest.raises(ValueError, match="valid future ego"):
         model(exo, pose2d, horizon, invalid_valid_frame, valid)
+
+
+def test_future_view_teacher_uniformly_samples_only_scout_frame_count() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=2)
+    future = torch.rand(2, 10, 3, 32, 32)
+    valid = torch.ones(2, 10, dtype=torch.bool)
+    backbone = model.scene_encoder.backbone
+    with torch.no_grad():
+        model(exo, pose, horizon, future, valid)
+    assert backbone.batch_sizes[-1] == 2 * model.config.scout_frames
 
 
 def test_training_only_teacher_cannot_change_student_logits() -> None:

@@ -153,21 +153,15 @@ def audit_egopose_coverage(
         ]
         baseline_ok = sum(motion[1:search_start]) >= min_baseline_frames
         raw_search_ok = sum(motion[search_start : valid_end + 1]) >= min_search_frames
-        prefix_motion = current_gap = 0
-        previous = available[search_start - 1]
-        for is_available in available[search_start : valid_end + 1]:
-            if is_available:
-                prefix_motion += int(previous)
-                current_gap = 0
-            else:
-                current_gap += 1
-                if current_gap > max_gap_frames:
-                    break
-            previous = is_available
+        prefix_motion = 0
+        for is_valid_motion in motion[search_start : valid_end + 1]:
+            if not is_valid_motion:
+                break
+            prefix_motion += 1
         return baseline_ok, raw_search_ok, prefix_motion >= min_search_frames
 
     usable_by_part = {name: 0 for name in (*EGOPOSE_PART_JOINTS, "root")}
-    with_file = with_any_pose = with_baseline = with_search = bounded_search = usable = 0
+    with_file = with_any_pose = with_baseline = with_search = contiguous_search = usable = 0
     all_parts_usable = all_required_usable = 0
     for window in windows:
         joints_by_frame = available_joints(window.segment.take_uid)
@@ -217,7 +211,7 @@ def audit_egopose_coverage(
         if any(result[1] for result in signal_results.values()):
             with_search += 1
         if any(result[2] for result in signal_results.values()):
-            bounded_search += 1
+            contiguous_search += 1
         usable_signals = {
             name for name, result in signal_results.items() if result[0] and result[2]
         }
@@ -237,7 +231,7 @@ def audit_egopose_coverage(
         "teacher_windows_with_any_3d": with_any_pose,
         "teacher_windows_with_baseline": with_baseline,
         "teacher_windows_with_search": with_search,
-        "teacher_windows_with_bounded_search_gaps": bounded_search,
+        "teacher_windows_with_contiguous_search": contiguous_search,
         "teacher_usable_windows": usable,
         "teacher_usable_fraction": usable / total if total else 0.0,
         "teacher_usable_by_part": usable_by_part,
