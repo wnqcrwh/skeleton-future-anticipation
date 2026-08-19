@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class TemporalSlice:
-    name: str
     history_frames: int
     slice_frames: int
 
@@ -23,9 +22,9 @@ class TemporalSlice:
 
 def default_slices() -> tuple[TemporalSlice, ...]:
     return (
-        TemporalSlice("short", history_frames=8, slice_frames=2),
-        TemporalSlice("medium", history_frames=30, slice_frames=5),
-        TemporalSlice("long", history_frames=60, slice_frames=10),
+        TemporalSlice(history_frames=8, slice_frames=2),
+        TemporalSlice(history_frames=30, slice_frames=5),
+        TemporalSlice(history_frames=60, slice_frames=10),
     )
 
 
@@ -48,7 +47,6 @@ class SkeletonFutureConfig:
     max_root_gap_frames: int = 3
     mlp_ratio: int = 4
     scout_frames: int = 4
-    patch_size: int = 14
     crop_size: int = 112
     crop_fraction: float = 0.5
     dropout: float = 0.1
@@ -88,8 +86,8 @@ class SkeletonFutureConfig:
             raise ValueError("root_smoothing_frames must be a positive odd number")
         if self.max_root_gap_frames < 0:
             raise ValueError("max_root_gap_frames must be non-negative")
-        if self.patch_size < 1 or self.crop_size < 1:
-            raise ValueError("patch_size and crop_size must be positive")
+        if self.crop_size < 1:
+            raise ValueError("crop_size must be positive")
         if not math.isfinite(self.crop_fraction) or not 0 < self.crop_fraction <= 1:
             raise ValueError("crop_fraction must be in (0, 1]")
         if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
@@ -100,7 +98,3 @@ class SkeletonFutureConfig:
     @property
     def observation_frames(self) -> int:
         return max(spec.history_frames for spec in self.slices)
-
-    @property
-    def num_slice_tokens(self) -> int:
-        return sum(spec.num_slices for spec in self.slices)

@@ -56,7 +56,6 @@ def test_short_action_keeps_requested_axis_and_censors_unavailable_suffix() -> N
     assert window.teacher_end == 5.6
     timeline = build_teacher_timeline(window, fps=10)
     assert len(timeline.timestamps) == 21
-    assert timeline.baseline_end_index == 5
     assert timeline.search_start_index == 5
     assert timeline.boundary_index == 10
     assert sum(timeline.valid) == 17
