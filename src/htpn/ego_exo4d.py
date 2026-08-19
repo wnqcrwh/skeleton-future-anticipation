@@ -3,9 +3,9 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -101,7 +101,7 @@ def audit_egopose_coverage(
         with path.open(encoding="utf-8") as file:
             payload = json.load(file)
         if not isinstance(payload, dict):
-            raise ValueError(f"EgoPose file must contain a frame dictionary: {path}")
+            raise TypeError(f"EgoPose file must contain a frame dictionary: {path}")
         frames: dict[int, set[str]] = {}
         for frame, entries in payload.items():
             if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
