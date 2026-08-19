@@ -47,10 +47,11 @@ PYTHONPATH=src python3 experiments/ego_exo4d_probe/audit.py \
 
 When `--pose-dir` is present, the report checks teacher frames inside every action window rather
 than merely counting JSON files. `teacher_usable_windows` requires at least five baseline motion
-frames and `max(2, ceil(pose_fps * onset_min_duration))` consecutive searchable motion frames
-beginning at the search boundary. This matches the loss's sustained-onset requirement and excludes
-an unconfirmable teacher suffix from negative supervision. The configured gap limit applies only
-to interpolation of a reliable bilateral root anchor. Local-part
+frames, or one more than the required sustained duration when that is larger. It also requires
+`max(2, ceil(pose_fps * onset_min_duration))` consecutive searchable motion frames beginning at the
+search boundary. This matches the loss's sustained-onset requirement and excludes an unconfirmable
+teacher suffix from negative supervision. The configured gap limit applies only to interpolation
+of a reliable bilateral root anchor. Local-part
 coverage uses the fixed joints visible at the search boundary; losing one censors the part and
 newly visible joints are ignored, matching the training loss. Isolated
 annotations do not count as velocity observations, while a missing suffix remains valid

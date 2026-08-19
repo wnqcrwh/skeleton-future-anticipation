@@ -145,6 +145,15 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     )
     assert covered["teacher_usable_windows"] == 1
     assert covered["teacher_usable_all_required_parts"] == 1
+    long_onset = audit_egopose_coverage(
+        window,
+        pose_dir,
+        fps=10,
+        min_baseline_frames=4,
+        min_duration_seconds=0.5,
+        max_gap_frames=2,
+    )
+    assert long_onset["teacher_usable_windows"] == 0
 
     shoulder_frames = annotation(
         list(range(40, 51)),

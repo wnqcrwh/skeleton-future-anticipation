@@ -1283,6 +1283,14 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             num_steps=15,
             search_start_index=torch.tensor([pose3d.shape[1] - 1.0]),
         )
+    with pytest.raises(ValueError, match="integer frame"):
+        future_3d_onset_target(
+            pose3d,
+            valid3d,
+            membership,
+            num_steps=15,
+            search_start_index=torch.tensor([15.5]),
+        )
 
 
 def test_rejects_all_masked_final_observation_window() -> None:

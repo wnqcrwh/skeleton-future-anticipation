@@ -196,8 +196,9 @@ Raw `step_unique_id` values are not class indices. The annotation loader require
 
 For a clipped 3D teacher window, use `build_teacher_timeline(window, fps=pose_fps)`. Load or pad
 pose on its returned fixed timestamp axis, combine `timeline.valid` with per-joint validity, and
-pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` to the loss; frames
-before it estimate the noise baseline, while the fixed requested suffix maps to all hazard bins
+pass the result as `future_pose3d_valid`. Pass the integer `timeline.search_start_index` to the
+loss; frames before it estimate the noise baseline, while the fixed requested suffix maps to all
+hazard bins
 without stretching a censored suffix. `timeline.boundary_index` remains available for reporting
 pre/post-action phase metrics but is not an additional training label. Use `timestamp_to_frame`
 for the same deterministic half-up timestamp mapping used by the audit. The model and loss both use

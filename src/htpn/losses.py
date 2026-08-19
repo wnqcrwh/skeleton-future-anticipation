@@ -161,11 +161,16 @@ def future_3d_onset_target(
     )
     if search_start_index.shape[0] != batch:
         raise ValueError("search_start_index must contain one value per sample")
-    if not torch.isfinite(search_start_index).all() or (
-        (search_start_index < 1) | (search_start_index >= source_steps - 1)
+    if not torch.isfinite(search_start_index).all():
+        raise ValueError("search_start_index is outside the teacher timeline")
+    rounded_search_start = search_start_index.round()
+    if (search_start_index != rounded_search_start).any():
+        raise ValueError("search_start_index must contain integer frame indices")
+    search_start_frames = rounded_search_start.long()
+    if (
+        (search_start_frames < 1) | (search_start_frames >= source_steps - 1)
     ).any():
         raise ValueError("search_start_index is outside the teacher timeline")
-    search_start_frames = search_start_index.round().long()
 
     boundary_joint_valid = velocity_valid[
         torch.arange(batch, device=pose3d.device), search_start_frames

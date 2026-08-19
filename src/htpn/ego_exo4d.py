@@ -90,6 +90,7 @@ def audit_egopose_coverage(
     if min_baseline_frames < 1 or max_gap_frames < 0:
         raise ValueError("coverage frame limits are invalid")
     min_search_frames = max(2, math.ceil(min_duration_seconds * fps))
+    min_baseline_frames = max(min_baseline_frames, min_search_frames + 1)
     pose_dir = Path(pose_dir)
     frame_cache: dict[str, dict[int, set[str]] | None] = {}
 
