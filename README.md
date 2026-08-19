@@ -125,10 +125,13 @@ The loss also returns `view_supervised_samples`, `transition_supervised_parts`,
 `order_supervised_pairs`, and `hierarchy_supervised_edges`. Log these counts during training and
 fail an experiment at the epoch level if privileged supervision coverage is unexpectedly zero.
 
-The 3D teacher compares each part's centre velocity, internal angular velocity, and internal motion
-speed with their robust baselines. Translations, rotations, articulated deformation, and direction
-changes can therefore trigger an onset while unchanged continuous motion does not. The transition
-likelihood begins at the explicit onset-search index and stops at the observed
+The 3D teacher compares each part's centre velocity, signed internal deformation matrix, and
+residual internal speed with their robust baselines. The deformation matrix retains rotation,
+expansion, contraction, and shear direction, so these changes can trigger an onset while unchanged
+continuous motion does not. Each part locks its available joint set at the search boundary. A
+locked joint disappearing right-censors that part, while a newly visible joint cannot change the
+aggregation mid-window. The transition likelihood begins at the explicit onset-search index and
+stops at the observed
 onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
 without enough valid 3D context are masked out. After onset search begins, the first missing
 source-frame interval right-censors that part; later valid frames cannot resume supervision across

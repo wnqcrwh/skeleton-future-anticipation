@@ -192,12 +192,22 @@ def audit_egopose_coverage(
         anchor_supported = bounded_support(anchor_observed)
         signal_results: dict[str, tuple[bool, bool, bool]] = {}
         for name, required_joints in EGOPOSE_PART_JOINTS.items():
+            search_start = timeline.search_start_index
+            boundary_joints = (
+                frame_joints[search_start] & frame_joints[search_start - 1]
+            )
+            fixed_joints = set(required_joints) & boundary_joints
+            if not (
+                anchor_supported[search_start]
+                and anchor_supported[search_start - 1]
+            ):
+                fixed_joints.clear()
             available = [
-                supported and bool(set(required_joints) & joints)
+                supported and bool(fixed_joints) and fixed_joints <= joints
                 for supported, joints in zip(anchor_supported, frame_joints)
             ]
             signal_results[name] = coverage(
-                available, timeline.search_start_index, valid_end
+                available, search_start, valid_end
             )
         root_available = [
             supported and bool(joints)

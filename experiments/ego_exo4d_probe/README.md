@@ -10,14 +10,15 @@ produce enough causal anticipation windows. It does not download or decode video
    interval `[s-h-L, s-h)`. Discard segments that start too early.
 3. Request a 3D teacher window `[s-1.0,s+1.0]`: use the first 0.5 seconds as baseline and
    search for preparatory onset from `s-0.5`; clip at the target segment or pose track and
-   right-censor the unavailable remainder. Within the search interval, the first missing pose bin
-   also censors that part; supervision never jumps across a tracking gap.
+   right-censor the unavailable remainder. Lock each part's available joints at the search
+   boundary; the first missing locked joint censors that part, and later joints cannot enter the
+   aggregation. Supervision never jumps across a tracking gap.
 4. Use synchronized future Aria RGB `[s, s+d]` only as a semantic training-time teacher.
 5. Encode local parts and global root motion with anatomical parent/child message passing and the
    multi-scale skeleton Transformer.
 6. Predict independent local-part/root motion-change onset hazards and a future-view embedding
-   conditioned on `h`; the 3D teacher detects sustained velocity-vector changes, including
-   direction reversals.
+   conditioned on `h`; the 3D teacher detects sustained centre-motion and signed internal
+   deformation changes, including rotation, expansion, contraction, shear, and reversals.
 7. Route a dynamic body tube from predicted future parts and a soft object tube from the predicted
    view, uniformly sample 16 frames, then encode both with one shared X3D-S.
 8. Predict the official whole keystep label. At inference, remove both future teachers.
@@ -47,8 +48,9 @@ PYTHONPATH=src python3 experiments/ego_exo4d_probe/audit.py \
 When `--pose-dir` is present, the report checks teacher frames inside every action window rather
 than merely counting JSON files. `teacher_usable_windows` requires at least five baseline motion
 frames and three consecutive searchable motion frames beginning at the search boundary. The
-configured gap limit applies only to interpolation of a reliable bilateral root anchor; a missing
-local-part observation censors that part immediately, matching the training loss. Isolated
+configured gap limit applies only to interpolation of a reliable bilateral root anchor. Local-part
+coverage uses the fixed joints visible at the search boundary; losing one censors the part and
+newly visible joints are ignored, matching the training loss. Isolated
 annotations do not count as velocity observations, while a missing suffix remains valid
 right-censoring. Coordinates must be finite, and motion supervision requires a bilateral hip or
 shoulder reference. The report includes `teacher_usable_by_part`, root coverage, all-body-part

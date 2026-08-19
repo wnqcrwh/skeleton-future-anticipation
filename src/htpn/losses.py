@@ -155,26 +155,48 @@ def future_3d_onset_target(
     velocity[:, 1:] = (normalized[:, 1:] - normalized[:, :-1]) * fps
     velocity_valid = torch.zeros_like(valid)
     velocity_valid[:, 1:] = valid[:, 1:] & valid[:, :-1]
-    weights = membership[None, None].to(
+    batch, source_steps = pose3d.shape[:2]
+    search_start_index = search_start_index.reshape(-1).to(
         device=pose3d.device, dtype=pose3d.dtype
-    ) * velocity_valid[:, :, None]
+    )
+    if search_start_index.shape[0] != batch:
+        raise ValueError("search_start_index must contain one value per sample")
+    if not torch.isfinite(search_start_index).all() or (
+        (search_start_index < 1) | (search_start_index >= source_steps - 1)
+    ).any():
+        raise ValueError("search_start_index is outside the teacher timeline")
+    search_start_frames = search_start_index.round().long()
+
+    boundary_joint_valid = velocity_valid[
+        torch.arange(batch, device=pose3d.device), search_start_frames
+    ]
+    fixed_membership = membership.to(device=pose3d.device, dtype=torch.bool)[None]
+    fixed_membership = fixed_membership & boundary_joint_valid[:, None]
+    weights = fixed_membership[:, None].to(pose3d.dtype).expand(
+        -1, source_steps, -1, -1
+    )
     denominator = weights.sum(dim=-1)
     part_velocity = torch.einsum("btpv,btvc->btpc", weights, velocity)
     part_velocity = part_velocity / denominator.clamp_min(1)[..., None]
-    part_valid = denominator > 0
+    part_valid = (~fixed_membership[:, None] | velocity_valid[:, :, None]).all(dim=-1)
+    part_valid = part_valid & fixed_membership.any(dim=-1)[:, None]
     part_position = torch.einsum("btpv,btvc->btpc", weights, normalized)
     part_position = part_position / denominator.clamp_min(1)[..., None]
     relative_position = normalized[:, :, None] - part_position[:, :, :, None]
     relative_velocity = velocity[:, :, None] - part_velocity[:, :, :, None]
-    angular_velocity = torch.cross(relative_position, relative_velocity, dim=-1)
-    angular_velocity = torch.einsum("btpv,btpvc->btpc", weights, angular_velocity)
-    angular_velocity = angular_velocity / denominator.clamp_min(1)[..., None]
+    deformation = torch.einsum(
+        "btpv,btpvi,btpvj->btpij",
+        weights,
+        relative_position,
+        relative_velocity,
+    )
+    deformation = deformation / denominator.clamp_min(1)[..., None, None]
     internal_speed = torch.einsum(
         "btpv,btpv->btp", weights, relative_velocity.square().sum(dim=-1)
     )
     internal_speed = (internal_speed / denominator.clamp_min(1)).sqrt()
     part_motion = torch.cat(
-        (part_velocity, angular_velocity, internal_speed[..., None]), dim=-1
+        (part_velocity, deformation.flatten(-2), internal_speed[..., None]), dim=-1
     )
 
     root_velocity = torch.zeros_like(root_normalized)
@@ -188,18 +210,6 @@ def future_3d_onset_target(
     root_motion = F.pad(root_velocity[:, :, None], (0, part_motion.shape[-1] - 3))
     motion_descriptor = torch.cat((part_motion, root_motion), dim=2)
     motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
-
-    batch, source_steps = pose3d.shape[:2]
-    search_start_index = search_start_index.reshape(-1).to(
-        device=pose3d.device, dtype=pose3d.dtype
-    )
-    if search_start_index.shape[0] != batch:
-        raise ValueError("search_start_index must contain one value per sample")
-    if not torch.isfinite(search_start_index).all() or (
-        (search_start_index < 1) | (search_start_index >= source_steps - 1)
-    ).any():
-        raise ValueError("search_start_index is outside the teacher timeline")
-    search_start_frames = search_start_index.round().long()
 
     source_time = torch.arange(
         source_steps, device=pose3d.device, dtype=pose3d.dtype

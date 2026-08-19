@@ -365,6 +365,80 @@ def test_future_3d_teacher_detects_internal_head_rotation() -> None:
     assert not constant_events[0, 0]
 
 
+def test_future_3d_teacher_censors_when_fixed_part_joints_disappear() -> None:
+    pose = torch.zeros(1, 46, 17, 3)
+    pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+    pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+    head = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [-0.2, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.0, -0.2, 0.0],
+            [0.0, 0.2, 0.0],
+        ]
+    )
+    for frame in range(pose.shape[1]):
+        angle = torch.tensor(0.12 * frame)
+        rotation = torch.tensor(
+            [
+                [angle.cos(), -angle.sin(), 0.0],
+                [angle.sin(), angle.cos(), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        pose[:, frame, :5] = head @ rotation.T
+    valid = torch.ones(1, 46, 17, dtype=torch.bool)
+    valid[:, 18:, 3:5] = False
+
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, time_valid, supervised = future_3d_onset_target(
+        pose,
+        valid,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    assert supervised[0, 0]
+    assert not events[0, 0]
+    assert time_valid[0, :, 0].any() and not time_valid[0, -1, 0]
+
+
+def test_future_3d_teacher_detects_signed_internal_deformation_change() -> None:
+    membership = part_membership_matrix(coco17_parts(), 17)
+
+    def deform(reverse: bool) -> torch.Tensor:
+        pose = torch.zeros(1, 46, 17, 3)
+        pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+        pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+        for frame in range(pose.shape[1]):
+            distance = 0.01 * frame
+            if reverse and frame >= 18:
+                distance = 0.01 * 18 - 0.01 * (frame - 18)
+            pose[:, frame, 1, 0] = -0.2 - distance
+            pose[:, frame, 2, 0] = 0.2 + distance
+            pose[:, frame, 3, 1], pose[:, frame, 4, 1] = -0.2, 0.2
+        return pose
+
+    _, constant_events, _, _ = future_3d_onset_target(
+        deform(False),
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    _, reversing_events, _, supervised = future_3d_onset_target(
+        deform(True),
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    assert supervised[0, 0]
+    assert not constant_events[0, 0]
+    assert reversing_events[0, 0]
+
+
 def test_transition_order_changes_routing_and_action_logits() -> None:
     torch.manual_seed(7)
     model = small_model().eval()

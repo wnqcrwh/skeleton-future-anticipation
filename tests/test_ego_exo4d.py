@@ -180,6 +180,21 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     assert short_gap["teacher_windows_with_contiguous_search"] == 0
     assert short_gap["teacher_usable_windows"] == 0
 
+    lost_head_joints: dict[str, list[dict]] = {}
+    for frame in range(40, 57):
+        names = joint_names
+        if frame >= 47:
+            names = tuple(
+                name for name in joint_names if name not in {"right-eye", "right-ear"}
+            )
+        lost_head_joints.update(annotation([frame], names))
+    pose_path.write_text(json.dumps(lost_head_joints), encoding="utf-8")
+    fixed_set = audit_egopose_coverage(
+        window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
+    )
+    assert fixed_set["teacher_usable_by_part"]["head"] == 0
+    assert fixed_set["teacher_usable_by_part"]["torso"] == 1
+
 
 def test_timestamp_to_frame_uses_half_up_rounding() -> None:
     assert timestamp_to_frame(0.05, 10) == 1
