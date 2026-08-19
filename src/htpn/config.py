@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 
@@ -55,24 +56,46 @@ class SkeletonFutureConfig:
     slices: tuple[TemporalSlice, ...] = field(default_factory=default_slices)
 
     def __post_init__(self) -> None:
+        if self.num_classes <= 0:
+            raise ValueError("num_classes must be positive")
+        if self.num_joints != 17:
+            raise ValueError("num_joints must be 17 for the COCO-17 skeleton layout")
         if self.pose_channels != 3:
             raise ValueError("pose_channels must be 3 for normalized x, y, confidence")
+        if self.fps <= 0:
+            raise ValueError("fps must be positive")
+        if min(self.skeleton_dim, self.visual_dim, self.video_dim) <= 0:
+            raise ValueError("model dimensions must be positive")
+        if self.num_heads <= 0:
+            raise ValueError("num_heads must be positive")
+        if self.skeleton_dim % 2:
+            raise ValueError("skeleton_dim must be even for continuous-time embeddings")
         if self.skeleton_dim % self.num_heads:
             raise ValueError("skeleton_dim must be divisible by num_heads")
+        if self.skeleton_layers < 1 or self.future_layers < 1:
+            raise ValueError("skeleton_layers and future_layers must be positive")
+        if self.mlp_ratio <= 0:
+            raise ValueError("mlp_ratio must be positive")
         if self.scout_frames < 2:
             raise ValueError("scout_frames must be at least 2 for trajectory routing")
         if self.future_transition_steps < 2:
             raise ValueError("future_transition_steps must be at least 2")
-        if self.transition_prior_weight < 0:
+        if not math.isfinite(self.transition_prior_weight) or self.transition_prior_weight < 0:
             raise ValueError("transition_prior_weight must be non-negative")
-        if not 0 <= self.min_pose_confidence < 1:
+        if not math.isfinite(self.min_pose_confidence) or not 0 <= self.min_pose_confidence < 1:
             raise ValueError("min_pose_confidence must be in [0, 1)")
         if self.root_smoothing_frames < 1 or self.root_smoothing_frames % 2 == 0:
             raise ValueError("root_smoothing_frames must be a positive odd number")
         if self.max_root_gap_frames < 0:
             raise ValueError("max_root_gap_frames must be non-negative")
-        if not 0 < self.crop_fraction <= 1:
+        if self.patch_size < 1 or self.crop_size < 1:
+            raise ValueError("patch_size and crop_size must be positive")
+        if not math.isfinite(self.crop_fraction) or not 0 < self.crop_fraction <= 1:
             raise ValueError("crop_fraction must be in (0, 1]")
+        if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
+            raise ValueError("dropout must be in [0, 1)")
+        if not self.slices:
+            raise ValueError("slices must contain at least one temporal scale")
 
     @property
     def observation_frames(self) -> int:

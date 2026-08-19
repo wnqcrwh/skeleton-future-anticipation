@@ -15,8 +15,8 @@ from .temporal import bounded_interpolation_valid, interpolate_missing
 class ContinuousTimeEmbedding(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
-        if dim % 2:
-            raise ValueError("dim must be even")
+        if dim <= 0 or dim % 2:
+            raise ValueError("dim must be positive and even")
         self.register_buffer("frequencies", torch.logspace(0, 2, dim // 2), persistent=False)
         self.projection = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim))
 
@@ -30,6 +30,8 @@ class DINOv2Encoder(nn.Module):
 
     def __init__(self, backbone: nn.Module, patch_size: int = 14) -> None:
         super().__init__()
+        if patch_size < 1:
+            raise ValueError("patch_size must be positive")
         self.backbone = backbone
         self.patch_size = patch_size
         self.register_buffer(
@@ -62,6 +64,8 @@ class X3DFeatureEncoder(nn.Module):
 
     def __init__(self, backbone: nn.Module, output_dim: int) -> None:
         super().__init__()
+        if output_dim < 1:
+            raise ValueError("output_dim must be positive")
         self.backbone = backbone
         self.output_dim = output_dim
         self.register_buffer(
@@ -476,6 +480,10 @@ class SkeletonTransitionEncoder(nn.Module):
                 f"Expected at least {self.config.observation_frames} pose frames, "
                 f"received {pose.shape[1]}"
             )
+        model_parameter = self.joint_projection[0].weight
+        if pose.device != model_parameter.device:
+            raise ValueError("pose and skeleton encoder must be on the same device")
+        pose = pose[:, -self.config.observation_frames :].to(dtype=model_parameter.dtype)
         horizon = horizon.reshape(-1).to(device=pose.device, dtype=pose.dtype)
         if horizon.shape[0] != pose.shape[0]:
             raise ValueError("horizon must contain one value per sample")
@@ -651,7 +659,9 @@ class ObjectRouter(nn.Module):
         self, visual_dim: int, temperature: float = 0.1, local_radius: int = 1
     ) -> None:
         super().__init__()
-        if temperature <= 0 or local_radius < 0:
+        if visual_dim < 1:
+            raise ValueError("visual_dim must be positive")
+        if not math.isfinite(temperature) or temperature <= 0 or local_radius < 0:
             raise ValueError("temperature must be positive and local_radius non-negative")
         self.temperature = temperature
         self.local_radius = local_radius
@@ -664,9 +674,19 @@ class ObjectRouter(nn.Module):
         patch_tokens: torch.Tensor,
         grid_size: tuple[int, int],
     ) -> dict[str, torch.Tensor]:
+        if future_view.ndim != 2:
+            raise ValueError("future_view must have shape [B, D]")
         if patch_tokens.ndim != 4:
             raise ValueError("patch_tokens must have shape [B, A, N, D]")
         height, width = grid_size
+        if height < 1 or width < 1:
+            raise ValueError("grid_size dimensions must be positive")
+        if future_view.shape[0] != patch_tokens.shape[0]:
+            raise ValueError("future_view and patch_tokens batch sizes differ")
+        if future_view.shape[1] != self.query_projection.in_features:
+            raise ValueError("future_view feature size does not match visual_dim")
+        if patch_tokens.shape[-1] != self.key_projection.in_features:
+            raise ValueError("patch token feature size does not match visual_dim")
         if patch_tokens.shape[2] != height * width:
             raise ValueError("grid_size does not match patch count")
         query = F.normalize(self.query_projection(future_view), dim=-1)
@@ -699,19 +719,34 @@ class ObjectRouter(nn.Module):
         )
         local_attention = attention * local
         local_attention = local_attention / local_attention.sum(dim=-1, keepdim=True)
-        centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
+        local_centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
+        soft_centers = torch.einsum("ban,nc->bac", attention, coordinates)
+        centers = soft_centers + (local_centers - soft_centers).detach()
         return {"attention": attention, "centers": centers, "confidence": confidence}
 
 
 class TubeCropper(nn.Module):
     def __init__(self, crop_size: int, crop_fraction: float) -> None:
         super().__init__()
+        if crop_size < 1:
+            raise ValueError("crop_size must be positive")
+        if not math.isfinite(crop_fraction) or not 0 < crop_fraction <= 1:
+            raise ValueError("crop_fraction must be in (0, 1]")
         self.crop_size = crop_size
         self.crop_fraction = crop_fraction
 
     def forward(self, video: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
-        if video.ndim != 5 or centers.ndim != 3 or centers.shape[-1] != 2:
+        if (
+            video.ndim != 5
+            or video.shape[2] != 3
+            or centers.ndim != 3
+            or centers.shape[-1] != 2
+        ):
             raise ValueError("video must be [B,T,3,H,W] and centers must be [B,A,2]")
+        if video.shape[1] == 0 or centers.shape[1] == 0:
+            raise ValueError("video and centers must contain at least one time step")
+        if not video.is_floating_point() or not centers.is_floating_point():
+            raise ValueError("video and centers must be floating point")
         batch, frames, channels, _, _ = video.shape
         if centers.shape[0] != batch:
             raise ValueError("video and centers batch sizes differ")
@@ -831,7 +866,13 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video and tracked_pose batch sizes differ")
         if tracked_pose.device != exo_video.device:
             raise ValueError("exo_video and tracked_pose must be on the same device")
-        horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=exo_video.dtype)
+        model_parameter = self.classifier.weight
+        if exo_video.device != model_parameter.device:
+            raise ValueError("model and inputs must be on the same device")
+        model_dtype = model_parameter.dtype
+        exo_video = exo_video.to(dtype=model_dtype)
+        tracked_pose = tracked_pose.to(dtype=model_dtype)
+        horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=model_dtype)
         if horizon.shape[0] != exo_video.shape[0]:
             raise ValueError("horizon must contain one value per sample")
         if not torch.isfinite(horizon).all() or (horizon < 0.5).any():
@@ -866,6 +907,7 @@ class SkeletonFutureAnticipator(nn.Module):
             )
             if (valid_pixels & invalid_values).any():
                 raise ValueError("valid future ego frames must contain RGB in [0, 1]")
+            future_ego_video = future_ego_video.to(dtype=model_dtype)
             safe_future_ego_video = torch.where(
                 valid_pixels, future_ego_video, torch.zeros_like(future_ego_video)
             )

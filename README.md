@@ -125,16 +125,16 @@ without enough valid 3D context are masked out. After onset search begins, the f
 right-censors that part; later valid frames cannot resume supervision across the gap. Source frames
 and onset events share the same frame-to-bin map, so a real event cannot land in an unobserved bin.
 The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
-routing is soft in both training and inference. Its crop centre is a differentiable local centroid
-around the strongest attention mode, preventing two distant peaks from routing to empty space
-between objects.
+routing uses the local centroid around the strongest mode in the forward pass, preventing two
+distant peaks from routing to empty space between objects. A straight-through global soft centroid
+supplies backward gradients to every patch, including candidates outside the selected local mode.
 
 ## Input contract
 
 ```python
 outputs = model(
     exo_video,          # [B, T_video, 3, H, W], RGB in [0, 1]
-    tracked_pose,       # [B, 60, 17, 3], past 2D x/y/confidence
+    tracked_pose,       # [B, T>=60, 17, 3], most recent 60 frames are used
     horizon,            # [B], seconds before target action
     future_ego_video,   # optional training-only [B, T_future, 3, H, W]
     future_ego_valid,   # optional training-only [B, T_future] padding mask
@@ -158,7 +158,10 @@ interpolation is independently bounded by `max_root_gap_seconds=0.2`.
 `grid_sample`. Non-finite coordinates and confidence below `min_pose_confidence` are masked before
 motion computation; finite, confident coordinates outside this range are rejected. Consecutive
 frames must belong to the same target person. A sequence with no valid skeleton frame is rejected
-rather than silently routing to the image centre.
+rather than silently routing to the image centre. If more than 60 pose frames are supplied, only
+the most recent configured observation window is used; `exo_video` must cover that same time
+interval even when RGB is temporally subsampled. Floating inputs are cast to the model parameter
+dtype after range and finiteness validation.
 
 Raw `step_unique_id` values are not class indices. The annotation loader requires the official
 `label_mapping.csv` when processed `label_id` values are absent.

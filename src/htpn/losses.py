@@ -26,18 +26,20 @@ def future_3d_onset_target(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract robust local-part and global-root onset events from future 3D pose."""
 
-    if pose3d.ndim != 4 or pose3d.shape[-1] != 3:
-        raise ValueError("pose3d must have shape [B, T, V, 3]")
+    if pose3d.ndim != 4 or pose3d.shape[2:] != (17, 3):
+        raise ValueError("pose3d must have shape [B, T, 17, 3] in COCO-17 order")
     if not pose3d.is_floating_point():
         raise ValueError("pose3d must be floating point")
     if membership.ndim != 2 or not membership.shape[0]:
-        raise ValueError("membership must have shape [P, V]")
+        raise ValueError("membership must have shape [P, 17]")
     if pose3d.shape[2] != membership.shape[1]:
         raise ValueError("pose3d joint count does not match part membership")
     if valid3d is None:
         valid3d = torch.isfinite(pose3d).all(dim=-1)
     if valid3d.shape != pose3d.shape[:-1]:
-        raise ValueError("valid3d must have shape [B, T, V]")
+        raise ValueError("valid3d must have shape [B, T, 17]")
+    if valid3d.dtype != torch.bool:
+        raise ValueError("valid3d must be boolean")
     if pose3d.shape[1] < 3:
         raise ValueError("pose3d must contain at least three frames")
     numeric_options = (
@@ -294,6 +296,32 @@ class SkeletonFutureLoss(nn.Module):
         num_joints: int = 17,
     ) -> None:
         super().__init__()
+        loss_weights = (
+            skeleton_weight,
+            view_weight,
+            transition_weight,
+            order_weight,
+            hierarchy_weight,
+            smoothness_weight,
+            entropy_weight,
+        )
+        if not all(math.isfinite(weight) and weight >= 0 for weight in loss_weights):
+            raise ValueError("loss weights must be finite and non-negative")
+        teacher_options = (
+            onset_threshold_z,
+            teacher_fps,
+            onset_min_speed,
+            onset_min_duration,
+            max_root_gap_seconds,
+        )
+        if not all(math.isfinite(value) for value in teacher_options):
+            raise ValueError("teacher timing and motion thresholds must be finite")
+        if onset_threshold_z <= 0 or teacher_fps <= 0:
+            raise ValueError("onset_threshold_z and teacher_fps must be positive")
+        if onset_min_speed < 0 or onset_min_duration <= 0 or max_root_gap_seconds < 0:
+            raise ValueError("teacher motion threshold and duration are invalid")
+        if num_joints != 17:
+            raise ValueError("num_joints must be 17 for COCO-17 teacher targets")
         self.skeleton_weight = skeleton_weight
         self.view_weight = view_weight
         self.transition_weight = transition_weight

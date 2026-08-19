@@ -9,6 +9,7 @@ from htpn import (
     SkeletonFutureConfig,
     SkeletonFutureLoss,
     TemporalSlice,
+    TubeCropper,
     X3DFeatureEncoder,
     coco17_parts,
     future_3d_onset_target,
@@ -62,6 +63,65 @@ def small_model() -> SkeletonFutureAnticipator:
         scene_encoder=DINOv2Encoder(FakeDINOv2(), patch_size=8),
         tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"num_classes": 0},
+        {"num_joints": 10},
+        {"fps": 0},
+        {"skeleton_dim": 0},
+        {"skeleton_dim": 33, "num_heads": 3},
+        {"num_heads": 0},
+        {"skeleton_layers": 0},
+        {"future_layers": 0},
+        {"mlp_ratio": 0},
+        {"patch_size": 0},
+        {"crop_size": 0},
+        {"dropout": 1.0},
+        {"transition_prior_weight": float("nan")},
+        {"min_pose_confidence": float("nan")},
+        {"crop_fraction": float("nan")},
+        {"slices": ()},
+    ),
+)
+def test_config_rejects_invalid_model_contracts(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        SkeletonFutureConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"transition_weight": -1.0},
+        {"view_weight": float("nan")},
+        {"teacher_fps": 0.0},
+        {"onset_threshold_z": 0.0},
+        {"onset_min_speed": -1.0},
+        {"onset_min_duration": 0.0},
+        {"max_root_gap_seconds": -1.0},
+        {"num_joints": 16},
+    ),
+)
+def test_loss_rejects_invalid_training_contracts(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        SkeletonFutureLoss(**kwargs)
+
+
+def test_public_visual_modules_reject_invalid_shapes_and_sizes() -> None:
+    with pytest.raises(ValueError, match="patch_size"):
+        DINOv2Encoder(FakeDINOv2(), patch_size=0)
+    with pytest.raises(ValueError, match="output_dim"):
+        X3DFeatureEncoder(fake_x3d(), output_dim=0)
+    with pytest.raises(ValueError, match="crop_size"):
+        TubeCropper(crop_size=0, crop_fraction=0.5)
+
+    router = ObjectRouter(visual_dim=2)
+    with pytest.raises(ValueError, match="future_view"):
+        router(torch.ones(1, 1, 2), torch.ones(1, 1, 1, 2), (1, 1))
+    with pytest.raises(ValueError, match="positive"):
+        router(torch.ones(1, 2), torch.ones(1, 1, 1, 2), (0, 1))
 
 
 def past_inputs(model: SkeletonFutureAnticipator, batch: int = 2) -> tuple[torch.Tensor, ...]:
@@ -763,6 +823,24 @@ def test_3d_teacher_requires_explicit_timeline_indices() -> None:
             search_start_index=torch.tensor([15.0]),
             fps=float("nan"),
         )
+    with pytest.raises(ValueError, match="boolean"):
+        future_3d_onset_target(
+            pose3d,
+            valid3d.float(),
+            membership,
+            num_steps=15,
+            boundary_index=torch.tensor([15.0]),
+            search_start_index=torch.tensor([15.0]),
+        )
+    with pytest.raises(ValueError, match="COCO-17"):
+        future_3d_onset_target(
+            pose3d[:, :, :12],
+            valid3d[:, :, :12],
+            membership[:, :12],
+            num_steps=15,
+            boundary_index=torch.tensor([15.0]),
+            search_start_index=torch.tensor([15.0]),
+        )
 
 
 def test_rejects_all_masked_final_observation_window() -> None:
@@ -770,8 +848,38 @@ def test_rejects_all_masked_final_observation_window() -> None:
     frames = model.config.observation_frames
     pose = torch.zeros(1, 2 * frames, 17, 3)
     pose[:, :frames, :, 2] = 1
-    with pytest.raises(ValueError, match="final observation window"):
+    with pytest.raises(ValueError, match="valid skeleton frame"):
         model.skeleton_encoder(pose, torch.ones(1))
+
+
+def test_long_pose_is_cropped_to_the_configured_observation_window() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    older_pose = pose.clone()
+    older_pose[..., :2] *= -1
+    long_pose = torch.cat((older_pose, pose), dim=1)
+    with torch.no_grad():
+        baseline = model(exo, pose, horizon)
+        outputs = model(exo, long_pose, horizon)
+    assert outputs["frame_part_weights"].shape[1] == model.config.observation_frames
+    assert torch.allclose(outputs["body_centers"], baseline["body_centers"])
+    assert torch.allclose(outputs["logits"], baseline["logits"])
+
+
+def test_floating_inputs_are_cast_to_model_dtype() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, future = past_inputs(model, batch=1)
+    future_valid = torch.ones(future.shape[:2], dtype=torch.bool)
+    with torch.no_grad():
+        outputs = model(
+            exo.double(),
+            pose.double(),
+            horizon.double(),
+            future.double(),
+            future_valid,
+        )
+    assert outputs["logits"].dtype == model.classifier.weight.dtype
+    assert outputs["teacher_view"].dtype == model.classifier.weight.dtype
 
 
 def test_object_route_is_identical_in_train_and_eval() -> None:
@@ -800,13 +908,16 @@ def test_object_router_stays_near_one_mode_for_bimodal_attention() -> None:
         router.key_projection.weight.copy_(torch.eye(2))
         router.key_projection.bias.zero_()
     patches = torch.tensor(
-        [[[[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0]]]]
+        [[[[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.99, 0.01]]]],
+        requires_grad=True,
     )
     routed = router(torch.tensor([[1.0, 0.0]]), patches, (1, 5))
     assert torch.allclose(
         routed["attention"][0, 0, [0, 4]], torch.tensor([0.5, 0.5]), atol=1e-3
     )
     assert routed["centers"][0, 0, 0] < -0.7
+    routed["centers"][0, 0, 0].backward()
+    assert patches.grad[0, 0, 4].abs().sum() > 1e-6
 
 
 def test_rejects_short_or_fully_missing_pose() -> None:
