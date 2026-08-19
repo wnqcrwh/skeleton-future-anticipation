@@ -1,0 +1,21 @@
+{
+  "version": "VERSION 1.3",
+  "database": {
+    "synthetic_table/scan_01/dev3": {
+      "subset": "training",
+      "annotation": [
+        {"label": "pick up leg", "segment": [0, 90]},
+        {"label": "align leg", "segment": [90, 180]},
+        {"label": "screw leg", "segment": [180, 300]}
+      ]
+    },
+    "synthetic_table/scan_02/dev3": {
+      "subset": "testing",
+      "annotation": [
+        {"label": "pick up leg", "segment": [0, 80]},
+        {"label": "align leg", "segment": [80, 170]},
+        {"label": "screw leg", "segment": [170, 280]}
+      ]
+    }
+  }
+}
