@@ -309,6 +309,62 @@ def test_future_3d_teacher_detects_direction_change_not_constant_motion() -> Non
     assert reversing_events[0, right_wrist]
 
 
+def test_future_3d_teacher_detects_internal_head_rotation() -> None:
+    pose = torch.zeros(1, 46, 17, 3)
+    pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+    pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+    head = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [-0.2, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.0, -0.2, 0.0],
+            [0.0, 0.2, 0.0],
+        ]
+    )
+    pose[:, :, :5] = head
+    constant_rotation = pose.clone()
+    for frame in range(pose.shape[1]):
+        angle = torch.tensor(0.12 * frame)
+        rotation = torch.tensor(
+            [
+                [angle.cos(), -angle.sin(), 0.0],
+                [angle.sin(), angle.cos(), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        constant_rotation[:, frame, :5] = head @ rotation.T
+    for frame in range(18, pose.shape[1]):
+        angle = torch.tensor(0.12 * (frame - 17))
+        rotation = torch.tensor(
+            [
+                [angle.cos(), -angle.sin(), 0.0],
+                [angle.sin(), angle.cos(), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        pose[:, frame, :5] = head @ rotation.T
+
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, _, supervised = future_3d_onset_target(
+        pose,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    assert supervised[0, 0]
+    assert events[0, 0]
+    _, constant_events, _, _ = future_3d_onset_target(
+        constant_rotation,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    assert not constant_events[0, 0]
+
+
 def test_transition_order_changes_routing_and_action_logits() -> None:
     torch.manual_seed(7)
     model = small_model().eval()
@@ -1056,8 +1112,10 @@ def test_nonfinite_confidence_is_invalid() -> None:
         model(exo, pose.repeat(2, 1, 1, 1), horizon)
     with pytest.raises(ValueError, match="tracked_pose must have shape"):
         model(exo, torch.tensor(1.0), horizon)
-    with pytest.raises(ValueError, match="at least 0.5"):
-        model(exo, pose, torch.tensor([0.25]))
+    with torch.no_grad():
+        assert model(exo, pose, torch.tensor([0.25]))["logits"].shape == (1, 7)
+    with pytest.raises(ValueError, match="positive"):
+        model(exo, pose, torch.tensor([0.0]))
     invalid_exo = exo.clone()
     invalid_exo[:, 0, 0, 0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite RGB"):

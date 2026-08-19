@@ -864,8 +864,8 @@ class SkeletonFutureAnticipator(nn.Module):
         horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=model_dtype)
         if horizon.shape[0] != exo_video.shape[0]:
             raise ValueError("horizon must contain one value per sample")
-        if not torch.isfinite(horizon).all() or (horizon < 0.5).any():
-            raise ValueError("horizon values must be finite and at least 0.5 seconds")
+        if not torch.isfinite(horizon).all() or (horizon <= 0).any():
+            raise ValueError("horizon values must be finite and positive")
         if future_ego_valid is not None and future_ego_video is None:
             raise ValueError("future_ego_valid requires future_ego_video")
 

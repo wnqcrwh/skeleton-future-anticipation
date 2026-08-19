@@ -162,6 +162,20 @@ def future_3d_onset_target(
     part_velocity = torch.einsum("btpv,btvc->btpc", weights, velocity)
     part_velocity = part_velocity / denominator.clamp_min(1)[..., None]
     part_valid = denominator > 0
+    part_position = torch.einsum("btpv,btvc->btpc", weights, normalized)
+    part_position = part_position / denominator.clamp_min(1)[..., None]
+    relative_position = normalized[:, :, None] - part_position[:, :, :, None]
+    relative_velocity = velocity[:, :, None] - part_velocity[:, :, :, None]
+    angular_velocity = torch.cross(relative_position, relative_velocity, dim=-1)
+    angular_velocity = torch.einsum("btpv,btpvc->btpc", weights, angular_velocity)
+    angular_velocity = angular_velocity / denominator.clamp_min(1)[..., None]
+    internal_speed = torch.einsum(
+        "btpv,btpv->btp", weights, relative_velocity.square().sum(dim=-1)
+    )
+    internal_speed = (internal_speed / denominator.clamp_min(1)).sqrt()
+    part_motion = torch.cat(
+        (part_velocity, angular_velocity, internal_speed[..., None]), dim=-1
+    )
 
     root_velocity = torch.zeros_like(root_normalized)
     root_velocity[:, 1:] = (
@@ -171,7 +185,8 @@ def future_3d_onset_target(
     root_velocity_valid[:, 1:] = (
         root_frame_valid[:, 1:] & root_frame_valid[:, :-1]
     )
-    motion_velocity = torch.cat((part_velocity, root_velocity[:, :, None]), dim=2)
+    root_motion = F.pad(root_velocity[:, :, None], (0, part_motion.shape[-1] - 3))
+    motion_descriptor = torch.cat((part_motion, root_motion), dim=2)
     motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
 
     batch, source_steps = pose3d.shape[:2]
@@ -228,12 +243,12 @@ def future_3d_onset_target(
             ):
                 continue
             supervision_valid[sample, part] = True
-            baseline_velocity = motion_velocity[sample, baseline_valid, part]
-            baseline_center = torch.quantile(baseline_velocity, 0.5, dim=0)
-            velocity_change = (
-                motion_velocity[sample, :, part] - baseline_center
+            baseline_motion = motion_descriptor[sample, baseline_valid, part]
+            baseline_center = torch.quantile(baseline_motion, 0.5, dim=0)
+            motion_change = (
+                motion_descriptor[sample, :, part] - baseline_center
             ).norm(dim=-1)
-            baseline_change = velocity_change[baseline_valid]
+            baseline_change = motion_change[baseline_valid]
             median = torch.quantile(baseline_change, 0.5)
             mad = torch.quantile((baseline_change - median).abs(), 0.5)
             threshold = torch.maximum(
@@ -241,7 +256,7 @@ def future_3d_onset_target(
                 torch.as_tensor(min_motion_speed, device=pose3d.device),
             )
             active = (
-                (velocity_change > threshold)
+                (motion_change > threshold)
                 & motion_valid[sample, :, part]
             )
             if active.numel() < sustained_frames:

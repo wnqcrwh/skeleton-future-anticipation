@@ -104,9 +104,10 @@ latent target rather than a human-annotated onset label.
 For a target action beginning at `s`, the requested future 3D teacher window is
 `[s-1.0, s+1.0]`, independent of the prediction horizon. `[s-1.0, s-0.5)` estimates the motion
 baseline and onset search begins at `s-0.5`, so preparatory motion before the annotated action
-start can be supervised. Horizons shorter than 0.5 seconds are rejected to keep this search
-interval out of the student's observation. The safe observed end is clipped at the target action
-end or available pose data; the remainder is right-censored rather than padded.
+start can be supervised. The window builder requires each horizon to be at least the configured
+onset-search lead time, keeping teacher search frames out of the student's observation; the model
+itself accepts any positive deployment horizon. The safe observed end is clipped at the target
+action end or available pose data; the remainder is right-censored rather than padded.
 
 The objective is:
 
@@ -124,9 +125,10 @@ The loss also returns `view_supervised_samples`, `transition_supervised_parts`,
 `order_supervised_pairs`, and `hierarchy_supervised_edges`. Log these counts during training and
 fail an experiment at the epoch level if privileged supervision coverage is unexpectedly zero.
 
-The 3D teacher compares each part's velocity vector with its robust baseline velocity, so both
-speed changes and direction changes can trigger an onset while unchanged continuous motion does
-not. The transition likelihood begins at the explicit onset-search index and stops at the observed
+The 3D teacher compares each part's centre velocity, internal angular velocity, and internal motion
+speed with their robust baselines. Translations, rotations, articulated deformation, and direction
+changes can therefore trigger an onset while unchanged continuous motion does not. The transition
+likelihood begins at the explicit onset-search index and stops at the observed
 onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
 without enough valid 3D context are masked out. After onset search begins, the first missing
 source-frame interval right-censors that part; later valid frames cannot resume supervision across
