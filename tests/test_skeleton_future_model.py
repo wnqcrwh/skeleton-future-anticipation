@@ -208,7 +208,7 @@ def test_future_3d_teacher_recovers_first_part_onsets() -> None:
         search_start_index=torch.tensor([15.0]),
     )
     assert time_valid.any()
-    assert time_valid[0, :, 5].all()
+    assert time_valid[0, :-1, 5].all() and not time_valid[0, -1, 5]
     assert supervised[0, [0, 4, 5]].all()
     assert observed[0, [0, 4, 5]].all()
     head, right_elbow, right_wrist = onset[0, 0], onset[0, 4], onset[0, 5]
@@ -402,6 +402,45 @@ def test_future_3d_teacher_censors_when_fixed_part_joints_disappear() -> None:
     assert supervised[0, 0]
     assert not events[0, 0]
     assert time_valid[0, :, 0].any() and not time_valid[0, -1, 0]
+
+
+def test_future_3d_teacher_excludes_unconfirmable_tail_onsets() -> None:
+    pose = torch.zeros(1, 46, 17, 3)
+    pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+    pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+    pose[:, -1, 10, 0] = 1.0
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, time_valid, supervised = future_3d_onset_target(
+        pose,
+        None,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    right_wrist = 5
+    assert supervised[0, right_wrist]
+    assert not events[0, right_wrist]
+    assert not time_valid[0, -1, right_wrist]
+
+
+def test_future_3d_teacher_rejects_too_short_search_prefix() -> None:
+    pose = torch.zeros(1, 46, 17, 3)
+    pose[:, :, 5, 0], pose[:, :, 6, 0] = -0.5, 0.5
+    pose[:, :, 11, 0], pose[:, :, 12, 0] = -0.3, 0.3
+    valid = torch.ones(1, 46, 17, dtype=torch.bool)
+    valid[:, 16:, 10] = False
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, time_valid, supervised = future_3d_onset_target(
+        pose,
+        valid,
+        membership,
+        num_steps=15,
+        search_start_index=torch.tensor([15.0]),
+    )
+    right_wrist = 5
+    assert not supervised[0, right_wrist]
+    assert not events[0, right_wrist]
+    assert not time_valid[0, :, right_wrist].any()
 
 
 def test_future_3d_teacher_detects_signed_internal_deformation_change() -> None:
@@ -739,8 +778,9 @@ def test_empty_quantization_bins_do_not_censor_low_rate_teacher() -> None:
     )
     right_wrist = 5
     assert supervised[0, right_wrist] and events[0, right_wrist]
-    assert time_valid[0, -1, right_wrist]
-    assert time_valid[0, :, right_wrist].all()
+    valid_bins = torch.where(time_valid[0, :, right_wrist])[0]
+    assert time_valid[0, : valid_bins[-1] + 1, right_wrist].all()
+    assert not time_valid[0, valid_bins[-1] + 1 :, right_wrist].any()
     assert time_valid[0, onset[0, right_wrist], right_wrist]
 
 

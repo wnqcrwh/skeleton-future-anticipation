@@ -78,15 +78,18 @@ def audit_egopose_coverage(
     *,
     fps: float = 30.0,
     min_baseline_frames: int = 5,
-    min_search_frames: int = 3,
+    min_duration_seconds: float = 0.1,
     max_gap_frames: int = 6,
 ) -> dict[str, object]:
     """Measure teacher-frame coverage for each anticipation window."""
 
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("fps must be finite and positive")
-    if min_baseline_frames < 1 or min_search_frames < 1 or max_gap_frames < 0:
+    if not math.isfinite(min_duration_seconds) or min_duration_seconds <= 0:
+        raise ValueError("min_duration_seconds must be finite and positive")
+    if min_baseline_frames < 1 or max_gap_frames < 0:
         raise ValueError("coverage frame limits are invalid")
+    min_search_frames = max(2, math.ceil(min_duration_seconds * fps))
     pose_dir = Path(pose_dir)
     frame_cache: dict[str, dict[int, set[str]] | None] = {}
 

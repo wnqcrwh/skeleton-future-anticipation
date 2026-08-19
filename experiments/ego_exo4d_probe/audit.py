@@ -23,6 +23,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher-post-seconds", type=float, default=1.0)
     parser.add_argument("--pose-dir", type=Path)
     parser.add_argument("--pose-fps", type=float, default=30.0)
+    parser.add_argument("--onset-min-duration", type=float, default=0.1)
     parser.add_argument("--max-pose-gap-frames", type=int, default=6)
     parser.add_argument("--label-mapping", type=Path)
     return parser.parse_args()
@@ -49,6 +50,7 @@ def main() -> None:
             windows,
             args.pose_dir,
             fps=args.pose_fps,
+            min_duration_seconds=args.onset_min_duration,
             max_gap_frames=args.max_pose_gap_frames,
         )
 

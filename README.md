@@ -131,9 +131,11 @@ expansion, contraction, and shear direction, so these changes can trigger an ons
 continuous motion does not. Each part locks its available joint set at the search boundary. A
 locked joint disappearing right-censors that part, while a newly visible joint cannot change the
 aggregation mid-window. The transition likelihood begins at the explicit onset-search index and
-stops at the observed
-onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
-without enough valid 3D context are masked out. After onset search begins, the first missing
+stops at the observed onset or last source frame from which the configured sustained duration can
+still be verified. The final unconfirmable frames are right-censored rather than labelled as
+no-event evidence. The earlier baseline estimates the motion threshold only. Parts without one
+complete sustained search interval or enough valid 3D context are masked out. After onset search
+begins, the first missing
 source-frame interval right-censors that part; later valid frames cannot resume supervision across
 the gap. Source frames and onset events share the same frame-to-bin map over `[s-0.5, s+1.0]`, so
 baseline-only bins are

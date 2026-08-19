@@ -42,13 +42,15 @@ PYTHONPATH=src python3 experiments/ego_exo4d_probe/audit.py \
   data/ego_exo4d/annotations/keystep_benchmark/keystep_segment_train.json \
   --observation-seconds 4 --horizons 0.5 1 2 4 \
   --pose-dir data/ego_exo4d/annotations/ego_pose/train/body/annotation \
-  --pose-fps 30 --max-pose-gap-frames 6
+  --pose-fps 30 --onset-min-duration 0.1 --max-pose-gap-frames 6
 ```
 
 When `--pose-dir` is present, the report checks teacher frames inside every action window rather
 than merely counting JSON files. `teacher_usable_windows` requires at least five baseline motion
-frames and three consecutive searchable motion frames beginning at the search boundary. The
-configured gap limit applies only to interpolation of a reliable bilateral root anchor. Local-part
+frames and `max(2, ceil(pose_fps * onset_min_duration))` consecutive searchable motion frames
+beginning at the search boundary. This matches the loss's sustained-onset requirement and excludes
+an unconfirmable teacher suffix from negative supervision. The configured gap limit applies only
+to interpolation of a reliable bilateral root anchor. Local-part
 coverage uses the fixed joints visible at the search boundary; losing one censors the part and
 newly visible joints are ignored, matching the training loss. Isolated
 annotations do not count as velocity observations, while a missing suffix remains valid

@@ -183,7 +183,7 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     lost_head_joints: dict[str, list[dict]] = {}
     for frame in range(40, 57):
         names = joint_names
-        if frame >= 47:
+        if frame >= 46:
             names = tuple(
                 name for name in joint_names if name not in {"right-eye", "right-ear"}
             )

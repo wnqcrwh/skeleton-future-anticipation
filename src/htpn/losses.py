@@ -222,8 +222,14 @@ def future_3d_onset_target(
     searchable = source_time >= search_start_frames[:, None]
     censored = ((~motion_valid) & searchable[:, :, None]).long().cumsum(dim=1) > 0
     source_time_valid = motion_valid & searchable[:, :, None] & ~censored
+    sustained_frames = max(2, math.ceil(min_duration_seconds * fps))
+    confirmable_onset = torch.zeros_like(source_time_valid)
+    if sustained_frames <= source_steps:
+        confirmable_onset[:, : source_steps - sustained_frames + 1] = (
+            source_time_valid.unfold(1, sustained_frames, 1).all(dim=-1)
+        )
     last_valid_bin = torch.where(
-        source_time_valid,
+        confirmable_onset,
         source_bins[:, :, None],
         torch.full_like(source_bins[:, :, None], -1),
     ).amax(dim=1)
@@ -237,18 +243,17 @@ def future_3d_onset_target(
     )
     event_observed = torch.zeros_like(onset_bins, dtype=torch.bool)
     supervision_valid = torch.zeros_like(onset_bins, dtype=torch.bool)
-    sustained_frames = max(2, math.ceil(min_duration_seconds * fps))
     minimum_baseline = max(5, sustained_frames + 1)
     for sample in range(batch):
         search_start = int(search_start_frames[sample].item())
         for part in range(membership.shape[0] + 1):
             baseline_valid = torch.where(motion_valid[sample, :search_start, part])[0]
-            searchable_frames = torch.where(
-                source_time_valid[sample, search_start:, part]
+            confirmable_frames = torch.where(
+                confirmable_onset[sample, search_start:, part]
             )[0]
             if (
                 baseline_valid.numel() < minimum_baseline
-                or not searchable_frames.numel()
+                or not confirmable_frames.numel()
                 or not time_valid[sample, :, part].any()
             ):
                 continue
@@ -276,7 +281,7 @@ def future_3d_onset_target(
             candidates = torch.where(
                 sustained
                 & (candidate_time >= search_start)
-                & source_time_valid[sample, : sustained.shape[0], part]
+                & confirmable_onset[sample, : sustained.shape[0], part]
             )[0]
             if candidates.numel():
                 event_bin = source_bins[sample, candidates[0]]
