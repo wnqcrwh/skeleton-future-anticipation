@@ -189,7 +189,13 @@ def audit_egopose_coverage(
             is_valid and {"left-shoulder", "right-shoulder"} <= joints
             for is_valid, joints in zip(timeline.valid, frame_joints)
         ]
-        anchor_observed = hip_observed if any(hip_observed) else shoulder_observed
+        hip_coverage = sum(hip_observed)
+        shoulder_coverage = sum(shoulder_observed)
+        anchor_observed = (
+            hip_observed
+            if hip_coverage > 0 and 2 * hip_coverage >= shoulder_coverage
+            else shoulder_observed
+        )
         anchor_supported = bounded_support(anchor_observed)
         signal_results: dict[str, tuple[bool, bool, bool]] = {}
         for name, required_joints in EGOPOSE_PART_JOINTS.items():

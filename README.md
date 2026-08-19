@@ -59,10 +59,10 @@ and left/right ankle. A directed anatomical tree connects root to torso, torso t
 and elbows/knees to wrists/ankles. Zero-initialized gates let the model learn how strongly parent
 and child messages matter instead of imposing a fixed onset direction.
 
-The person-centric reference is fixed for the whole sample: use the unweighted bilateral pelvis
-midpoint when a valid hip pair exists anywhere, otherwise use the unweighted bilateral shoulder
-midpoint, otherwise the unweighted centre of the visible joints. Pose-confidence fluctuations
-therefore cannot move the reference on their own.
+The person-centric reference is fixed for the whole sample. Use the unweighted bilateral pelvis
+midpoint when it has at least half as many valid frames as the shoulder pair; otherwise use the
+better-covered bilateral shoulder midpoint. Fall back to the unweighted centre of visible joints
+only when neither pair exists. Pose-confidence fluctuations therefore cannot move the reference.
 Missing reference frames are interpolated without switching anchor type. Body scale likewise uses
 one canonical bilateral width for the sample. This prevents a missing hip from becoming a false
 whole-body transition. An additional root-motion stream retains normalized image-plane body

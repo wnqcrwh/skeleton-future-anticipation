@@ -232,8 +232,10 @@ class SkeletonTransitionEncoder(nn.Module):
         all_valid = all_valid[:, :, 0, 0]
         if not all_valid.any(dim=1).all():
             raise ValueError("Each pose sequence must contain at least one valid skeleton frame")
-        use_hip = hip_valid.any(dim=1)
-        use_shoulder = ~use_hip & shoulder_valid.any(dim=1)
+        hip_coverage = hip_valid.sum(dim=1)
+        shoulder_coverage = shoulder_valid.sum(dim=1)
+        use_hip = (hip_coverage > 0) & (2 * hip_coverage >= shoulder_coverage)
+        use_shoulder = ~use_hip & (shoulder_coverage > 0)
         reliable_reference = use_hip | use_shoulder
         root_source = torch.where(
             use_hip[:, None, None],
@@ -257,7 +259,11 @@ class SkeletonTransitionEncoder(nn.Module):
         confidence = confidence * root_supported[:, :, None, None]
         shoulder_pair = joint_valid[:, :, 5] & joint_valid[:, :, 6]
         hip_pair = joint_valid[:, :, 11] & joint_valid[:, :, 12]
-        use_shoulder_scale = shoulder_pair.any(dim=1)
+        shoulder_coverage = shoulder_pair.sum(dim=1)
+        hip_coverage = hip_pair.sum(dim=1)
+        use_shoulder_scale = (shoulder_coverage > 0) & (
+            2 * shoulder_coverage >= hip_coverage
+        )
         canonical_width = torch.where(
             use_shoulder_scale[:, None], shoulder_width, hip_width
         )

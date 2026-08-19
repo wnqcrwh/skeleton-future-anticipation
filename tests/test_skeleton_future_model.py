@@ -277,6 +277,35 @@ def test_fixed_pelvis_track_rejects_anchor_switch_motion() -> None:
     assert not events.any()
 
 
+def test_reference_uses_better_covered_bilateral_anchor() -> None:
+    model = small_model()
+    frames = model.config.observation_frames
+    pose2d = torch.zeros(1, frames, 17, 3)
+    pose2d[..., 0] = torch.linspace(-0.5, 0.5, 17)
+    pose2d[:, :, 5, 1] = pose2d[:, :, 6, 1] = -0.5
+    pose2d[:, :, 11, 1] = pose2d[:, :, 12, 1] = 0.3
+    pose2d[..., 2] = 1
+    pose2d[:, 1:, 11:13, 2] = 0
+    with torch.no_grad():
+        _, _, _, _, root_valid = model.skeleton_encoder._pose_features(pose2d)
+    assert root_valid.all()
+
+    pose3d, valid3d = future_pose(batch=1)
+    valid3d[:, :, 11:13] = False
+    valid3d[:, 0, 11:13] = True
+    membership = part_membership_matrix(coco17_parts(), 17)
+    _, events, _, supervised = future_3d_onset_target(
+        pose3d,
+        valid3d,
+        membership,
+        num_steps=15,
+        boundary_index=torch.tensor([15.0]),
+        search_start_index=torch.tensor([15.0]),
+    )
+    assert supervised[0, 5]
+    assert events[0, 5]
+
+
 def test_reference_center_ignores_confidence_fluctuation() -> None:
     model = small_model()
     frames = model.config.observation_frames

@@ -77,8 +77,10 @@ def future_3d_onset_target(
     hip_valid = hip_valid[:, :, 0, 0]
     shoulder_valid = shoulder_valid[:, :, 0, 0]
     all_valid = all_valid[:, :, 0, 0]
-    use_hip = hip_valid.any(dim=1)
-    use_shoulder = ~use_hip & shoulder_valid.any(dim=1)
+    hip_coverage = hip_valid.sum(dim=1)
+    shoulder_coverage = shoulder_valid.sum(dim=1)
+    use_hip = (hip_coverage > 0) & (2 * hip_coverage >= shoulder_coverage)
+    use_shoulder = ~use_hip & (shoulder_coverage > 0)
     reliable_reference = use_hip | use_shoulder
     root_source = torch.where(
         use_hip[:, None, None],
@@ -106,7 +108,11 @@ def future_3d_onset_target(
     hip_width = (coordinates[:, :, 11] - coordinates[:, :, 12]).norm(dim=-1)
     shoulder_pair = valid[:, :, 5] & valid[:, :, 6]
     hip_pair = valid[:, :, 11] & valid[:, :, 12]
-    use_shoulder_scale = shoulder_pair.any(dim=1)
+    shoulder_coverage = shoulder_pair.sum(dim=1)
+    hip_coverage = hip_pair.sum(dim=1)
+    use_shoulder_scale = (shoulder_coverage > 0) & (
+        2 * shoulder_coverage >= hip_coverage
+    )
     canonical_width = torch.where(
         use_shoulder_scale[:, None], shoulder_width, hip_width
     )

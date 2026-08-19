@@ -147,6 +147,17 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     assert covered["teacher_usable_windows"] == 1
     assert covered["teacher_usable_all_required_parts"] == 1
 
+    shoulder_frames = annotation(
+        list(range(40, 51)),
+        tuple(name for name in joint_names if "hip" not in name),
+    )
+    shoulder_frames.update(annotation([40], joint_names))
+    pose_path.write_text(json.dumps(shoulder_frames), encoding="utf-8")
+    better_covered_shoulders = audit_egopose_coverage(
+        window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
+    )
+    assert better_covered_shoulders["teacher_usable_all_required_parts"] == 1
+
     sparse_frames = list(range(40, 46)) + [50, 51, 52]
     pose_path.write_text(
         json.dumps(annotation(sparse_frames, joint_names)), encoding="utf-8"
