@@ -1,0 +1,51 @@
+{
+  "date": "04/02/2024",
+  "description": "Minimal schema fixture; no dataset media included",
+  "splits": "train",
+  "segments": [
+    {
+      "segment_name_list": [
+        "train/covid_07_6/start0.85598_end33.20377_aria02_214-1.mp4",
+        "train/covid_07_6/start0.85598_end33.20377_cam01.mp4",
+        "train/covid_07_6/start0.85598_end33.20377_cam02.mp4"
+      ],
+      "ego_segment_name": "train/covid_07_6/start0.85598_end33.20377_aria02_214-1.mp4",
+      "take_uid": "take-early",
+      "take_name": "covid_07_6",
+      "start_time": 0.85598,
+      "end_time": 33.20377,
+      "step_unique_id": 843,
+      "label_id": 35,
+      "step_name": "Unbox package"
+    },
+    {
+      "segment_name_list": [
+        "train/covid_07_6/start33.204_end56.61153_aria02_214-1.mp4",
+        "train/covid_07_6/start33.204_end56.61153_cam01.mp4",
+        "train/covid_07_6/start33.204_end56.61153_cam02.mp4"
+      ],
+      "ego_segment_name": "train/covid_07_6/start33.204_end56.61153_aria02_214-1.mp4",
+      "take_uid": "take-early",
+      "take_name": "covid_07_6",
+      "start_time": 33.204,
+      "end_time": 56.61153,
+      "step_unique_id": 824,
+      "label_id": 12,
+      "step_name": "Read the instructions"
+    },
+    {
+      "segment_name_list": [
+        "train/fair_cooking_05_2/start5.0_end9.0_aria03_214-1.mp4",
+        "train/fair_cooking_05_2/start5.0_end9.0_cam01.mp4"
+      ],
+      "ego_segment_name": "train/fair_cooking_05_2/start5.0_end9.0_aria03_214-1.mp4",
+      "take_uid": "take-cooking",
+      "take_name": "fair_cooking_05_2",
+      "start_time": 5.0,
+      "end_time": 9.0,
+      "step_unique_id": 1567,
+      "label_id": 0,
+      "step_name": "Stir the mixture"
+    }
+  ]
+}
