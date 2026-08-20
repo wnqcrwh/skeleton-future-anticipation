@@ -4,6 +4,7 @@ from torch import nn
 
 from skeleton_future_anticipation import (
     DINOv2Encoder,
+    GlobalContextBaseline,
     ObjectRouter,
     SkeletonFutureAnticipator,
     SkeletonFutureConfig,
@@ -65,6 +66,33 @@ def small_model() -> SkeletonFutureAnticipator:
         scene_encoder=DINOv2Encoder(FakeDINOv2(), patch_size=8),
         tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
     )
+
+
+def test_global_context_baselines_remove_future_routing() -> None:
+    model = small_model()
+    config = model.config
+    exo = torch.rand(2, 12, 3, 24, 32)
+    pose = torch.rand(2, 12, 17, 3)
+    pose[..., :2] = pose[..., :2] * 2 - 1
+    horizon = torch.tensor([0.5, 1.0])
+
+    rgb = GlobalContextBaseline(
+        config,
+        tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
+        use_skeleton=False,
+    )
+    fusion = GlobalContextBaseline(
+        config,
+        tube_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
+        use_skeleton=True,
+    )
+
+    assert rgb(exo, horizon)["logits"].shape == (2, config.num_classes)
+    outputs = fusion(exo, horizon, pose)
+    assert outputs["logits"].shape == (2, config.num_classes)
+    assert outputs["skeleton_logits"].shape == (2, config.num_classes)
+    assert not hasattr(fusion, "future_transition")
+    assert not hasattr(fusion, "object_router")
 
 
 def loss_without_pose_teacher(**kwargs: float) -> SkeletonFutureLoss:

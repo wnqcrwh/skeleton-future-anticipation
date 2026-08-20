@@ -248,7 +248,7 @@ def future_3d_onset_target(
     )
     event_observed = torch.zeros_like(onset_bins, dtype=torch.bool)
     supervision_valid = torch.zeros_like(onset_bins, dtype=torch.bool)
-    minimum_baseline = max(5, sustained_frames + 1)
+    minimum_baseline = max(4, math.ceil(0.15 * fps), sustained_frames + 1)
     for sample in range(batch):
         search_start = int(search_start_frames[sample].item())
         for part in range(membership.shape[0] + 1):

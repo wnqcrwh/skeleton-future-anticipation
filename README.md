@@ -173,8 +173,11 @@ losses = criterion(
 )
 ```
 
-Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. The default
-is 30 FPS; minimum velocity-change thresholds are expressed in normalized body scales per second.
+Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. Ego-Exo4D
+v2 body pose is approximately 10 FPS even though its JSON keys are frame numbers on the 30 FPS
+source-video clock. Therefore use `teacher_fps=10` for motion derivatives, but `source_fps=30`
+when matching a timestamp to an annotation key. Minimum velocity-change thresholds are expressed
+in normalized body scales per second.
 Teacher root
 interpolation is independently bounded by `max_root_gap_seconds=0.2`. Enabled privileged losses
 require their corresponding teacher tensors; forgetting a teacher raises an error instead of
@@ -247,12 +250,14 @@ src/skeleton_future_anticipation/config.py    dimensions and multi-scale slices
 src/skeleton_future_anticipation/parts.py     fine COCO-17 anatomical partition
 src/skeleton_future_anticipation/model.py     skeleton student, predictors, routers, tubes
 src/skeleton_future_anticipation/losses.py    future 3D target generator and objective
-src/skeleton_future_anticipation/ego_exo4d.py label parser and causal windows
+src/skeleton_future_anticipation/ego_exo4d.py labels, streams, pose adapters, and causal windows
+src/skeleton_future_anticipation/baselines.py fair global-RGB and naive-fusion baselines
 src/skeleton_future_anticipation/temporal.py  shared missing-frame interpolation
 experiments/ego_exo4d_probe metadata audit and guarded download command
 tests/                      CPU-only causality, order, gradient, and routing tests
 ```
 
-The remaining real-data work is an EgoPose adapter that maps named joints, missing values, camera
-coordinates, and fixed future boundary windows into the tensor contract above. It should be written
-against actual downloaded annotations rather than guessed from synthetic media.
+`load_take_streams`, `build_sample_manifest`, `load_egopose_2d`, and `load_egopose_3d` implement the
+metadata join and named-joint conversion against the downloaded v2 files. The manifest is deliberately
+decode-free: video clipping, deployment-equivalent RTMPose tracking, and backbone preprocessing belong
+in the dataloader rather than being hidden in annotation parsing.
