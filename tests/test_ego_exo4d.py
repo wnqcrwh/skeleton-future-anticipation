@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from htpn.ego_exo4d import (
+from skeleton_future_anticipation.ego_exo4d import (
     KeystepSegment,
     audit_egopose_coverage,
     build_anticipation_windows,

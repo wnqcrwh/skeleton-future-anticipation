@@ -2,7 +2,7 @@ import pytest
 import torch
 from torch import nn
 
-from htpn import (
+from skeleton_future_anticipation import (
     DINOv2Encoder,
     ObjectRouter,
     SkeletonFutureAnticipator,
@@ -14,7 +14,7 @@ from htpn import (
     coco17_parts,
     future_3d_onset_target,
 )
-from htpn.parts import part_membership_matrix
+from skeleton_future_anticipation.parts import part_membership_matrix
 
 
 class FakeDINOv2(nn.Module):

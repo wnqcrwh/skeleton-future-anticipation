@@ -209,7 +209,11 @@ the fixed COCO-17 part hierarchy defined in `parts.py`.
 No import downloads data or weights. Pass already-loaded official backbones:
 
 ```python
-from htpn import DINOv2Encoder, SkeletonFutureAnticipator, X3DFeatureEncoder
+from skeleton_future_anticipation import (
+    DINOv2Encoder,
+    SkeletonFutureAnticipator,
+    X3DFeatureEncoder,
+)
 
 scene = DINOv2Encoder(already_loaded_dinov2_vits14)
 tubes = X3DFeatureEncoder(already_loaded_headless_x3d_s, output_dim=256)
@@ -239,12 +243,12 @@ causal windows, joint-level EgoPose coverage, and official label mapping behavio
 ## Repository layout
 
 ```text
-src/htpn/config.py          dimensions and multi-scale slices
-src/htpn/parts.py           fine COCO-17 anatomical partition
-src/htpn/model.py           skeleton student, transition/view predictors, routers, tubes
-src/htpn/losses.py          future 3D target generator and complete objective
-src/htpn/ego_exo4d.py       label parser, mapping, and causal anticipation windows
-src/htpn/temporal.py        shared missing-frame interpolation
+src/skeleton_future_anticipation/config.py    dimensions and multi-scale slices
+src/skeleton_future_anticipation/parts.py     fine COCO-17 anatomical partition
+src/skeleton_future_anticipation/model.py     skeleton student, predictors, routers, tubes
+src/skeleton_future_anticipation/losses.py    future 3D target generator and objective
+src/skeleton_future_anticipation/ego_exo4d.py label parser and causal windows
+src/skeleton_future_anticipation/temporal.py  shared missing-frame interpolation
 experiments/ego_exo4d_probe metadata audit and guarded download command
 tests/                      CPU-only causality, order, gradient, and routing tests
 ```
