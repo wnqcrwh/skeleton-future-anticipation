@@ -223,8 +223,8 @@ tests. Dataset download commands are isolated in
 ## Run validation
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+conda create -n skeleton-future-anticipation python=3.11 pip -y
+conda activate skeleton-future-anticipation
 python3 -m pip install -r requirements.txt
 python3 -m pip install -e . --no-deps
 pytest -q
