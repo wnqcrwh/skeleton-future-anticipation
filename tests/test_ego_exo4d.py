@@ -5,11 +5,16 @@ import pytest
 
 from htpn.ego_exo4d import (
     KeystepSegment,
+    TakeStreams,
     audit_egopose_coverage,
     build_anticipation_windows,
+    build_sample_manifest,
     build_teacher_timeline,
+    load_egopose_2d,
+    load_egopose_3d,
     load_keystep_segments,
     load_label_mapping,
+    load_take_streams,
     timestamp_to_frame,
 )
 
@@ -174,6 +179,164 @@ def test_timestamp_to_frame_uses_half_up_rounding() -> None:
     assert timestamp_to_frame(0.05, 10) == 1
 
 
+def test_real_annotation_adapters_resolve_streams_and_pose(tmp_path: Path) -> None:
+    takes_path = tmp_path / "takes.json"
+    takes_path.write_text(
+        json.dumps(
+            [
+                {
+                    "take_uid": "take-1",
+                    "take_name": "cooking-1",
+                    "root_dir": "takes/cooking-1",
+                    "is_dropped": False,
+                    "best_exo": "cam02",
+                    "frame_aligned_videos": {
+                        "aria01": {
+                            "rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}
+                        },
+                        "cam02": {
+                            "0": {"relative_path": "frame_aligned_videos/cam02.mp4"}
+                        },
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    streams = load_take_streams(takes_path)["take-1"]
+    assert streams.best_exo_camera == "cam02"
+    assert streams.ego_camera == "aria01"
+    original_streams = load_take_streams(takes_path, downscaled="")["take-1"]
+    assert original_streams.exo_video == Path(
+        "takes/cooking-1/frame_aligned_videos/cam02.mp4"
+    )
+
+    pose_path = tmp_path / "pose.json"
+    pose_path.write_text(
+        json.dumps(
+            {
+                "120": [
+                    {
+                        "annotation3D": {"nose": {"x": 1.0, "y": 2.0, "z": 3.0}},
+                        "annotation2D": {"cam02": {"nose": {"x": 1920.0, "y": 1080.0}}},
+                    }
+                ],
+                "123": [
+                    {
+                        "annotation3D": {"nose": {"x": 4.0, "y": 5.0, "z": 6.0}},
+                        "annotation2D": {"cam02": {"nose": {"x": 3840.0, "y": 2160.0}}},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    camera_path = tmp_path / "camera.json"
+    camera_path.write_text(
+        json.dumps(
+            {
+                "cam02": {
+                    "camera_intrinsics": [
+                        [1000.0, 0.0, 1920.0],
+                        [0.0, 1000.0, 1080.0],
+                        [0.0, 0.0, 1.0],
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    timestamps = (4.0, 4.1, 4.2)
+    pose3d = load_egopose_3d(pose_path, timestamps)
+    pose2d = load_egopose_2d(pose_path, camera_path, timestamps, camera="cam02")
+    assert pose3d.source_frames == (120, 123, None)
+    assert pose3d.values[1, 0].tolist() == [4.0, 5.0, 6.0]
+    assert pose2d.values[0, 0].tolist() == [0.0, 0.0, 1.0]
+
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="cooking-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    body_dir = tmp_path / "body"
+    camera_dir = tmp_path / "camera"
+    body_dir.mkdir()
+    camera_dir.mkdir()
+    (body_dir / "take-1.json").touch()
+    (camera_dir / "take-1.json").touch()
+    manifest = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": streams},
+        data_root=tmp_path,
+        body_pose_dir=body_dir,
+        camera_pose_dir=camera_dir,
+        require_pose=True,
+    )
+    assert manifest[0].exo_video == tmp_path / streams.exo_video
+
+
+def test_pose_audit_maps_10_fps_timeline_to_30_fps_source(tmp_path: Path) -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=5.6,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    pose_dir = tmp_path / "pose"
+    pose_dir.mkdir()
+    joints = {
+        name: {"x": 0.0, "y": 0.0, "z": 0.0}
+        for name in (
+            "nose",
+            "left-eye",
+            "right-eye",
+            "left-ear",
+            "right-ear",
+            "left-shoulder",
+            "right-shoulder",
+            "left-elbow",
+            "right-elbow",
+            "left-wrist",
+            "right-wrist",
+            "left-hip",
+            "right-hip",
+            "left-knee",
+            "right-knee",
+            "left-ankle",
+            "right-ankle",
+        )
+    }
+    (pose_dir / "take-1.json").write_text(
+        json.dumps(
+            {
+                str(frame): [{"annotation3D": joints}]
+                for frame in range(120, 169, 3)
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = audit_egopose_coverage(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        pose_dir,
+        fps=10,
+        source_fps=30,
+        max_source_frame_delta=1,
+        min_baseline_frames=4,
+        min_search_frames=2,
+        max_gap_frames=2,
+    )
+    assert report["teacher_usable_all_required_parts"] == 1
+
+
 def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
     annotations = {
         "annotations": {
@@ -203,6 +366,23 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
     unmapped = load_keystep_segments(annotation_path)
     with pytest.raises(ValueError, match="label_mapping"):
         _ = unmapped[0].target_id
+
+    stream = TakeStreams(
+        take_uid="take-1",
+        take_name="cooking_1",
+        best_exo_camera="cam01",
+        ego_camera="aria01",
+        exo_video=Path("exo.mp4"),
+        ego_video=Path("ego.mp4"),
+    )
+    with pytest.raises(ValueError, match="label_id"):
+        build_sample_manifest(
+            build_anticipation_windows(unmapped, observation_seconds=4, horizons=(0.5,)),
+            {"take-1": stream},
+            data_root=tmp_path,
+            body_pose_dir=tmp_path,
+            camera_pose_dir=tmp_path,
+        )
 
     mapping = load_label_mapping(mapping_path)
     mapped = load_keystep_segments(annotation_path, label_mapping=mapping)

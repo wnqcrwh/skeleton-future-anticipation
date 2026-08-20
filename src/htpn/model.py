@@ -60,14 +60,43 @@ class DINOv2Encoder(nn.Module):
 
 
 class X3DFeatureEncoder(nn.Module):
-    """Adapter for a headless X3D-S feature extractor returning [B, output_dim]."""
+    """Optional adapter from a headless X3D backbone to the local-video contract."""
 
-    def __init__(self, backbone: nn.Module, output_dim: int) -> None:
+    def __init__(
+        self,
+        backbone: nn.Module,
+        output_dim: int,
+        *,
+        feature_dim: int | None = None,
+        clip_length: int | None = None,
+        input_size: int | None = None,
+        temporal_stride: float | None = None,
+    ) -> None:
         super().__init__()
-        if output_dim < 1:
-            raise ValueError("output_dim must be positive")
+        feature_dim = output_dim if feature_dim is None else feature_dim
+        if min(output_dim, feature_dim) < 1:
+            raise ValueError("feature_dim and output_dim must be positive")
+        if not (clip_length is None and input_size is None and temporal_stride is None) and (
+            clip_length is None or input_size is None or temporal_stride is None
+        ):
+            raise ValueError(
+                "clip_length, input_size, and temporal_stride must be configured together"
+            )
+        if clip_length is not None and min(clip_length, input_size) < 1:
+            raise ValueError("clip_length and input_size must be positive")
+        if temporal_stride is not None and (
+            not math.isfinite(temporal_stride) or temporal_stride <= 0
+        ):
+            raise ValueError("temporal_stride must be finite and positive")
         self.backbone = backbone
         self.output_dim = output_dim
+        self.feature_dim = feature_dim
+        self.clip_length = clip_length
+        self.input_size = input_size
+        self.temporal_stride = temporal_stride
+        self.output_projection = (
+            nn.Identity() if feature_dim == output_dim else nn.Linear(feature_dim, output_dim)
+        )
         self.register_buffer(
             "mean", torch.tensor((0.45, 0.45, 0.45)).view(1, 3, 1, 1, 1), persistent=False
         )
@@ -75,16 +104,90 @@ class X3DFeatureEncoder(nn.Module):
             "std", torch.tensor((0.225, 0.225, 0.225)).view(1, 3, 1, 1, 1), persistent=False
         )
 
+    @classmethod
+    def from_pytorchvideo_x3d_s(
+        cls,
+        backbone: nn.Module,
+        *,
+        output_dim: int,
+        input_fps: float = 30.0,
+    ) -> X3DFeatureEncoder:
+        """Adapt the official pretrained PyTorchVideo X3D-S classifier in place."""
+
+        if not math.isfinite(input_fps) or input_fps <= 0:
+            raise ValueError("input_fps must be finite and positive")
+        blocks = getattr(backbone, "blocks", None)
+        if not isinstance(blocks, nn.ModuleList) or not blocks:
+            raise ValueError("official X3D-S must expose a non-empty ModuleList named blocks")
+        head = blocks[-1]
+        projection = getattr(head, "proj", None)
+        if not isinstance(projection, nn.Linear) or getattr(head, "output_pool", None) is None:
+            raise ValueError("official X3D-S head must expose Linear proj and output_pool")
+        feature_dim = projection.in_features
+        head.proj = nn.Identity()
+        head.activation = None
+        return cls(
+            backbone,
+            output_dim,
+            feature_dim=feature_dim,
+            clip_length=13,
+            input_size=182,
+            temporal_stride=6 * input_fps / 30,
+        )
+
+    @classmethod
+    def load_pretrained_x3d_s(
+        cls,
+        *,
+        output_dim: int,
+        input_fps: float = 30.0,
+        progress: bool = True,
+    ) -> X3DFeatureEncoder:
+        """Explicitly download and adapt the official Kinetics-pretrained X3D-S."""
+
+        try:
+            from pytorchvideo.models.hub import x3d_s
+        except ImportError as error:
+            raise RuntimeError(
+                "Install the optional PyTorchVideo dependency before loading X3D-S"
+            ) from error
+        return cls.from_pytorchvideo_x3d_s(
+            x3d_s(pretrained=True, progress=progress),
+            output_dim=output_dim,
+            input_fps=input_fps,
+        )
+
     def forward(self, tubes: torch.Tensor) -> torch.Tensor:
         if tubes.ndim != 5 or tubes.shape[1] != 3:
             raise ValueError("tubes must have shape [B, 3, T, H, W]")
+        if self.clip_length is not None:
+            offsets = torch.arange(
+                self.clip_length - 1,
+                -1,
+                -1,
+                device=tubes.device,
+                dtype=torch.float32,
+            )
+            frame_ids = (tubes.shape[2] - 1 - offsets * self.temporal_stride).round().long()
+            if frame_ids[0] < 0:
+                required = math.ceil((self.clip_length - 1) * self.temporal_stride) + 1
+                raise ValueError(
+                    f"X3D-S needs at least {required} frames at the configured input_fps"
+                )
+            tubes = tubes.index_select(2, frame_ids)
+            tubes = F.interpolate(
+                tubes,
+                size=(self.clip_length, self.input_size, self.input_size),
+                mode="trilinear",
+                align_corners=False,
+            )
         features = self.backbone((tubes - self.mean) / self.std)
-        if features.ndim != 2 or features.shape[1] != self.output_dim:
+        if features.ndim != 2 or features.shape[1] != self.feature_dim:
             raise ValueError(
-                "X3D must be headless and return [B, output_dim], "
+                "X3D must return [B, feature_dim] before output projection, "
                 f"received {tuple(features.shape)}"
             )
-        return features
+        return self.output_projection(features)
 
 
 class SkeletonTransitionEncoder(nn.Module):
@@ -105,12 +208,8 @@ class SkeletonTransitionEncoder(nn.Module):
             persistent=True,
         )
         dim = config.skeleton_dim
-        self.joint_projection = nn.Sequential(
-            nn.Linear(7, dim), nn.LayerNorm(dim), nn.GELU()
-        )
-        self.root_projection = nn.Sequential(
-            nn.Linear(6, dim), nn.LayerNorm(dim), nn.GELU()
-        )
+        self.joint_projection = nn.Sequential(nn.Linear(7, dim), nn.LayerNorm(dim), nn.GELU())
+        self.root_projection = nn.Sequential(nn.Linear(6, dim), nn.LayerNorm(dim), nn.GELU())
         self.joint_embedding = nn.Parameter(torch.randn(config.num_joints, dim) * 0.02)
         self.part_embedding = nn.Parameter(torch.randn(self.num_parts, dim) * 0.02)
         self.root_embedding = nn.Parameter(torch.randn(dim) * 0.02)
@@ -128,9 +227,7 @@ class SkeletonTransitionEncoder(nn.Module):
         self.register_buffer("hierarchy_parent_matrix", parent_matrix, persistent=False)
         self.register_buffer("hierarchy_child_matrix", child_matrix, persistent=False)
         self.scale_embedding = nn.Parameter(torch.randn(len(config.slices), dim) * 0.02)
-        self.slice_projection = nn.Sequential(
-            nn.Linear(2 * dim, dim), nn.LayerNorm(dim), nn.GELU()
-        )
+        self.slice_projection = nn.Sequential(nn.Linear(2 * dim, dim), nn.LayerNorm(dim), nn.GELU())
         self.transition_projection = nn.Sequential(
             nn.Linear(3 * dim, dim),
             nn.LayerNorm(dim),
@@ -149,8 +246,8 @@ class SkeletonTransitionEncoder(nn.Module):
             norm_first=True,
         )
         self.order_encoder = nn.TransformerEncoder(layer, config.skeleton_layers)
-        self.skeleton_classifier = nn.Sequential(
-            nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, config.num_classes)
+        self.token_semantic_projection = nn.Sequential(
+            nn.LayerNorm(dim), nn.Linear(dim, config.semantic_dim)
         )
 
     @staticmethod
@@ -166,9 +263,7 @@ class SkeletonTransitionEncoder(nn.Module):
         return center, denominator > 1e-4
 
     @staticmethod
-    def _smooth_masked(
-        values: torch.Tensor, valid: torch.Tensor, window: int
-    ) -> torch.Tensor:
+    def _smooth_masked(values: torch.Tensor, valid: torch.Tensor, window: int) -> torch.Tensor:
         if window == 1:
             return values
         weights = valid[:, None].to(values.dtype)
@@ -178,9 +273,7 @@ class SkeletonTransitionEncoder(nn.Module):
             stride=1,
             padding=window // 2,
         )
-        denominator = F.avg_pool1d(
-            weights, window, stride=1, padding=window // 2
-        )
+        denominator = F.avg_pool1d(weights, window, stride=1, padding=window // 2)
         return (numerator / denominator.clamp_min(1 / window)).transpose(1, 2)
 
     def _pose_features(
@@ -199,35 +292,25 @@ class SkeletonTransitionEncoder(nn.Module):
             confidence_finite, input_confidence, torch.zeros_like(input_confidence)
         ).clamp(0, 1)
         joint_valid = torch.isfinite(input_coordinates).all(dim=-1, keepdim=True)
-        joint_valid = joint_valid & confidence_finite & (
-            raw_confidence >= self.config.min_pose_confidence
+        joint_valid = (
+            joint_valid & confidence_finite & (raw_confidence >= self.config.min_pose_confidence)
         )
         outside_frame = (input_coordinates.abs() > 1) & joint_valid
         if outside_frame.any():
             raise ValueError("valid tracked_pose coordinates must be in [-1, 1]")
-        raw_coordinates = torch.where(
-            joint_valid, torch.nan_to_num(input_coordinates), 0
-        )
+        raw_coordinates = torch.where(joint_valid, torch.nan_to_num(input_coordinates), 0)
         confidence = raw_confidence * joint_valid
         joint_presence = joint_valid[..., 0]
         reference_weights = joint_presence[..., None].to(pose.dtype)
-        hip_center, _ = self._weighted_center(
-            raw_coordinates, reference_weights, (11, 12)
-        )
-        shoulder_center, _ = self._weighted_center(
-            raw_coordinates, reference_weights, (5, 6)
-        )
+        hip_center, _ = self._weighted_center(raw_coordinates, reference_weights, (11, 12))
+        shoulder_center, _ = self._weighted_center(raw_coordinates, reference_weights, (5, 6))
         all_center, all_valid = self._weighted_center(
             raw_coordinates,
             reference_weights,
             tuple(range(self.config.num_joints)),
         )
-        hip_valid = (joint_presence[:, :, 11] & joint_presence[:, :, 12])[
-            ..., None, None
-        ]
-        shoulder_valid = (
-            joint_presence[:, :, 5] & joint_presence[:, :, 6]
-        )[..., None, None]
+        hip_valid = (joint_presence[:, :, 11] & joint_presence[:, :, 12])[..., None, None]
+        shoulder_valid = (joint_presence[:, :, 5] & joint_presence[:, :, 6])[..., None, None]
         hip_center = hip_center[:, :, 0]
         shoulder_center = shoulder_center[:, :, 0]
         all_center = all_center[:, :, 0]
@@ -265,23 +348,15 @@ class SkeletonTransitionEncoder(nn.Module):
         hip_pair = joint_valid[:, :, 11] & joint_valid[:, :, 12]
         shoulder_coverage = shoulder_pair.sum(dim=1)
         hip_coverage = hip_pair.sum(dim=1)
-        use_shoulder_scale = (shoulder_coverage > 0) & (
-            2 * shoulder_coverage >= hip_coverage
-        )
-        canonical_width = torch.where(
-            use_shoulder_scale[:, None], shoulder_width, hip_width
-        )
-        canonical_width_valid = torch.where(
-            use_shoulder_scale[:, None], shoulder_pair, hip_pair
-        )
+        use_shoulder_scale = (shoulder_coverage > 0) & (2 * shoulder_coverage >= hip_coverage)
+        canonical_width = torch.where(use_shoulder_scale[:, None], shoulder_width, hip_width)
+        canonical_width_valid = torch.where(use_shoulder_scale[:, None], shoulder_pair, hip_pair)
         widths = torch.where(canonical_width_valid, canonical_width, torch.nan)
         scale = torch.nanmedian(widths, dim=1).values
         scale = torch.nan_to_num(scale, nan=1.0).clamp_min(0.05)
         has_scale = canonical_width_valid.any(dim=1)
         scale_fill_valid = canonical_width_valid | ~has_scale[:, None]
-        scale_source = torch.where(
-            canonical_width_valid, canonical_width, scale[:, None]
-        )
+        scale_source = torch.where(canonical_width_valid, canonical_width, scale[:, None])
         frame_scale = interpolate_missing(scale_source[..., None], scale_fill_valid)[..., 0]
         frame_scale_valid = root_valid & has_scale[:, None]
 
@@ -302,9 +377,7 @@ class SkeletonTransitionEncoder(nn.Module):
             velocity[:, 2:] - velocity[:, 1:-1],
             0,
         )
-        root_center = self._smooth_masked(
-            root, root_valid, self.config.root_smoothing_frames
-        )
+        root_center = self._smooth_masked(root, root_valid, self.config.root_smoothing_frames)
         frame_scale = self._smooth_masked(
             frame_scale[..., None],
             frame_scale_valid,
@@ -315,16 +388,12 @@ class SkeletonTransitionEncoder(nn.Module):
         root_velocity_valid[:, 1:] = root_valid[:, 1:] & root_valid[:, :-1]
         root_velocity[:, 1:] = torch.where(
             root_velocity_valid[:, 1:, None],
-            (root_center[:, 1:] - root_center[:, :-1])
-            * self.config.fps
-            / scale[:, None, None],
+            (root_center[:, 1:] - root_center[:, :-1]) * self.config.fps / scale[:, None, None],
             0,
         )
         root_acceleration = torch.zeros_like(root_center)
         root_acceleration_valid = torch.zeros_like(root_valid)
-        root_acceleration_valid[:, 2:] = (
-            root_velocity_valid[:, 2:] & root_velocity_valid[:, 1:-1]
-        )
+        root_acceleration_valid[:, 2:] = root_velocity_valid[:, 2:] & root_velocity_valid[:, 1:-1]
         root_acceleration[:, 2:] = torch.where(
             root_acceleration_valid[:, 2:, None],
             (root_velocity[:, 2:] - root_velocity[:, 1:-1]) * self.config.fps,
@@ -332,13 +401,10 @@ class SkeletonTransitionEncoder(nn.Module):
         )
         scale_velocity = torch.zeros_like(frame_scale)
         scale_velocity_valid = torch.zeros_like(frame_scale_valid)
-        scale_velocity_valid[:, 1:] = (
-            frame_scale_valid[:, 1:] & frame_scale_valid[:, :-1]
-        )
+        scale_velocity_valid[:, 1:] = frame_scale_valid[:, 1:] & frame_scale_valid[:, :-1]
         scale_velocity[:, 1:] = torch.where(
             scale_velocity_valid[:, 1:],
-            (frame_scale[:, 1:].log() - frame_scale[:, :-1].log())
-            * self.config.fps,
+            (frame_scale[:, 1:].log() - frame_scale[:, :-1].log()) * self.config.fps,
             0,
         )
         root_input = torch.cat(
@@ -372,19 +438,23 @@ class SkeletonTransitionEncoder(nn.Module):
         parent_message = torch.einsum(
             "ps,btsd->btpd", self.hierarchy_parent_matrix, hierarchy_sources
         )
-        parent_valid = torch.einsum(
-            "ps,bts->btp",
-            self.hierarchy_parent_matrix,
-            hierarchy_valid.to(part_features.dtype),
-        ) > 0
-        child_message = torch.einsum(
-            "pc,btcd->btpd", self.hierarchy_child_matrix, part_features
+        parent_valid = (
+            torch.einsum(
+                "ps,bts->btp",
+                self.hierarchy_parent_matrix,
+                hierarchy_valid.to(part_features.dtype),
+            )
+            > 0
         )
-        child_valid = torch.einsum(
-            "pc,btc->btp",
-            self.hierarchy_child_matrix,
-            part_valid.to(part_features.dtype),
-        ) > 0
+        child_message = torch.einsum("pc,btcd->btpd", self.hierarchy_child_matrix, part_features)
+        child_valid = (
+            torch.einsum(
+                "pc,btc->btp",
+                self.hierarchy_child_matrix,
+                part_valid.to(part_features.dtype),
+            )
+            > 0
+        )
         parent_message = self.hierarchy_parent_projection(parent_message)
         child_message = self.hierarchy_child_projection(child_message)
         parent_message = torch.where(
@@ -402,9 +472,7 @@ class SkeletonTransitionEncoder(nn.Module):
         )
         part_centers = torch.einsum("btpv,btvc->btpc", weights, raw_coordinates)
         part_centers = part_centers / denominator.clamp_min(1e-4)[..., None]
-        part_centers = torch.where(
-            part_valid[..., None], part_centers, root[:, :, None]
-        )
+        part_centers = torch.where(part_valid[..., None], part_centers, root[:, :, None])
         frame_valid = all_valid.squeeze(-1).squeeze(-1)
         if not frame_valid.any(dim=1).all():
             raise ValueError("Each pose sequence must contain at least one valid skeleton frame")
@@ -421,17 +489,13 @@ class SkeletonTransitionEncoder(nn.Module):
         history_valid = valid[:, -spec.history_frames :]
         batch, _, parts, dim = history.shape
         chunks = history.reshape(batch, spec.num_slices, spec.slice_frames, parts, dim)
-        chunk_valid = history_valid.reshape(
-            batch, spec.num_slices, spec.slice_frames, parts
-        )
+        chunk_valid = history_valid.reshape(batch, spec.num_slices, spec.slice_frames, parts)
         count = chunk_valid.sum(dim=2, keepdim=False).clamp_min(1)[..., None]
         mean = (chunks * chunk_valid[..., None]).sum(dim=2) / count
-        maximum = chunks.masked_fill(
-            ~chunk_valid[..., None], torch.finfo(chunks.dtype).min
-        ).amax(dim=2)
-        maximum = torch.where(
-            chunk_valid.any(dim=2)[..., None], maximum, torch.zeros_like(maximum)
+        maximum = chunks.masked_fill(~chunk_valid[..., None], torch.finfo(chunks.dtype).min).amax(
+            dim=2
         )
+        maximum = torch.where(chunk_valid.any(dim=2)[..., None], maximum, torch.zeros_like(maximum))
         slice_valid = chunk_valid.any(dim=2)
         state = self.slice_projection(torch.cat((mean, maximum), dim=-1))
         state = torch.where(slice_valid[..., None], state, torch.zeros_like(state))
@@ -450,17 +514,20 @@ class SkeletonTransitionEncoder(nn.Module):
             0,
         )
         tokens = self.transition_projection(torch.cat((state, velocity, acceleration), dim=-1))
-        centers = -(
-            torch.arange(
-                spec.num_slices - 1,
-                -1,
-                -1,
-                device=features.device,
-                dtype=features.dtype,
+        centers = (
+            -(
+                torch.arange(
+                    spec.num_slices - 1,
+                    -1,
+                    -1,
+                    device=features.device,
+                    dtype=features.dtype,
+                )
+                * spec.slice_frames
+                + (spec.slice_frames - 1) / 2
             )
-            * spec.slice_frames
-            + (spec.slice_frames - 1) / 2
-        ) / self.config.fps
+            / self.config.fps
+        )
         tokens = tokens + self.time_embedding(centers)[None, :, None]
         tokens = tokens + self.scale_embedding[scale_index][None, None, None]
         tokens = torch.where(slice_valid[..., None], tokens, torch.zeros_like(tokens))
@@ -486,17 +553,15 @@ class SkeletonTransitionEncoder(nn.Module):
         if horizon.shape[0] != pose.shape[0]:
             raise ValueError("horizon must contain one value per sample")
 
-        part_features, part_centers, part_valid, root_features, root_valid = (
-            self._pose_features(pose)
+        part_features, part_centers, part_valid, root_features, root_valid = self._pose_features(
+            pose
         )
         part_groups = [
             self._slice(part_features, part_valid, spec, i)
             for i, spec in enumerate(self.config.slices)
         ]
         root_groups = [
-            self._slice(
-                root_features[:, :, None], root_valid[:, :, None], spec, i
-            )
+            self._slice(root_features[:, :, None], root_valid[:, :, None], spec, i)
             for i, spec in enumerate(self.config.slices)
         ]
         groups = part_groups + root_groups
@@ -507,20 +572,33 @@ class SkeletonTransitionEncoder(nn.Module):
         encoded = self.order_encoder(tokens, src_key_padding_mask=~token_valid)
         encoded = torch.where(token_valid[..., None], encoded, torch.zeros_like(encoded))
         query = self.horizon_embedding(horizon)
-        attention_logits = (
-            torch.einsum("bd,bnd->bn", query, encoded)
-            / math.sqrt(self.config.skeleton_dim)
+        attention_logits = torch.einsum("bd,bnd->bn", query, encoded) / math.sqrt(
+            self.config.skeleton_dim
         )
+        attention_logits = attention_logits.masked_fill(
+            ~token_valid, torch.finfo(attention_logits.dtype).min
+        )
+        base_attention = attention_logits.softmax(dim=-1)
+        token_semantics = F.normalize(self.token_semantic_projection(encoded), dim=-1)
+        semantic_query = F.normalize(
+            torch.einsum("bn,bne->be", base_attention, token_semantics), dim=-1
+        )
+        semantic_relevance = torch.einsum("bne,be->bn", token_semantics, semantic_query)
+        attention_logits = attention_logits + semantic_relevance
         attention_logits = attention_logits.masked_fill(
             ~token_valid, torch.finfo(attention_logits.dtype).min
         )
         attention = attention_logits.softmax(dim=-1)
         intention = torch.einsum("bn,bnd->bd", attention, encoded)
+        skeleton_semantic = F.normalize(
+            torch.einsum("bn,bne->be", attention, token_semantics), dim=-1
+        )
         return {
             "tokens": encoded,
             "intention": intention,
-            "skeleton_logits": self.skeleton_classifier(intention),
+            "skeleton_semantic_embedding": skeleton_semantic,
             "token_attention": attention,
+            "token_semantics": token_semantics,
             "part_features": part_features,
             "part_centers": part_centers,
             "part_valid": part_valid,
@@ -550,6 +628,7 @@ class FutureTransitionPredictor(nn.Module):
         )
         self.decoder = nn.TransformerDecoder(layer, config.future_layers)
         self.part_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, num_parts))
+        self.pose_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 2 * config.num_joints))
         nn.init.constant_(self.part_head[1].bias, -3.0)
 
     def forward(
@@ -567,6 +646,9 @@ class FutureTransitionPredictor(nn.Module):
             memory_key_padding_mask=~token_valid,
         )
         logits = self.part_head(decoded)
+        future_pose_offsets = (
+            self.pose_head(decoded).reshape(decoded.shape[0], self.num_steps, -1, 2).tanh()
+        )
         hazards = logits.sigmoid()
         survival_before = torch.cumprod(
             torch.cat((torch.ones_like(hazards[:, :1]), 1 - hazards[:, :-1]), dim=1),
@@ -588,6 +670,7 @@ class FutureTransitionPredictor(nn.Module):
             "onset_probabilities": onset_probabilities,
             "part_activity": part_activity,
             "expected_phase": expected_phase,
+            "future_pose_offsets": future_pose_offsets,
         }
 
 
@@ -596,6 +679,7 @@ class FutureViewPredictor(nn.Module):
         super().__init__()
         dim = config.skeleton_dim
         self.scene_projection = nn.Linear(config.visual_dim, dim)
+        self.scene_time_embedding = ContinuousTimeEmbedding(dim)
         self.horizon_embedding = ContinuousTimeEmbedding(dim)
         layer = nn.TransformerDecoderLayer(
             d_model=dim,
@@ -607,19 +691,24 @@ class FutureViewPredictor(nn.Module):
             norm_first=True,
         )
         self.decoder = nn.TransformerDecoder(layer, config.future_layers)
-        self.output_projection = nn.Sequential(
-            nn.LayerNorm(dim), nn.Linear(dim, config.visual_dim)
-        )
+        self.output_projection = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, config.visual_dim))
 
     def forward(
         self,
         skeleton_tokens: torch.Tensor,
         intention: torch.Tensor,
         scene_tokens: torch.Tensor,
+        scene_times: torch.Tensor,
         horizon: torch.Tensor,
         token_valid: torch.Tensor,
     ) -> torch.Tensor:
-        memory = torch.cat((skeleton_tokens, self.scene_projection(scene_tokens)), dim=1)
+        if scene_times.ndim == 1:
+            scene_times = scene_times[None].expand(scene_tokens.shape[0], -1)
+        if scene_times.shape != scene_tokens.shape[:2]:
+            raise ValueError("scene_times must have shape [A] or [B, A]")
+        scene_times = scene_times.to(device=scene_tokens.device, dtype=scene_tokens.dtype)
+        scene_memory = self.scene_projection(scene_tokens) + self.scene_time_embedding(scene_times)
+        memory = torch.cat((skeleton_tokens, scene_memory), dim=1)
         memory_valid = torch.cat(
             (
                 token_valid,
@@ -640,15 +729,22 @@ class FutureViewPredictor(nn.Module):
 
 class ObjectRouter(nn.Module):
     def __init__(
-        self, visual_dim: int, temperature: float = 0.1, local_radius: int = 1
+        self,
+        visual_dim: int,
+        temperature: float = 0.1,
+        local_radius: int = 1,
+        spatial_sigma: float = 0.5,
     ) -> None:
         super().__init__()
         if visual_dim < 1:
             raise ValueError("visual_dim must be positive")
         if not math.isfinite(temperature) or temperature <= 0 or local_radius < 0:
             raise ValueError("temperature must be positive and local_radius non-negative")
+        if not math.isfinite(spatial_sigma) or spatial_sigma <= 0:
+            raise ValueError("spatial_sigma must be positive")
         self.temperature = temperature
         self.local_radius = local_radius
+        self.spatial_sigma = spatial_sigma
         self.query_projection = nn.Linear(visual_dim, visual_dim)
         self.key_projection = nn.Linear(visual_dim, visual_dim)
 
@@ -657,6 +753,8 @@ class ObjectRouter(nn.Module):
         future_view: torch.Tensor,
         patch_tokens: torch.Tensor,
         grid_size: tuple[int, int],
+        motion_paths: torch.Tensor,
+        motion_weights: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         if future_view.ndim != 2:
             raise ValueError("future_view must have shape [B, D]")
@@ -673,10 +771,17 @@ class ObjectRouter(nn.Module):
             raise ValueError("patch token feature size does not match visual_dim")
         if patch_tokens.shape[2] != height * width:
             raise ValueError("grid_size does not match patch count")
+        if motion_paths.ndim != 4 or motion_paths.shape[0] != patch_tokens.shape[0]:
+            raise ValueError("motion_paths must have shape [B, K, P, 2]")
+        if motion_paths.shape[-1] != 2 or motion_weights.shape != motion_paths.shape[:-1]:
+            raise ValueError("motion_weights must have shape [B, K, P]")
+        if not torch.isfinite(motion_paths).all() or not torch.isfinite(motion_weights).all():
+            raise ValueError("motion paths and weights must be finite")
+        if (motion_weights < 0).any() or not (motion_weights > 0).any(dim=(1, 2)).all():
+            raise ValueError("each sample needs non-negative motion weights")
         query = F.normalize(self.query_projection(future_view), dim=-1)
         keys = F.normalize(self.key_projection(patch_tokens), dim=-1)
         logits = torch.einsum("bd,band->ban", query, keys) / self.temperature
-        attention = logits.softmax(dim=-1)
         ys = torch.linspace(
             -1 + 1 / height,
             1 - 1 / height,
@@ -693,19 +798,42 @@ class ObjectRouter(nn.Module):
         )
         grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
         coordinates = torch.stack((grid_x, grid_y), dim=-1).reshape(-1, 2)
+        distance_squared = (
+            (coordinates[None, :, None, None] - motion_paths[:, None]).square().sum(dim=-1)
+        )
+        normalized_weights = motion_weights / motion_weights.sum(
+            dim=(1, 2), keepdim=True
+        ).clamp_min(1e-8)
+        spatial_prior = torch.logsumexp(
+            normalized_weights[:, None].clamp_min(1e-8).log()
+            - distance_squared / (2 * self.spatial_sigma**2),
+            dim=(2, 3),
+        )
+        spatial_prior = spatial_prior[:, None].expand(-1, patch_tokens.shape[1], -1)
+        logits = logits + spatial_prior
+        attention = logits.softmax(dim=-1)
         patch_ids = torch.arange(height * width, device=patch_tokens.device)
         peak = attention.argmax(dim=-1)
         row_distance = (patch_ids[None, None] // width - peak[..., None] // width).abs()
         column_distance = (patch_ids[None, None] % width - peak[..., None] % width).abs()
-        local = (row_distance <= self.local_radius) & (
-            column_distance <= self.local_radius
-        )
+        local = (row_distance <= self.local_radius) & (column_distance <= self.local_radius)
         local_attention = attention * local
         local_attention = local_attention / local_attention.sum(dim=-1, keepdim=True)
         local_centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
         soft_centers = torch.einsum("ban,nc->bac", attention, coordinates)
         centers = soft_centers + (local_centers - soft_centers).detach()
-        return {"attention": attention, "centers": centers}
+        local_distance_squared = (
+            (coordinates[None, None] - local_centers[:, :, None]).square().sum(dim=-1)
+        )
+        spread = torch.sqrt(
+            torch.einsum("ban,ban->ba", local_attention, local_distance_squared).clamp_min(0)
+        )
+        return {
+            "attention": attention,
+            "centers": centers,
+            "spread": spread,
+            "spatial_prior": spatial_prior,
+        }
 
 
 class TubeCropper(nn.Module):
@@ -718,13 +846,13 @@ class TubeCropper(nn.Module):
         self.crop_size = crop_size
         self.crop_fraction = crop_fraction
 
-    def forward(self, video: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
-        if (
-            video.ndim != 5
-            or video.shape[2] != 3
-            or centers.ndim != 3
-            or centers.shape[-1] != 2
-        ):
+    def forward(
+        self,
+        video: torch.Tensor,
+        centers: torch.Tensor,
+        scales: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if video.ndim != 5 or video.shape[2] != 3 or centers.ndim != 3 or centers.shape[-1] != 2:
             raise ValueError("video must be [B,T,3,H,W] and centers must be [B,A,2]")
         if video.shape[1] == 0 or centers.shape[1] == 0:
             raise ValueError("video and centers must contain at least one time step")
@@ -733,18 +861,33 @@ class TubeCropper(nn.Module):
         batch, frames, channels, _, _ = video.shape
         if centers.shape[0] != batch:
             raise ValueError("video and centers batch sizes differ")
+        if scales is None:
+            scales = torch.full(
+                centers.shape[:2],
+                self.crop_fraction,
+                device=centers.device,
+                dtype=centers.dtype,
+            )
+        if scales.shape != centers.shape[:2]:
+            raise ValueError("scales must have shape [B,A]")
+        if not torch.isfinite(scales).all() or ((scales <= 0) | (scales > 1)).any():
+            raise ValueError("scales must be finite and in (0, 1]")
         path = F.interpolate(
             centers.transpose(1, 2), size=frames, mode="linear", align_corners=True
         ).transpose(1, 2)
+        frame_scales = F.interpolate(
+            scales[:, None], size=frames, mode="linear", align_corners=True
+        )[:, 0]
         offsets = torch.linspace(
-            -self.crop_fraction,
-            self.crop_fraction,
+            -1,
+            1,
             self.crop_size,
             device=video.device,
             dtype=video.dtype,
         )
         grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing="ij")
         grid = torch.stack((grid_x, grid_y), dim=-1)[None, None]
+        grid = grid * frame_scales[:, :, None, None, None]
         grid = grid + path[:, :, None, None]
         crops = F.grid_sample(
             video.flatten(0, 1),
@@ -758,26 +901,38 @@ class TubeCropper(nn.Module):
 
 
 class SkeletonFutureAnticipator(nn.Module):
-    """Past 2D skeleton and exo RGB student with training-only future teachers."""
+    """Past 2D skeleton and exo RGB student with training-only future teachers.
+
+    ``local_video_encoder`` owns backbone-specific preprocessing and must map
+    ``[N, 3, T, H, W]`` routed tubes to ``[N, config.video_dim]`` features.
+    """
 
     def __init__(
         self,
         config: SkeletonFutureConfig | None = None,
         *,
         scene_encoder: nn.Module,
-        tube_encoder: nn.Module,
+        local_video_encoder: nn.Module,
+        class_text_embeddings: torch.Tensor,
         parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
         self.config = config or SkeletonFutureConfig()
+        self._validate_class_text_embeddings(class_text_embeddings)
+        self.register_buffer(
+            "class_text_embeddings",
+            F.normalize(class_text_embeddings.detach().to(dtype=torch.float32), dim=-1),
+        )
         self.scene_encoder = scene_encoder
-        self.tube_encoder = tube_encoder
+        self.local_video_encoder = local_video_encoder
         self.skeleton_encoder = SkeletonTransitionEncoder(self.config, parts)
         self.future_transition = FutureTransitionPredictor(
             self.config, self.skeleton_encoder.num_parts + 1
         )
         self.future_predictor = FutureViewPredictor(self.config)
-        self.object_router = ObjectRouter(self.config.visual_dim)
+        self.object_router = ObjectRouter(
+            self.config.visual_dim, spatial_sigma=self.config.object_prior_sigma
+        )
         self.cropper = TubeCropper(self.config.crop_size, self.config.crop_fraction)
         self.horizon_embedding = ContinuousTimeEmbedding(self.config.skeleton_dim)
         self.body_route_horizon = ContinuousTimeEmbedding(self.config.skeleton_dim)
@@ -789,12 +944,7 @@ class SkeletonFutureAnticipator(nn.Module):
             ),
             nn.GELU(),
         )
-        fusion_input = (
-            2 * self.config.video_dim
-            + 2 * self.config.skeleton_dim
-            + self.config.visual_dim
-            + self.config.skeleton_dim
-        )
+        fusion_input = 2 * self.config.video_dim + 2 * self.config.skeleton_dim
         self.fusion = nn.Sequential(
             nn.LayerNorm(fusion_input),
             nn.Linear(fusion_input, 2 * self.config.skeleton_dim),
@@ -803,7 +953,14 @@ class SkeletonFutureAnticipator(nn.Module):
             nn.Linear(2 * self.config.skeleton_dim, self.config.skeleton_dim),
             nn.GELU(),
         )
-        self.classifier = nn.Linear(self.config.skeleton_dim, self.config.num_classes)
+        self.semantic_projector = nn.Sequential(
+            nn.LayerNorm(self.config.skeleton_dim),
+            nn.Linear(self.config.skeleton_dim, self.config.semantic_dim),
+        )
+        self.routed_semantic_projector = nn.Sequential(
+            nn.LayerNorm(2 * self.config.video_dim),
+            nn.Linear(2 * self.config.video_dim, self.config.semantic_dim),
+        )
         if self.config.freeze_scene_encoder:
             self.scene_encoder.requires_grad_(False)
             self.scene_encoder.eval()
@@ -813,6 +970,15 @@ class SkeletonFutureAnticipator(nn.Module):
         if self.config.freeze_scene_encoder:
             self.scene_encoder.eval()
         return self
+
+    def _validate_class_text_embeddings(self, embeddings: torch.Tensor) -> None:
+        expected = (self.config.num_classes, self.config.semantic_dim)
+        if embeddings.shape != expected:
+            raise ValueError(f"class_text_embeddings must have shape {expected}")
+        if not embeddings.is_floating_point() or not torch.isfinite(embeddings).all():
+            raise ValueError("class_text_embeddings must be finite floating point values")
+        if (embeddings.norm(dim=-1) <= 1e-8).any():
+            raise ValueError("class_text_embeddings must not contain zero vectors")
 
     def _scene_features(self, video: torch.Tensor) -> dict[str, Any]:
         if self.config.freeze_scene_encoder:
@@ -834,9 +1000,7 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video does not contain enough scout frames")
         if not exo_video.is_floating_point():
             raise ValueError("exo_video must be floating point RGB in [0, 1]")
-        if not torch.isfinite(exo_video).all() or (
-            (exo_video < 0) | (exo_video > 1)
-        ).any():
+        if not torch.isfinite(exo_video).all() or ((exo_video < 0) | (exo_video > 1)).any():
             raise ValueError("exo_video must contain finite RGB values in [0, 1]")
         if tracked_pose.ndim != 4 or tracked_pose.shape[2:] != (
             self.config.num_joints,
@@ -849,7 +1013,7 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video and tracked_pose batch sizes differ")
         if tracked_pose.device != exo_video.device:
             raise ValueError("exo_video and tracked_pose must be on the same device")
-        model_parameter = self.classifier.weight
+        model_parameter = self.semantic_projector[1].weight
         if exo_video.device != model_parameter.device:
             raise ValueError("model and inputs must be on the same device")
         model_dtype = model_parameter.dtype
@@ -905,23 +1069,21 @@ class SkeletonFutureAnticipator(nn.Module):
         transition_descriptor = torch.cat(
             (
                 future_transition["part_activity"],
-                future_transition["part_activity"]
-                * future_transition["expected_phase"],
+                future_transition["part_activity"] * future_transition["expected_phase"],
             ),
             dim=-1,
         )
         transition_embedding = self.transition_fusion(transition_descriptor)
         route_query = (
-            skeleton["intention"]
-            + self.body_route_horizon(horizon)
-            + transition_embedding
+            skeleton["intention"] + self.body_route_horizon(horizon) + transition_embedding
         )
         route_logits = torch.einsum(
             "bd,btpd->btp", route_query, skeleton["part_features"]
         ) / math.sqrt(self.config.skeleton_dim)
         route_logits = route_logits + self.config.transition_prior_weight * torch.log(
-            future_transition["part_activity"][:, None, : self.skeleton_encoder.num_parts]
-            .clamp_min(1e-6)
+            future_transition["part_activity"][
+                :, None, : self.skeleton_encoder.num_parts
+            ].clamp_min(1e-6)
         )
         part_valid = skeleton["part_valid"]
         route_logits = route_logits.masked_fill(~part_valid, torch.finfo(route_logits.dtype).min)
@@ -933,56 +1095,128 @@ class SkeletonFutureAnticipator(nn.Module):
         frame_part_weights = torch.where(
             route_valid[..., None], frame_part_weights, torch.zeros_like(frame_part_weights)
         )
-        body_centers = torch.einsum(
+        past_body_centers = torch.einsum(
             "btp,btpc->btc", frame_part_weights, skeleton["part_centers"]
         )
-        body_route_supported = bounded_interpolation_valid(
+        past_body_route_supported = bounded_interpolation_valid(
             route_valid, self.config.max_root_gap_frames
         )
-        body_centers = interpolate_missing(body_centers, route_valid)
-        body_centers = torch.where(
-            body_route_supported[..., None], body_centers, torch.zeros_like(body_centers)
+        past_body_centers = interpolate_missing(past_body_centers, route_valid)
+        past_body_centers = torch.where(
+            past_body_route_supported[..., None],
+            past_body_centers,
+            torch.zeros_like(past_body_centers),
+        )
+        body_distance_squared = (
+            (skeleton["part_centers"] - past_body_centers[:, :, None]).square().sum(dim=-1)
+        )
+        body_spread = torch.sqrt(
+            (frame_part_weights * body_distance_squared).sum(dim=-1).clamp_min(0)
+        )
+        body_crop_scales = (self.config.min_crop_fraction + body_spread).clamp(
+            max=self.config.crop_fraction
+        )
+        body_crop_scales = torch.where(
+            past_body_route_supported,
+            body_crop_scales,
+            torch.full_like(body_crop_scales, self.config.crop_fraction),
         )
 
-        scout_indices = torch.linspace(
-            0, exo_video.shape[1] - 1, self.config.scout_frames, device=exo_video.device
-        ).round().long()
+        observation_pose = tracked_pose[:, -self.config.observation_frames :]
+        observation_valid = (
+            torch.isfinite(observation_pose[..., :2]).all(dim=-1)
+            & torch.isfinite(observation_pose[..., 2])
+            & (observation_pose[..., 2] >= self.config.min_pose_confidence)
+        )
+        observation_times = torch.arange(observation_pose.shape[1], device=observation_pose.device)[
+            None, :, None
+        ]
+        last_valid_index = torch.where(
+            observation_valid, observation_times, -torch.ones_like(observation_times)
+        ).amax(dim=1)
+        last_joint_positions = observation_pose[..., :2].gather(
+            1,
+            last_valid_index.clamp_min(0)[:, None, :, None].expand(-1, 1, -1, 2),
+        )[:, 0]
+        last_joint_positions = torch.where(
+            (last_valid_index >= 0)[..., None],
+            last_joint_positions,
+            torch.zeros_like(last_joint_positions),
+        )
+        future_pose2d = last_joint_positions[:, None] + future_transition["future_pose_offsets"]
+        membership = self.skeleton_encoder.membership.to(dtype=future_pose2d.dtype)
+        future_part_paths = (
+            torch.einsum("pj,bkjc->bkpc", membership, future_pose2d)
+            / membership.sum(dim=-1)[None, None, :, None]
+        )
+        future_path_activity = future_transition["onset_probabilities"][
+            :, :, : self.skeleton_encoder.num_parts
+        ].cumsum(dim=1)
+
+        scout_indices = (
+            torch.linspace(
+                0, exo_video.shape[1] - 1, self.config.scout_frames, device=exo_video.device
+            )
+            .round()
+            .long()
+        )
         scene = self._scene_features(exo_video.index_select(1, scout_indices))
         if scene["global"].shape[-1] != self.config.visual_dim:
             raise ValueError("scene encoder output does not match config.visual_dim")
+        scene_times = (
+            scout_indices.to(dtype=exo_video.dtype) / max(exo_video.shape[1] - 1, 1) - 1
+        ) * (self.config.observation_frames / self.config.fps)
         predicted_view = self.future_predictor(
             skeleton["tokens"],
             skeleton["intention"],
             scene["global"],
+            scene_times,
             horizon,
             skeleton["token_valid"],
         )
         object_route = self.object_router(
-            predicted_view, scene["patches"], scene["grid_size"]
+            predicted_view,
+            scene["patches"],
+            scene["grid_size"],
+            future_part_paths,
+            future_path_activity,
+        )
+        object_crop_scales = (self.config.min_crop_fraction + 2 * object_route["spread"]).clamp(
+            max=self.config.crop_fraction
         )
 
-        body_tube = self.cropper(exo_video, body_centers)
-        object_tube = self.cropper(exo_video, object_route["centers"])
+        body_tube = self.cropper(exo_video, past_body_centers, body_crop_scales)
+        object_tube = self.cropper(exo_video, object_route["centers"], object_crop_scales)
         tubes = torch.stack((body_tube, object_tube), dim=1)
         batch = exo_video.shape[0]
-        tube_features = self.tube_encoder(tubes.flatten(0, 1)).reshape(batch, 2, -1)
+        tube_features = self.local_video_encoder(tubes.flatten(0, 1)).reshape(batch, 2, -1)
         if tube_features.shape[-1] != self.config.video_dim:
-            raise ValueError("tube encoder output does not match config.video_dim")
+            raise ValueError("local video encoder output does not match config.video_dim")
         body_features, object_features = tube_features.unbind(dim=1)
+        routed_semantic_embedding = F.normalize(
+            self.routed_semantic_projector(torch.cat((body_features, object_features), dim=-1)),
+            dim=-1,
+        )
         fused = torch.cat(
             (
                 body_features,
                 object_features,
                 skeleton["intention"],
-                transition_embedding,
-                predicted_view,
                 self.horizon_embedding(horizon),
             ),
             dim=-1,
         )
+        fused_features = self.fusion(fused)
+        semantic_embedding = F.normalize(self.semantic_projector(fused_features), dim=-1)
         outputs: dict[str, Any] = {
-            "logits": self.classifier(self.fusion(fused)),
-            "skeleton_logits": skeleton["skeleton_logits"],
+            "class_text_embeddings": self.class_text_embeddings,
+            "logits": semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
+            "semantic_embedding": semantic_embedding,
+            "routed_logits": routed_semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
+            "routed_semantic_embedding": routed_semantic_embedding,
+            "skeleton_logits": skeleton["skeleton_semantic_embedding"]
+            @ self.class_text_embeddings.transpose(0, 1),
+            "skeleton_semantic_embedding": skeleton["skeleton_semantic_embedding"],
             "predicted_view": predicted_view,
             "future_hazard_logits": future_transition["hazard_logits"],
             "future_onset_probs": future_transition["onset_probabilities"],
@@ -993,11 +1227,17 @@ class SkeletonFutureAnticipator(nn.Module):
             "expected_transition_phase": future_transition["expected_phase"],
             "frame_part_weights": frame_part_weights,
             "token_attention": skeleton["token_attention"],
+            "token_semantics": skeleton["token_semantics"],
             "token_valid": skeleton["token_valid"],
-            "body_centers": body_centers,
-            "body_route_valid": route_valid,
-            "body_route_supported": body_route_supported,
+            "past_body_centers": past_body_centers,
+            "past_body_route_valid": route_valid,
+            "past_body_route_supported": past_body_route_supported,
+            "body_crop_scales": body_crop_scales,
+            "future_pose2d": future_pose2d,
+            "future_part_paths": future_part_paths,
+            "future_path_activity": future_path_activity,
             "object_centers": object_route["centers"],
+            "object_crop_scales": object_crop_scales,
             "object_attention": object_route["attention"],
             "tube_features": tube_features,
         }
@@ -1010,8 +1250,7 @@ class SkeletonFutureAnticipator(nn.Module):
                 torch.zeros_like(teacher["global"]),
             )
             outputs["teacher_view"] = (
-                masked_teacher.sum(dim=1)
-                / future_ego_valid.sum(dim=1, keepdim=True).clamp_min(1)
+                masked_teacher.sum(dim=1) / future_ego_valid.sum(dim=1, keepdim=True).clamp_min(1)
             ).detach()
             outputs["teacher_view_valid"] = sample_valid
         return outputs

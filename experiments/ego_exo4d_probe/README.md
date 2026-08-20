@@ -10,16 +10,19 @@ produce enough causal anticipation windows. It does not download or decode video
    interval `[s-h-L, s-h)`. Discard segments that start too early.
 3. Request a 3D teacher window `[s-1.0,s+1.0]`: use the first 0.5 seconds as baseline and
    search for preparatory onset from `s-0.5`; clip at the target segment or pose track and
-   right-censor the unavailable remainder. Within the search interval, the first missing pose bin
-   also censors that part; supervision never jumps across a tracking gap.
+   right-censor the unavailable remainder. Short bounded joint gaps are interpolated first; the
+   first remaining missing raw pose frame then censors that part before time binning, so
+   supervision never jumps across a tracking gap.
 4. Use synchronized future Aria RGB `[s, s+d]` only as a semantic training-time teacher.
 5. Encode local parts and global root motion with anatomical parent/child message passing and the
    multi-scale skeleton Transformer.
 6. Predict independent local-part/root onset hazards and a future-view embedding conditioned on
    `h`.
-7. Route a dynamic body tube from predicted future parts and a soft object tube from the predicted
-   view, then encode both with one shared X3D-S.
-8. Predict the official whole keystep label. At inference, remove both future teachers.
+7. Route variable-scale body/object tubes from predicted future parts and attention uncertainty,
+   then encode both through one shared, replaceable local video encoder (X3D-S is the lightweight
+   default, not a model-level dependency).
+8. Score the official whole keystep through fixed action-text prototypes. At inference, remove all
+   future teachers and grounding masks.
 9. Report Top-1/Top-5, class-mean recall, visibility retrieval, and accuracy/FLOPs curves at
    `h={0.5,1,2,4}` seconds.
 
@@ -37,15 +40,16 @@ PYTHONPATH=src python3 experiments/ego_exo4d_probe/audit.py \
 
 ```bash
 PYTHONPATH=src python3 experiments/ego_exo4d_probe/audit.py \
-  data/ego_exo4d/annotations/keystep_benchmark/keystep_segment_train.json \
+  data/ego_exo4d/annotations/keystep_train.json \
   --observation-seconds 4 --horizons 0.5 1 2 4 \
   --pose-dir data/ego_exo4d/annotations/ego_pose/train/body/annotation \
-  --pose-fps 30 --max-pose-gap-frames 6
+  --pose-fps 10 --pose-source-fps 30 --max-source-frame-delta 1 \
+  --max-pose-gap-frames 2
 ```
 
 When `--pose-dir` is present, the report checks teacher frames inside every action window rather
-than merely counting JSON files. `teacher_usable_windows` requires at least five baseline motion
-frames and three searchable motion frames before a gap longer than the configured limit. Isolated
+than merely counting JSON files. At 10 FPS, `teacher_usable_windows` requires four baseline motion
+intervals and three searchable motion frames before a gap longer than the configured limit. Isolated
 annotations do not count as velocity observations, while a missing suffix remains valid
 right-censoring. Coordinates must be finite, and motion supervision requires a bilateral hip or
 shoulder reference. The report includes `teacher_usable_by_part`, root coverage, all-body-part

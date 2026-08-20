@@ -37,6 +37,7 @@ class SkeletonFutureConfig:
     skeleton_dim: int = 192
     visual_dim: int = 384
     video_dim: int = 256
+    semantic_dim: int = 768
     num_heads: int = 6
     skeleton_layers: int = 6
     future_layers: int = 2
@@ -47,7 +48,9 @@ class SkeletonFutureConfig:
     max_root_gap_frames: int = 3
     mlp_ratio: int = 4
     scout_frames: int = 4
+    object_prior_sigma: float = 0.5
     crop_size: int = 112
+    min_crop_fraction: float = 0.15
     crop_fraction: float = 0.5
     dropout: float = 0.1
     freeze_scene_encoder: bool = True
@@ -62,7 +65,7 @@ class SkeletonFutureConfig:
             raise ValueError("pose_channels must be 3 for normalized x, y, confidence")
         if self.fps <= 0:
             raise ValueError("fps must be positive")
-        if min(self.skeleton_dim, self.visual_dim, self.video_dim) <= 0:
+        if min(self.skeleton_dim, self.visual_dim, self.video_dim, self.semantic_dim) <= 0:
             raise ValueError("model dimensions must be positive")
         if self.num_heads <= 0:
             raise ValueError("num_heads must be positive")
@@ -76,6 +79,8 @@ class SkeletonFutureConfig:
             raise ValueError("mlp_ratio must be positive")
         if self.scout_frames < 2:
             raise ValueError("scout_frames must be at least 2 for trajectory routing")
+        if not math.isfinite(self.object_prior_sigma) or self.object_prior_sigma <= 0:
+            raise ValueError("object_prior_sigma must be positive")
         if self.future_transition_steps < 2:
             raise ValueError("future_transition_steps must be at least 2")
         if not math.isfinite(self.transition_prior_weight) or self.transition_prior_weight < 0:
@@ -88,8 +93,11 @@ class SkeletonFutureConfig:
             raise ValueError("max_root_gap_frames must be non-negative")
         if self.crop_size < 1:
             raise ValueError("crop_size must be positive")
-        if not math.isfinite(self.crop_fraction) or not 0 < self.crop_fraction <= 1:
-            raise ValueError("crop_fraction must be in (0, 1]")
+        crop_fractions = (self.min_crop_fraction, self.crop_fraction)
+        if not all(math.isfinite(value) for value in crop_fractions) or not (
+            0 < self.min_crop_fraction <= self.crop_fraction <= 1
+        ):
+            raise ValueError("crop fractions must satisfy 0 < min <= max <= 1")
         if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
         if not self.slices:

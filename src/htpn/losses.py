@@ -10,6 +10,85 @@ from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membersh
 from .temporal import bounded_interpolation_valid, interpolate_missing
 
 
+def _search_relative_bins(
+    source_steps: int,
+    search_start_frames: torch.Tensor,
+    num_steps: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    source_ids = torch.arange(source_steps, device=device, dtype=dtype)[None]
+    offsets = (source_ids - search_start_frames[:, None]).clamp_min(0)
+    spans = (source_steps - 1 - search_start_frames).clamp_min(1)
+    return (offsets * (num_steps - 1) / spans[:, None]).round().long()
+
+
+def _future_2d_pose_target(
+    pose2d: torch.Tensor,
+    valid2d: torch.Tensor | None,
+    *,
+    num_steps: int,
+    search_start_index: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if pose2d.ndim != 4 or pose2d.shape[-2:] != (17, 2):
+        raise ValueError("future_pose2d must have shape [B, T, 17, 2]")
+    if valid2d is None:
+        valid2d = torch.isfinite(pose2d).all(dim=-1)
+    if valid2d.shape != pose2d.shape[:-1] or valid2d.dtype != torch.bool:
+        raise ValueError("future_pose2d_valid must be boolean with shape [B, T, 17]")
+    batch, source_steps = pose2d.shape[:2]
+    search_frames = (
+        search_start_index.reshape(-1).to(device=pose2d.device, dtype=pose2d.dtype).round().long()
+    )
+    if (
+        search_frames.shape[0] != batch
+        or ((search_frames < 0) | (search_frames > source_steps - 1)).any()
+    ):
+        raise ValueError("future_pose2d_search_start_index is outside the teacher timeline")
+    source_bins = _search_relative_bins(
+        source_steps,
+        search_frames,
+        num_steps,
+        device=pose2d.device,
+        dtype=pose2d.dtype,
+    )
+    searchable = torch.arange(source_steps, device=pose2d.device)[None] >= search_frames[:, None]
+    valid = valid2d.to(device=pose2d.device) & torch.isfinite(pose2d).all(dim=-1)
+    valid = valid & searchable[:, :, None]
+    coordinates = torch.where(valid[..., None], torch.nan_to_num(pose2d), 0)
+    target = torch.zeros(batch, num_steps, 17, 2, device=pose2d.device, dtype=pose2d.dtype)
+    counts = torch.zeros(batch, num_steps, 17, device=pose2d.device, dtype=pose2d.dtype)
+    target.scatter_add_(
+        1,
+        source_bins[:, :, None, None].expand(-1, -1, 17, 2),
+        coordinates,
+    )
+    counts.scatter_add_(1, source_bins[:, :, None].expand(-1, -1, 17), valid.to(pose2d.dtype))
+    target = target / counts.clamp_min(1)[..., None]
+    return target, counts > 0
+
+
+def _interpolate_short_joint_gaps(
+    coordinates: torch.Tensor,
+    valid: torch.Tensor,
+    max_gap_frames: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fill only bounded per-joint gaps before any velocity or binning operation."""
+
+    batch, steps, joints, channels = coordinates.shape
+    flat_coordinates = coordinates.permute(0, 2, 1, 3).reshape(batch * joints, steps, channels)
+    flat_valid = valid.permute(0, 2, 1).reshape(batch * joints, steps)
+    supported = bounded_interpolation_valid(flat_valid, max_gap_frames)
+    safe_valid = flat_valid | ~flat_valid.any(dim=1, keepdim=True)
+    interpolated = interpolate_missing(flat_coordinates, safe_valid)
+    interpolated = torch.where(supported[..., None], interpolated, torch.zeros_like(interpolated))
+    return (
+        interpolated.reshape(batch, joints, steps, channels).permute(0, 2, 1, 3),
+        supported.reshape(batch, joints, steps).permute(0, 2, 1),
+    )
+
+
 def future_3d_onset_target(
     pose3d: torch.Tensor,
     valid3d: torch.Tensor | None,
@@ -22,6 +101,7 @@ def future_3d_onset_target(
     fps: float = 30.0,
     min_motion_speed: float = 0.05,
     min_duration_seconds: float = 0.1,
+    max_joint_gap_seconds: float = 0.1,
     max_root_gap_seconds: float = 0.2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract robust local-part and global-root onset events from future 3D pose."""
@@ -47,13 +127,19 @@ def future_3d_onset_target(
         fps,
         min_motion_speed,
         min_duration_seconds,
+        max_joint_gap_seconds,
         max_root_gap_seconds,
     )
     if not all(math.isfinite(value) for value in numeric_options):
         raise ValueError("teacher timing and motion thresholds must be finite")
     if num_steps < 2 or threshold_z <= 0 or fps <= 0:
         raise ValueError("num_steps, threshold_z, and fps must be positive")
-    if min_motion_speed < 0 or min_duration_seconds <= 0 or max_root_gap_seconds < 0:
+    if (
+        min_motion_speed < 0
+        or min_duration_seconds <= 0
+        or max_joint_gap_seconds < 0
+        or max_root_gap_seconds < 0
+    ):
         raise ValueError("motion threshold and duration are invalid")
     if boundary_index is None or search_start_index is None:
         raise ValueError("boundary_index and search_start_index are required")
@@ -61,6 +147,11 @@ def future_3d_onset_target(
     valid = valid3d.to(device=pose3d.device, dtype=torch.bool)
     valid = valid & torch.isfinite(pose3d).all(dim=-1)
     coordinates = torch.where(valid[..., None], torch.nan_to_num(pose3d), 0)
+    coordinates, valid = _interpolate_short_joint_gaps(
+        coordinates,
+        valid,
+        round(max_joint_gap_seconds * fps),
+    )
 
     def center(joints: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
         weights = valid[:, :, joints, None].to(pose3d.dtype)
@@ -95,15 +186,11 @@ def future_3d_onset_target(
         torch.where(use_shoulder[:, None], shoulder_valid, all_valid),
     )
     has_root = root_source_valid.any(dim=1)
-    root_source = torch.where(
-        has_root[:, None, None], root_source, torch.zeros_like(root_source)
-    )
+    root_source = torch.where(has_root[:, None, None], root_source, torch.zeros_like(root_source))
     root_fill_valid = root_source_valid | ~has_root[:, None]
     root = interpolate_missing(root_source, root_fill_valid)
     max_root_gap_frames = round(max_root_gap_seconds * fps)
-    root_supported = bounded_interpolation_valid(
-        root_source_valid, max_root_gap_frames
-    )
+    root_supported = bounded_interpolation_valid(root_source_valid, max_root_gap_frames)
     valid = valid & root_supported[:, :, None] & reliable_reference[:, None, None]
 
     shoulder_width = (coordinates[:, :, 5] - coordinates[:, :, 6]).norm(dim=-1)
@@ -112,15 +199,9 @@ def future_3d_onset_target(
     hip_pair = valid[:, :, 11] & valid[:, :, 12]
     shoulder_coverage = shoulder_pair.sum(dim=1)
     hip_coverage = hip_pair.sum(dim=1)
-    use_shoulder_scale = (shoulder_coverage > 0) & (
-        2 * shoulder_coverage >= hip_coverage
-    )
-    canonical_width = torch.where(
-        use_shoulder_scale[:, None], shoulder_width, hip_width
-    )
-    canonical_width_valid = torch.where(
-        use_shoulder_scale[:, None], shoulder_pair, hip_pair
-    )
+    use_shoulder_scale = (shoulder_coverage > 0) & (2 * shoulder_coverage >= hip_coverage)
+    canonical_width = torch.where(use_shoulder_scale[:, None], shoulder_width, hip_width)
+    canonical_width_valid = torch.where(use_shoulder_scale[:, None], shoulder_pair, hip_pair)
     widths = torch.where(canonical_width_valid, canonical_width, torch.nan)
     scale = torch.nanmedian(widths, dim=1).values
     scale = torch.nan_to_num(scale, nan=1.0).clamp_min(1e-4)
@@ -137,102 +218,109 @@ def future_3d_onset_target(
         flattened = flattened.reshape(batch_size * nodes * channels, 1, steps)
         counts = mask.permute(0, 2, 1).reshape(batch_size * nodes, 1, steps)
         counts = counts.repeat_interleave(channels, dim=0).to(values.dtype)
-        numerator = F.avg_pool1d(
-            flattened, smooth_frames, stride=1, padding=smooth_frames // 2
-        )
-        denominator = F.avg_pool1d(
-            counts, smooth_frames, stride=1, padding=smooth_frames // 2
-        )
+        numerator = F.avg_pool1d(flattened, smooth_frames, stride=1, padding=smooth_frames // 2)
+        denominator = F.avg_pool1d(counts, smooth_frames, stride=1, padding=smooth_frames // 2)
         result = numerator / denominator.clamp_min(1 / smooth_frames)
         return result.reshape(batch_size, nodes, channels, steps).permute(0, 3, 1, 2)
 
     normalized = smooth(normalized, valid)
     root_frame_valid = all_valid & root_supported & reliable_reference[:, None]
-    root_normalized = smooth(
-        root_normalized[:, :, None], root_frame_valid[:, :, None]
-    )[:, :, 0]
+    root_normalized = smooth(root_normalized[:, :, None], root_frame_valid[:, :, None])[:, :, 0]
 
     velocity = torch.zeros_like(normalized)
     velocity[:, 1:] = (normalized[:, 1:] - normalized[:, :-1]) * fps
     velocity_valid = torch.zeros_like(valid)
     velocity_valid[:, 1:] = valid[:, 1:] & valid[:, :-1]
     joint_speed = torch.where(velocity_valid, velocity.norm(dim=-1), 0)
-    weights = membership[None, None].to(
-        device=pose3d.device, dtype=pose3d.dtype
-    ) * velocity_valid[:, :, None]
-    denominator = weights.sum(dim=-1)
-    part_speed = torch.einsum("btpv,btv->btp", weights, joint_speed)
-    part_speed = part_speed / denominator.clamp_min(1)
-    part_valid = denominator > 0
-
-    root_velocity = torch.zeros_like(root_normalized)
-    root_velocity[:, 1:] = (
-        root_normalized[:, 1:] - root_normalized[:, :-1]
-    ) * fps
-    root_velocity_valid = torch.zeros_like(root_frame_valid)
-    root_velocity_valid[:, 1:] = (
-        root_frame_valid[:, 1:] & root_frame_valid[:, :-1]
-    )
-    root_speed = torch.where(root_velocity_valid, root_velocity.norm(dim=-1), 0)
-    motion_speed = torch.cat((part_speed, root_speed[..., None]), dim=-1)
-    motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
 
     batch, source_steps = pose3d.shape[:2]
-    boundary_index = boundary_index.reshape(-1).to(
-        device=pose3d.device, dtype=pose3d.dtype
-    )
+    boundary_index = boundary_index.reshape(-1).to(device=pose3d.device, dtype=pose3d.dtype)
     if boundary_index.shape[0] != batch:
         raise ValueError("boundary_index must contain one value per sample")
-    if not torch.isfinite(boundary_index).all() or (
-        (boundary_index < 1) | (boundary_index > source_steps - 1)
-    ).any():
+    if (
+        not torch.isfinite(boundary_index).all()
+        or ((boundary_index < 1) | (boundary_index > source_steps - 1)).any()
+    ):
         raise ValueError("boundary_index is outside the teacher timeline")
     boundary_frames = boundary_index.round().long()
-    search_start_index = search_start_index.reshape(-1).to(
-        device=pose3d.device, dtype=pose3d.dtype
-    )
+    search_start_index = search_start_index.reshape(-1).to(device=pose3d.device, dtype=pose3d.dtype)
     if search_start_index.shape[0] != batch:
         raise ValueError("search_start_index must contain one value per sample")
-    if not torch.isfinite(search_start_index).all() or (
-        (search_start_index < 1) | (search_start_index > source_steps - 1)
-    ).any():
+    if (
+        not torch.isfinite(search_start_index).all()
+        or ((search_start_index < 1) | (search_start_index > source_steps - 1)).any()
+    ):
         raise ValueError("search_start_index is outside the teacher timeline")
     search_start_frames = search_start_index.round().long()
     if (search_start_frames > boundary_frames).any():
         raise ValueError("search_start_index must not be after boundary_index")
 
-    source_bins = (
-        torch.arange(source_steps, device=pose3d.device, dtype=pose3d.dtype)
-        * (num_steps - 1)
-        / (source_steps - 1)
-    ).round().long()
-    time_valid_counts = torch.zeros(
+    # Keep each part's joint set fixed at the start of onset search. Otherwise a
+    # joint disappearing mid-window changes the mean itself and creates a fake event.
+    sample_ids = torch.arange(batch, device=pose3d.device)
+    search_joint_valid = velocity_valid[sample_ids, search_start_frames]
+    fixed_membership = membership.bool()[None] & search_joint_valid[:, None]
+    weights = fixed_membership[:, None].to(dtype=pose3d.dtype)
+    denominator = weights.sum(dim=-1)
+    part_speed = torch.einsum("btpv,btv->btp", weights, joint_speed)
+    part_speed = part_speed / denominator.clamp_min(1)
+    part_valid = (~fixed_membership[:, None] | velocity_valid[:, :, None]).all(
+        dim=-1
+    ) & fixed_membership.any(dim=-1)[:, None]
+
+    root_velocity = torch.zeros_like(root_normalized)
+    root_velocity[:, 1:] = (root_normalized[:, 1:] - root_normalized[:, :-1]) * fps
+    root_velocity_valid = torch.zeros_like(root_frame_valid)
+    root_velocity_valid[:, 1:] = root_frame_valid[:, 1:] & root_frame_valid[:, :-1]
+    root_speed = torch.where(root_velocity_valid, root_velocity.norm(dim=-1), 0)
+    motion_speed = torch.cat((part_speed, root_speed[..., None]), dim=-1)
+    motion_valid = torch.cat((part_valid, root_velocity_valid[..., None]), dim=-1)
+
+    # Right-censor on the raw teacher timeline. A later valid frame must never
+    # resurrect supervision after the first unrecoverable tracking gap.
+    for sample in range(batch):
+        search_start = int(search_start_frames[sample].item())
+        continuous = motion_valid[sample, search_start:].long().cumprod(dim=0).bool()
+        motion_valid[sample, search_start:] &= continuous
+
+    source_bins = _search_relative_bins(
+        source_steps,
+        search_start_frames,
+        num_steps,
+        device=pose3d.device,
+        dtype=pose3d.dtype,
+    )
+    valid_counts = torch.zeros(
         batch,
         num_steps,
         motion_valid.shape[-1],
         device=pose3d.device,
         dtype=torch.long,
     )
-    time_valid_counts.scatter_add_(
+    source_ids = torch.arange(source_steps, device=pose3d.device)[None]
+    searchable_frames = source_ids >= search_start_frames[:, None]
+    searchable_motion_valid = motion_valid & searchable_frames[:, :, None]
+    valid_counts.scatter_add_(
         1,
-        source_bins[None, :, None].expand_as(motion_valid),
-        motion_valid.long(),
+        source_bins[:, :, None].expand_as(motion_valid),
+        searchable_motion_valid.long(),
     )
-    time_valid = time_valid_counts > 0
-    search_start_bins = source_bins[search_start_frames]
-    for sample in range(batch):
-        start_bin = int(search_start_bins[sample].item())
-        time_valid[sample, :start_bin] = False
-        continuous = time_valid[sample, start_bin:].long().cumprod(dim=0).bool()
-        time_valid[sample, start_bin:] &= continuous
+    total_counts = torch.zeros_like(valid_counts)
+    total_counts.scatter_add_(
+        1,
+        source_bins[:, :, None].expand_as(motion_valid),
+        searchable_frames[:, :, None].expand_as(motion_valid).long(),
+    )
+    # Requiring every source frame assigned to a bin prevents an invalid frame
+    # from being hidden by a valid neighbour that rounds into the same bin.
+    time_valid = (total_counts > 0) & (valid_counts == total_counts)
+    search_start_bins = torch.zeros(batch, device=pose3d.device, dtype=torch.long)
 
-    onset_bins = torch.zeros(
-        batch, membership.shape[0] + 1, device=pose3d.device, dtype=torch.long
-    )
+    onset_bins = torch.zeros(batch, membership.shape[0] + 1, device=pose3d.device, dtype=torch.long)
     event_observed = torch.zeros_like(onset_bins, dtype=torch.bool)
     supervision_valid = torch.zeros_like(onset_bins, dtype=torch.bool)
     sustained_frames = max(2, math.ceil(min_duration_seconds * fps))
-    minimum_baseline = max(5, sustained_frames + 1)
+    minimum_baseline = max(4, math.ceil(0.15 * fps), sustained_frames + 1)
     for sample in range(batch):
         search_start = int(search_start_frames[sample].item())
         for part in range(membership.shape[0] + 1):
@@ -253,17 +341,14 @@ def future_3d_onset_target(
                 median + threshold_z * 1.4826 * mad,
                 torch.as_tensor(min_motion_speed, device=pose3d.device),
             )
-            active = (
-                (motion_speed[sample, :, part] > threshold)
-                & motion_valid[sample, :, part]
-            )
+            active = (motion_speed[sample, :, part] > threshold) & motion_valid[sample, :, part]
             if active.numel() < sustained_frames:
                 continue
             sustained = active.unfold(0, sustained_frames, 1).all(dim=-1)
             candidate_time = torch.arange(sustained.shape[0], device=pose3d.device)
             candidates = torch.where(sustained & (candidate_time >= search_start))[0]
             if candidates.numel():
-                event_bin = source_bins[candidates[0]]
+                event_bin = source_bins[sample, candidates[0]]
                 if time_valid[sample, event_bin, part]:
                     onset_bins[sample, part] = event_bin
                     event_observed[sample, part] = True
@@ -280,9 +365,15 @@ class SkeletonFutureLoss(nn.Module):
     def __init__(
         self,
         *,
+        semantic_weight: float = 1.0,
+        semantic_temperature: float = 0.07,
+        semantic_attention_weight: float = 0.05,
         skeleton_weight: float = 0.3,
+        future_branch_weight: float = 0.5,
+        grounding_weight: float = 0.2,
         view_weight: float = 0.2,
         transition_weight: float = 0.1,
+        trajectory_weight: float = 0.2,
         order_weight: float = 0.05,
         hierarchy_weight: float = 0.05,
         smoothness_weight: float = 0.02,
@@ -290,36 +381,56 @@ class SkeletonFutureLoss(nn.Module):
         teacher_fps: float = 30.0,
         onset_min_speed: float = 0.05,
         onset_min_duration: float = 0.1,
+        max_joint_gap_seconds: float = 0.1,
         max_root_gap_seconds: float = 0.2,
         parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
         loss_weights = (
+            semantic_weight,
+            semantic_attention_weight,
             skeleton_weight,
+            future_branch_weight,
+            grounding_weight,
             view_weight,
             transition_weight,
+            trajectory_weight,
             order_weight,
             hierarchy_weight,
             smoothness_weight,
         )
         if not all(math.isfinite(weight) and weight >= 0 for weight in loss_weights):
             raise ValueError("loss weights must be finite and non-negative")
+        if not math.isfinite(semantic_temperature) or semantic_temperature <= 0:
+            raise ValueError("semantic_temperature must be positive")
         teacher_options = (
             onset_threshold_z,
             teacher_fps,
             onset_min_speed,
             onset_min_duration,
+            max_joint_gap_seconds,
             max_root_gap_seconds,
         )
         if not all(math.isfinite(value) for value in teacher_options):
             raise ValueError("teacher timing and motion thresholds must be finite")
         if onset_threshold_z <= 0 or teacher_fps <= 0:
             raise ValueError("onset_threshold_z and teacher_fps must be positive")
-        if onset_min_speed < 0 or onset_min_duration <= 0 or max_root_gap_seconds < 0:
+        if (
+            onset_min_speed < 0
+            or onset_min_duration <= 0
+            or max_joint_gap_seconds < 0
+            or max_root_gap_seconds < 0
+        ):
             raise ValueError("teacher motion threshold and duration are invalid")
+        self.semantic_weight = semantic_weight
+        self.semantic_temperature = semantic_temperature
+        self.semantic_attention_weight = semantic_attention_weight
         self.skeleton_weight = skeleton_weight
+        self.future_branch_weight = future_branch_weight
+        self.grounding_weight = grounding_weight
         self.view_weight = view_weight
         self.transition_weight = transition_weight
+        self.trajectory_weight = trajectory_weight
         self.order_weight = order_weight
         self.hierarchy_weight = hierarchy_weight
         self.smoothness_weight = smoothness_weight
@@ -327,6 +438,7 @@ class SkeletonFutureLoss(nn.Module):
         self.teacher_fps = teacher_fps
         self.onset_min_speed = onset_min_speed
         self.onset_min_duration = onset_min_duration
+        self.max_joint_gap_seconds = max_joint_gap_seconds
         self.max_root_gap_seconds = max_root_gap_seconds
         selected_parts = parts or coco17_parts()
         self.register_buffer(
@@ -336,9 +448,7 @@ class SkeletonFutureLoss(nn.Module):
         )
         self.register_buffer(
             "hierarchy_edges",
-            torch.tensor(
-                anatomical_edges(selected_parts, include_root=True), dtype=torch.long
-            ),
+            torch.tensor(anatomical_edges(selected_parts, include_root=True), dtype=torch.long),
             persistent=False,
         )
 
@@ -351,9 +461,95 @@ class SkeletonFutureLoss(nn.Module):
         future_pose3d_valid: torch.Tensor | None = None,
         future_pose3d_boundary_index: torch.Tensor | None = None,
         future_pose3d_search_start_index: torch.Tensor | None = None,
+        future_pose2d: torch.Tensor | None = None,
+        future_pose2d_valid: torch.Tensor | None = None,
+        future_pose2d_search_start_index: torch.Tensor | None = None,
+        interaction_object_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        final = F.cross_entropy(outputs["logits"], targets, label_smoothing=0.1)
-        skeleton = F.cross_entropy(outputs["skeleton_logits"], targets, label_smoothing=0.1)
+        semantic = F.cross_entropy(outputs["logits"] / self.semantic_temperature, targets)
+        skeleton = F.cross_entropy(outputs["skeleton_logits"] / self.semantic_temperature, targets)
+        future_branch = outputs["logits"].sum() * 0
+        if self.future_branch_weight:
+            if "routed_logits" not in outputs:
+                raise ValueError("routed_logits are required when future_branch_weight is non-zero")
+            future_branch = F.cross_entropy(
+                outputs["routed_logits"] / self.semantic_temperature,
+                targets,
+            )
+
+        semantic_attention = outputs["logits"].sum() * 0
+        if self.semantic_attention_weight:
+            required = (
+                "token_semantics",
+                "token_attention",
+                "token_valid",
+                "class_text_embeddings",
+            )
+            if any(name not in outputs for name in required):
+                raise ValueError("semantic token outputs are required for semantic-attention loss")
+            token_semantics = outputs["token_semantics"]
+            token_attention = outputs["token_attention"]
+            token_valid = outputs["token_valid"]
+            prototypes = outputs["class_text_embeddings"]
+            target_prototypes = prototypes.index_select(0, targets)
+            target_relevance = torch.einsum("bne,be->bn", token_semantics, target_prototypes)
+            target_relevance = target_relevance.masked_fill(
+                ~token_valid, torch.finfo(target_relevance.dtype).min
+            )
+            attention_target = (target_relevance / self.semantic_temperature).softmax(dim=-1)
+            alignment = F.kl_div(
+                token_attention.clamp_min(1e-8).log(),
+                attention_target.detach(),
+                reduction="batchmean",
+            )
+            pair_valid = token_valid[:, :, None] & token_valid[:, None, :]
+            pair_valid &= ~torch.eye(
+                token_valid.shape[1], device=token_valid.device, dtype=torch.bool
+            )[None]
+            pair_similarity = torch.einsum("bne,bme->bnm", token_semantics, token_semantics)
+            diversity = (pair_similarity.square() * pair_valid).sum()
+            diversity = diversity / pair_valid.sum().clamp_min(1)
+            semantic_attention = alignment + 0.1 * diversity
+
+        grounding = outputs["logits"].sum() * 0
+        if self.grounding_weight:
+            if interaction_object_mask is None:
+                raise ValueError(
+                    "interaction_object_mask is required when grounding_weight is non-zero"
+                )
+            attention = outputs["object_attention"]
+            if interaction_object_mask.shape != attention.shape:
+                raise ValueError("interaction_object_mask must match object_attention")
+            object_mask = interaction_object_mask.to(device=attention.device, dtype=attention.dtype)
+            if (
+                not torch.isfinite(object_mask).all()
+                or ((object_mask < 0) | (object_mask > 1)).any()
+            ):
+                raise ValueError("interaction_object_mask must contain finite values in [0, 1]")
+            if not (object_mask.sum(dim=-1) > 0).all():
+                raise ValueError("every routed frame needs at least one interaction-object patch")
+            grounded_mass = (attention * object_mask).sum(dim=-1)
+            grounding = -grounded_mass.clamp_min(1e-8).log().mean()
+        trajectory = outputs["future_pose2d"].sum() * 0
+        if future_pose2d is not None:
+            if future_pose2d_search_start_index is None:
+                raise ValueError("future_pose2d_search_start_index is required with future_pose2d")
+            target_pose2d, target_pose2d_valid = _future_2d_pose_target(
+                future_pose2d,
+                future_pose2d_valid,
+                num_steps=outputs["future_pose2d"].shape[1],
+                search_start_index=future_pose2d_search_start_index,
+            )
+            target_pose2d = target_pose2d.to(
+                device=outputs["future_pose2d"].device,
+                dtype=outputs["future_pose2d"].dtype,
+            )
+            target_pose2d_valid = target_pose2d_valid.to(device=outputs["future_pose2d"].device)
+            trajectory_error = F.smooth_l1_loss(
+                outputs["future_pose2d"], target_pose2d, reduction="none"
+            ).sum(dim=-1)
+            trajectory = (trajectory_error * target_pose2d_valid).sum()
+            trajectory = trajectory / target_pose2d_valid.sum().clamp_min(1)
         view = outputs["predicted_view"].sum() * 0
         if "teacher_view" in outputs:
             view_per_sample = 1 - F.cosine_similarity(
@@ -365,8 +561,8 @@ class SkeletonFutureLoss(nn.Module):
             view = (view_per_sample * teacher_view_valid).sum()
             view = view / teacher_view_valid.sum().clamp_min(1)
 
-        body_centers = outputs["body_centers"]
-        body_valid = outputs["body_route_valid"]
+        body_centers = outputs["past_body_centers"]
+        body_valid = outputs["past_body_route_valid"]
         body_curve = body_centers[:, 2:] - 2 * body_centers[:, 1:-1] + body_centers[:, :-2]
         body_curve_valid = body_valid[:, 2:] & body_valid[:, 1:-1] & body_valid[:, :-2]
         body_smooth = (body_curve.square().sum(dim=-1) * body_curve_valid).sum()
@@ -374,14 +570,15 @@ class SkeletonFutureLoss(nn.Module):
         object_centers = outputs["object_centers"]
         if object_centers.shape[1] >= 3:
             object_curve = (
-                object_centers[:, 2:]
-                - 2 * object_centers[:, 1:-1]
-                + object_centers[:, :-2]
+                object_centers[:, 2:] - 2 * object_centers[:, 1:-1] + object_centers[:, :-2]
             )
             object_smooth = object_curve.square().sum(dim=-1).mean()
         else:
             object_smooth = object_centers.sum() * 0
-        smoothness = body_smooth + object_smooth
+        future_pose = outputs["future_pose2d"]
+        future_curve = future_pose[:, 2:] - 2 * future_pose[:, 1:-1] + future_pose[:, :-2]
+        future_smooth = future_curve.square().sum(dim=-1).mean()
+        smoothness = body_smooth + object_smooth + future_smooth
 
         hazard_logits = outputs["future_hazard_logits"]
         zero = hazard_logits.sum() * 0
@@ -390,20 +587,19 @@ class SkeletonFutureLoss(nn.Module):
         hierarchy = zero
         if future_pose3d is not None:
             with torch.no_grad():
-                onset_bins, event_observed, time_valid, supervision_valid = (
-                    future_3d_onset_target(
-                        future_pose3d,
-                        future_pose3d_valid,
-                        self.membership,
-                        num_steps=hazard_logits.shape[1],
-                        boundary_index=future_pose3d_boundary_index,
-                        search_start_index=future_pose3d_search_start_index,
-                        threshold_z=self.onset_threshold_z,
-                        fps=self.teacher_fps,
-                        min_motion_speed=self.onset_min_speed,
-                        min_duration_seconds=self.onset_min_duration,
-                        max_root_gap_seconds=self.max_root_gap_seconds,
-                    )
+                onset_bins, event_observed, time_valid, supervision_valid = future_3d_onset_target(
+                    future_pose3d,
+                    future_pose3d_valid,
+                    self.membership,
+                    num_steps=hazard_logits.shape[1],
+                    boundary_index=future_pose3d_boundary_index,
+                    search_start_index=future_pose3d_search_start_index,
+                    threshold_z=self.onset_threshold_z,
+                    fps=self.teacher_fps,
+                    min_motion_speed=self.onset_min_speed,
+                    min_duration_seconds=self.onset_min_duration,
+                    max_joint_gap_seconds=self.max_joint_gap_seconds,
+                    max_root_gap_seconds=self.max_root_gap_seconds,
                 )
             onset_bins = onset_bins.to(hazard_logits.device)
             event_observed = event_observed.to(hazard_logits.device)
@@ -415,9 +611,9 @@ class SkeletonFutureLoss(nn.Module):
                 onset_bins[:, None],
                 event_observed[:, None].to(hazard_logits.dtype),
             )
-            time_ids = torch.arange(
-                hazard_logits.shape[1], device=hazard_logits.device
-            )[None, :, None]
+            time_ids = torch.arange(hazard_logits.shape[1], device=hazard_logits.device)[
+                None, :, None
+            ]
             last_valid = (time_ids * time_valid).amax(dim=1)
             risk_end = torch.where(event_observed, onset_bins, last_valid)
             at_risk = time_valid & (time_ids <= risk_end[:, None])
@@ -430,9 +626,7 @@ class SkeletonFutureLoss(nn.Module):
             transition = transition / supervision_valid.sum().clamp_min(1)
 
             student_time = outputs["expected_transition_phase"]
-            teacher_time = onset_bins.to(hazard_logits.dtype) / max(
-                hazard_logits.shape[1] - 1, 1
-            )
+            teacher_time = onset_bins.to(hazard_logits.dtype) / max(hazard_logits.shape[1] - 1, 1)
             student_order = student_time[:, :, None] - student_time[:, None, :]
             teacher_order = teacher_time[:, :, None] - teacher_time[:, None, :]
             pair_weight = event_observed[:, :, None] & event_observed[:, None, :]
@@ -444,9 +638,7 @@ class SkeletonFutureLoss(nn.Module):
                     dtype=hazard_logits.dtype,
                 )[None]
             )
-            order_error = F.smooth_l1_loss(
-                student_order, teacher_order, reduction="none"
-            )
+            order_error = F.smooth_l1_loss(student_order, teacher_order, reduction="none")
             order = (order_error * pair_weight).sum() / pair_weight.sum().clamp_min(1)
 
             if self.hierarchy_edges.numel():
@@ -454,25 +646,32 @@ class SkeletonFutureLoss(nn.Module):
                 edge_valid = event_observed[:, parent] & event_observed[:, child]
                 student_delta = student_time[:, child] - student_time[:, parent]
                 teacher_delta = teacher_time[:, child] - teacher_time[:, parent]
-                edge_error = F.smooth_l1_loss(
-                    student_delta, teacher_delta, reduction="none"
-                )
+                edge_error = F.smooth_l1_loss(student_delta, teacher_delta, reduction="none")
                 hierarchy = (edge_error * edge_valid).sum()
                 hierarchy = hierarchy / edge_valid.sum().clamp_min(1)
 
         total = (
-            final
+            self.semantic_weight * semantic
+            + self.semantic_attention_weight * semantic_attention
             + self.skeleton_weight * skeleton
+            + self.future_branch_weight * future_branch
+            + self.grounding_weight * grounding
             + self.view_weight * view
             + self.transition_weight * transition
+            + self.trajectory_weight * trajectory
             + self.order_weight * order
             + self.hierarchy_weight * hierarchy
             + self.smoothness_weight * smoothness
         )
         return {
             "loss": total,
-            "final": final,
+            "final": semantic,
+            "semantic": semantic,
+            "semantic_attention": semantic_attention,
             "skeleton": skeleton,
+            "future_branch": future_branch,
+            "grounding": grounding,
+            "trajectory": trajectory,
             "view": view,
             "transition": transition,
             "order": order,
