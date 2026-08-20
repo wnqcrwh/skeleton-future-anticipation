@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import SkeletonFutureConfig, TemporalSlice
-from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membership_matrix
+from .parts import anatomical_edges, coco17_parts, part_membership_matrix
 from .temporal import bounded_interpolation_valid, interpolate_missing
 
 
@@ -90,14 +90,10 @@ class X3DFeatureEncoder(nn.Module):
 class SkeletonTransitionEncoder(nn.Module):
     """Encode causal past 2D part motion without inventing onset labels."""
 
-    def __init__(
-        self,
-        config: SkeletonFutureConfig,
-        parts: tuple[PartDefinition, ...] | None = None,
-    ) -> None:
+    def __init__(self, config: SkeletonFutureConfig) -> None:
         super().__init__()
         self.config = config
-        self.parts = parts or coco17_parts()
+        self.parts = coco17_parts()
         self.num_parts = len(self.parts)
         self.register_buffer(
             "membership",
@@ -596,6 +592,7 @@ class FutureViewPredictor(nn.Module):
         super().__init__()
         dim = config.skeleton_dim
         self.scene_projection = nn.Linear(config.visual_dim, dim)
+        self.scene_time_embedding = ContinuousTimeEmbedding(dim)
         self.horizon_embedding = ContinuousTimeEmbedding(dim)
         layer = nn.TransformerDecoderLayer(
             d_model=dim,
@@ -616,10 +613,20 @@ class FutureViewPredictor(nn.Module):
         skeleton_tokens: torch.Tensor,
         intention: torch.Tensor,
         scene_tokens: torch.Tensor,
+        scene_times: torch.Tensor,
         horizon: torch.Tensor,
         token_valid: torch.Tensor,
     ) -> torch.Tensor:
-        memory = torch.cat((skeleton_tokens, self.scene_projection(scene_tokens)), dim=1)
+        if scene_tokens.ndim != 3:
+            raise ValueError("scene_tokens must have shape [B, T, D]")
+        if scene_times.ndim == 1:
+            scene_times = scene_times[None].expand(scene_tokens.shape[0], -1)
+        if scene_times.shape != scene_tokens.shape[:2]:
+            raise ValueError("scene_times must have shape [T] or [B, T]")
+        scene_times = scene_times.to(device=scene_tokens.device, dtype=scene_tokens.dtype)
+        scene_memory = self.scene_projection(scene_tokens)
+        scene_memory = scene_memory + self.scene_time_embedding(scene_times)
+        memory = torch.cat((skeleton_tokens, scene_memory), dim=1)
         memory_valid = torch.cat(
             (
                 token_valid,
@@ -766,13 +773,12 @@ class SkeletonFutureAnticipator(nn.Module):
         *,
         scene_encoder: nn.Module,
         tube_encoder: nn.Module,
-        parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
         self.config = config or SkeletonFutureConfig()
         self.scene_encoder = scene_encoder
         self.tube_encoder = tube_encoder
-        self.skeleton_encoder = SkeletonTransitionEncoder(self.config, parts)
+        self.skeleton_encoder = SkeletonTransitionEncoder(self.config)
         self.future_transition = FutureTransitionPredictor(
             self.config, self.skeleton_encoder.num_parts + 1
         )
@@ -792,8 +798,6 @@ class SkeletonFutureAnticipator(nn.Module):
         fusion_input = (
             2 * self.config.video_dim
             + 2 * self.config.skeleton_dim
-            + self.config.visual_dim
-            + self.config.skeleton_dim
         )
         self.fusion = nn.Sequential(
             nn.LayerNorm(fusion_input),
@@ -832,6 +836,8 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video must have shape [B, T, 3, H, W]")
         if exo_video.shape[1] < self.config.scout_frames:
             raise ValueError("exo_video does not contain enough scout frames")
+        if exo_video.shape[1] < self.config.tube_frames:
+            raise ValueError("exo_video does not contain enough tube frames")
         if not exo_video.is_floating_point():
             raise ValueError("exo_video must be floating point RGB in [0, 1]")
         if not torch.isfinite(exo_video).all() or (
@@ -858,8 +864,8 @@ class SkeletonFutureAnticipator(nn.Module):
         horizon = horizon.reshape(-1).to(device=exo_video.device, dtype=model_dtype)
         if horizon.shape[0] != exo_video.shape[0]:
             raise ValueError("horizon must contain one value per sample")
-        if not torch.isfinite(horizon).all() or (horizon < 0.5).any():
-            raise ValueError("horizon values must be finite and at least 0.5 seconds")
+        if not torch.isfinite(horizon).all() or (horizon <= 0).any():
+            raise ValueError("horizon values must be finite and positive")
         if future_ego_valid is not None and future_ego_video is None:
             raise ValueError("future_ego_valid requires future_ego_video")
 
@@ -950,10 +956,15 @@ class SkeletonFutureAnticipator(nn.Module):
         scene = self._scene_features(exo_video.index_select(1, scout_indices))
         if scene["global"].shape[-1] != self.config.visual_dim:
             raise ValueError("scene encoder output does not match config.visual_dim")
+        observation_seconds = self.config.observation_frames / self.config.fps
+        scene_times = (
+            scout_indices.to(dtype=model_dtype) / (exo_video.shape[1] - 1) - 1
+        ) * observation_seconds
         predicted_view = self.future_predictor(
             skeleton["tokens"],
             skeleton["intention"],
             scene["global"],
+            scene_times,
             horizon,
             skeleton["token_valid"],
         )
@@ -961,8 +972,12 @@ class SkeletonFutureAnticipator(nn.Module):
             predicted_view, scene["patches"], scene["grid_size"]
         )
 
-        body_tube = self.cropper(exo_video, body_centers)
-        object_tube = self.cropper(exo_video, object_route["centers"])
+        tube_indices = torch.linspace(
+            0, exo_video.shape[1] - 1, self.config.tube_frames, device=exo_video.device
+        ).round().long()
+        tube_video = exo_video.index_select(1, tube_indices)
+        body_tube = self.cropper(tube_video, body_centers)
+        object_tube = self.cropper(tube_video, object_route["centers"])
         tubes = torch.stack((body_tube, object_tube), dim=1)
         batch = exo_video.shape[0]
         tube_features = self.tube_encoder(tubes.flatten(0, 1)).reshape(batch, 2, -1)
@@ -974,8 +989,6 @@ class SkeletonFutureAnticipator(nn.Module):
                 body_features,
                 object_features,
                 skeleton["intention"],
-                transition_embedding,
-                predicted_view,
                 self.horizon_embedding(horizon),
             ),
             dim=-1,
@@ -1002,16 +1015,44 @@ class SkeletonFutureAnticipator(nn.Module):
             "tube_features": tube_features,
         }
         if future_ego_video is not None:
-            teacher = self._scene_features(safe_future_ego_video)
-            sample_valid = future_ego_valid.any(dim=1)
-            masked_teacher = torch.where(
-                future_ego_valid[..., None],
-                teacher["global"],
-                torch.zeros_like(teacher["global"]),
+            valid_counts = future_ego_valid.sum(dim=1)
+            selected_counts = valid_counts.clamp_max(self.config.scout_frames)
+            slots = torch.arange(self.config.scout_frames, device=exo_video.device)
+            selected_teacher_valid = slots[None] < selected_counts[:, None]
+            target_ranks = (
+                slots[None]
+                * (valid_counts - 1).clamp_min(0)[:, None]
+                / (selected_counts - 1).clamp_min(1)[:, None]
+            ).round().long()
+            frame_ranks = future_ego_valid.long().cumsum(dim=1) - 1
+            selected_indices = (
+                future_ego_valid[:, :, None]
+                & (frame_ranks[:, :, None] == target_ranks[:, None])
+            ).long().argmax(dim=1)
+            selected_teacher_video = safe_future_ego_video[
+                torch.arange(batch, device=exo_video.device)[:, None], selected_indices
+            ]
+            selected_teacher_video = torch.where(
+                selected_teacher_valid[:, :, None, None, None],
+                selected_teacher_video,
+                torch.zeros_like(selected_teacher_video),
             )
-            outputs["teacher_view"] = (
-                masked_teacher.sum(dim=1)
-                / future_ego_valid.sum(dim=1, keepdim=True).clamp_min(1)
-            ).detach()
+            sample_valid = selected_counts > 0
+            teacher_view = predicted_view.new_zeros(batch, self.config.visual_dim)
+            if sample_valid.any():
+                with torch.no_grad():
+                    teacher = self.scene_encoder(selected_teacher_video[sample_valid])
+                if teacher["global"].shape[-1] != self.config.visual_dim:
+                    raise ValueError("scene teacher output does not match config.visual_dim")
+                valid_teacher_mask = selected_teacher_valid[sample_valid]
+                masked_teacher = torch.where(
+                    valid_teacher_mask[..., None],
+                    teacher["global"],
+                    torch.zeros_like(teacher["global"]),
+                )
+                teacher_view[sample_valid] = masked_teacher.sum(dim=1) / (
+                    valid_teacher_mask.sum(dim=1, keepdim=True).clamp_min(1)
+                )
+            outputs["teacher_view"] = teacher_view.detach()
             outputs["teacher_view_valid"] = sample_valid
         return outputs

@@ -4,7 +4,7 @@ set -euo pipefail
 # This file is configuration plus commands. It is a dry run unless RUN_DOWNLOAD=1.
 OUT="${EGOEXO_OUT:-data/ego_exo4d}"
 MODE="${MODE:-metadata}"
-EGOEXO="${EGOEXO_BIN:-.venv/bin/egoexo}"
+EGOEXO="${EGOEXO_BIN:-egoexo}"
 
 if [[ "${RUN_DOWNLOAD:-0}" != "1" ]]; then
   echo "Dry run: no data downloaded."
@@ -13,8 +13,8 @@ if [[ "${RUN_DOWNLOAD:-0}" != "1" ]]; then
   exit 0
 fi
 
-[[ -x "$EGOEXO" ]] || {
-  echo "Missing egoexo CLI at $EGOEXO. Install ego4d>=1.7.1 and configure AWS first." >&2
+command -v "$EGOEXO" >/dev/null 2>&1 || {
+  echo "Missing egoexo CLI. Activate skeleton-future-anticipation first." >&2
   exit 1
 }
 

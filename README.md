@@ -28,12 +28,12 @@ Past 2D skeleton
 past skeleton + scene + horizon -> predicted future-view embedding
 predicted future view -> soft object route
 
-past exo RGB -> dynamic body tube + soft object tube -> shared headless X3D-S
-             -> fuse tube, skeleton, future-view, and horizon features
+past exo RGB -> dynamic body tube + soft object tube -> 16-frame shared headless X3D-S
+             -> fuse tube, skeleton, and horizon features
              -> one of 278 official keystep labels
 
 Training only
-actual future 3D skeleton -> part-wise first-onset and censoring targets
+actual future 3D skeleton -> part-wise first motion-change onset and censoring targets
 actual future ego RGB     -> frozen DINOv2 semantic target
 ```
 
@@ -74,7 +74,7 @@ supervises or activates the global root-motion token; root motion requires a bil
 shoulder anchor. Body crops interpolate only across the same short-gap limit and otherwise fall
 back to the image centre.
 
-The Future Transition Decoder predicts an independent discrete hazard for each body part:
+The Future Transition Decoder predicts an independent motion-change hazard for each body part:
 
 ```text
 future_hazard_logits: [B, 15, 11]
@@ -85,9 +85,11 @@ future_root_activity: [B]
 
 Hazards are converted to first-onset probabilities with a discrete survival model. The model
 fuses each part's activity and activity-gated expected onset into an order-sensitive transition
-embedding. That embedding conditions both the body router and final action classifier, so two
-futures with the same active parts but opposite start order remain distinguishable. The router
-combines it with past frame features and the horizon to produce:
+embedding. That embedding conditions the body router, so two futures with the same active parts
+but opposite start order produce different body tubes. The final classifier never receives the
+transition or predicted-view embedding directly; both signals must affect the action through their
+routed video tubes. The router combines transition order with past frame features and the horizon
+to produce:
 
 ```text
 frame_part_weights: [B, 60, 10]
@@ -102,9 +104,10 @@ latent target rather than a human-annotated onset label.
 For a target action beginning at `s`, the requested future 3D teacher window is
 `[s-1.0, s+1.0]`, independent of the prediction horizon. `[s-1.0, s-0.5)` estimates the motion
 baseline and onset search begins at `s-0.5`, so preparatory motion before the annotated action
-start can be supervised. Horizons shorter than 0.5 seconds are rejected to keep this search
-interval out of the student's observation. The safe observed end is clipped at the target action
-end or available pose data; the remainder is right-censored rather than padded.
+start can be supervised. The window builder requires each horizon to be at least the configured
+onset-search lead time, keeping teacher search frames out of the student's observation; the model
+itself accepts any positive deployment horizon. The safe observed end is clipped at the target
+action end or available pose data; the remainder is right-censored rather than padded.
 
 The objective is:
 
@@ -118,15 +121,37 @@ action CE
 + 0.02 * body/object route curvature
 ```
 
-The transition likelihood begins at the explicit onset-search index and stops at the observed
-onset or last valid teacher bin; the earlier baseline estimates the motion threshold only. Parts
-without enough valid 3D context are masked out. After onset search begins, the first invalid bin
-right-censors that part; later valid frames cannot resume supervision across the gap. Source frames
-and onset events share the same frame-to-bin map, so a real event cannot land in an unobserved bin.
+The loss also returns `view_supervised_samples`, `transition_supervised_parts`,
+`order_supervised_pairs`, and `hierarchy_supervised_edges`. Log these counts during training and
+fail an experiment at the epoch level if privileged supervision coverage is unexpectedly zero.
+
+The 3D teacher compares each part's centre velocity, signed internal deformation matrix, and
+residual internal speed with their robust baselines. The deformation matrix retains rotation,
+expansion, contraction, and shear direction, so these changes can trigger an onset while unchanged
+continuous motion does not. Each part locks its available joint set at the search boundary. A
+locked joint disappearing right-censors that part, while a newly visible joint cannot change the
+aggregation mid-window. The transition likelihood begins at the explicit onset-search index and
+stops at the observed onset or last source frame from which the configured sustained duration can
+still be verified. The final unconfirmable frames are right-censored rather than labelled as
+no-event evidence. The earlier baseline estimates the motion threshold only. Parts without one
+complete sustained search interval or enough valid 3D context are masked out. After onset search
+begins, the first missing
+source-frame interval right-censors that part; later valid frames cannot resume supervision across
+the gap. Source frames and onset events share the same frame-to-bin map over `[s-0.5, s+1.0]`, so
+baseline-only bins are
+not predicted and a real event cannot land in an unobserved bin. Right-censoring is determined on
+the source-frame axis, so an empty bin caused only by temporal quantization is not mistaken for
+missing pose. Quantization-only empty bins inside a continuously observed source interval remain
+at risk, while a missing source frame at the search boundary disables that part instead of silently
+left-truncating its likelihood. Body and object routes are resampled to the same temporal grid
+before their curvature is combined.
 The view teacher uses per-sample cosine loss, so batch size one still produces a gradient. Object
 routing uses the local centroid around the strongest mode in the forward pass, preventing two
 distant peaks from routing to empty space between objects. A straight-through global soft centroid
 supplies backward gradients to every patch, including candidates outside the selected local mode.
+Past scout-frame tokens receive their relative timestamps, so future-view prediction can distinguish
+opposite scene progressions. Future ego supervision is uniformly capped at the configured scout
+frame count before DINO encoding.
 
 ## Input contract
 
@@ -144,14 +169,20 @@ losses = criterion(
     action_labels,                 # contiguous official label_id in [0, 277]
     future_pose3d=future_pose3d,   # training-only [B, T_teacher, 17, 3]
     future_pose3d_valid=valid3d,   # optional [B, T_teacher, 17]
-    future_pose3d_boundary_index=boundary_index,  # action-start frame in teacher
     future_pose3d_search_start_index=search_start_index,
 )
 ```
 
-Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. The default
-is 30 FPS; velocity thresholds are expressed in normalized body scales per second. Teacher root
-interpolation is independently bounded by `max_root_gap_seconds=0.2`.
+Set `SkeletonFutureLoss(teacher_fps=pose_fps)` to the actual 3D teacher sampling rate. Ego-Exo4D
+v2 body pose is approximately 10 FPS even though its JSON keys are frame numbers on the 30 FPS
+source-video clock. Therefore use `teacher_fps=10` for motion derivatives, but `source_fps=30`
+when matching a timestamp to an annotation key. Minimum velocity-change thresholds are expressed
+in normalized body scales per second.
+Teacher root
+interpolation is independently bounded by `max_root_gap_seconds=0.2`. Enabled privileged losses
+require their corresponding teacher tensors; forgetting a teacher raises an error instead of
+silently training a weaker baseline. To train an explicit ablation without a teacher, set that
+teacher's loss weights to zero.
 
 `tracked_pose[..., :2]` must be in `[-1, 1]` in the exo frame coordinate system used by
 `grid_sample`. Non-finite coordinates and confidence below `min_pose_confidence` are masked before
@@ -160,24 +191,32 @@ frames must belong to the same target person. A sequence with no valid skeleton 
 rather than silently routing to the image centre. If more than 60 pose frames are supplied, only
 the most recent configured observation window is used; `exo_video` must cover that same time
 interval even when RGB is temporally subsampled. Floating inputs are cast to the model parameter
-dtype after range and finiteness validation.
+dtype after range and finiteness validation. `exo_video` must contain at least `tube_frames`
+(16 by default); the model uniformly selects exactly that many frames for both routed X3D tubes.
 
 Raw `step_unique_id` values are not class indices. The annotation loader requires the official
 `label_mapping.csv` when processed `label_id` values are absent.
 
 For a clipped 3D teacher window, use `build_teacher_timeline(window, fps=pose_fps)`. Load or pad
 pose on its returned fixed timestamp axis, combine `timeline.valid` with per-joint validity, and
-pass the result as `future_pose3d_valid`. Pass `timeline.search_start_index` and
-`timeline.boundary_index` to their corresponding loss arguments; this separates baseline,
-pre-action onset search, and post-boundary motion without stretching a censored suffix. Use
-`timestamp_to_frame` for the same deterministic half-up timestamp mapping used by the audit.
+pass the result as `future_pose3d_valid`. Pass the integer `timeline.search_start_index` to the
+loss; frames before it estimate the noise baseline, while the fixed requested suffix maps to all
+hazard bins
+without stretching a censored suffix. `timeline.boundary_index` remains available for reporting
+pre/post-action phase metrics but is not an additional training label. Use `timestamp_to_frame`
+for the same deterministic half-up timestamp mapping used by the audit. The model and loss both use
+the fixed COCO-17 part hierarchy defined in `parts.py`.
 
 ## Backbones and downloads
 
 No import downloads data or weights. Pass already-loaded official backbones:
 
 ```python
-from htpn import DINOv2Encoder, SkeletonFutureAnticipator, X3DFeatureEncoder
+from skeleton_future_anticipation import (
+    DINOv2Encoder,
+    SkeletonFutureAnticipator,
+    X3DFeatureEncoder,
+)
 
 scene = DINOv2Encoder(already_loaded_dinov2_vits14)
 tubes = X3DFeatureEncoder(already_loaded_headless_x3d_s, output_dim=256)
@@ -191,8 +230,8 @@ tests. Dataset download commands are isolated in
 ## Run validation
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+conda create -n skeleton-future-anticipation python=3.11 pip -y
+conda activate skeleton-future-anticipation
 python3 -m pip install -r requirements.txt
 python3 -m pip install -e . --no-deps
 pytest -q
@@ -207,16 +246,18 @@ causal windows, joint-level EgoPose coverage, and official label mapping behavio
 ## Repository layout
 
 ```text
-src/htpn/config.py          dimensions and multi-scale slices
-src/htpn/parts.py           fine COCO-17 anatomical partition
-src/htpn/model.py           skeleton student, transition/view predictors, routers, tubes
-src/htpn/losses.py          future 3D target generator and complete objective
-src/htpn/ego_exo4d.py       label parser, mapping, and causal anticipation windows
-src/htpn/temporal.py        shared missing-frame interpolation
+src/skeleton_future_anticipation/config.py    dimensions and multi-scale slices
+src/skeleton_future_anticipation/parts.py     fine COCO-17 anatomical partition
+src/skeleton_future_anticipation/model.py     skeleton student, predictors, routers, tubes
+src/skeleton_future_anticipation/losses.py    future 3D target generator and objective
+src/skeleton_future_anticipation/ego_exo4d.py labels, streams, pose adapters, and causal windows
+src/skeleton_future_anticipation/baselines.py fair global-RGB and naive-fusion baselines
+src/skeleton_future_anticipation/temporal.py  shared missing-frame interpolation
 experiments/ego_exo4d_probe metadata audit and guarded download command
 tests/                      CPU-only causality, order, gradient, and routing tests
 ```
 
-The remaining real-data work is an EgoPose adapter that maps named joints, missing values, camera
-coordinates, and fixed future boundary windows into the tensor contract above. It should be written
-against actual downloaded annotations rather than guessed from synthetic media.
+`load_take_streams`, `build_sample_manifest`, `load_egopose_2d`, and `load_egopose_3d` implement the
+metadata join and named-joint conversion against the downloaded v2 files. The manifest is deliberately
+decode-free: video clipping, deployment-equivalent RTMPose tracking, and backbone preprocessing belong
+in the dataloader rather than being hidden in annotation parsing.

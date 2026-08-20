@@ -4,6 +4,26 @@ from dataclasses import dataclass
 
 import torch
 
+COCO17_JOINT_NAMES = (
+    "nose",
+    "left-eye",
+    "right-eye",
+    "left-ear",
+    "right-ear",
+    "left-shoulder",
+    "right-shoulder",
+    "left-elbow",
+    "right-elbow",
+    "left-wrist",
+    "right-wrist",
+    "left-hip",
+    "right-hip",
+    "left-knee",
+    "right-knee",
+    "left-ankle",
+    "right-ankle",
+)
+
 
 @dataclass(frozen=True)
 class PartDefinition:

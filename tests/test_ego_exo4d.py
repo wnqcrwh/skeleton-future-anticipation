@@ -3,13 +3,17 @@ from pathlib import Path
 
 import pytest
 
-from htpn.ego_exo4d import (
+from skeleton_future_anticipation.ego_exo4d import (
     KeystepSegment,
     audit_egopose_coverage,
     build_anticipation_windows,
+    build_sample_manifest,
     build_teacher_timeline,
+    load_egopose_2d,
+    load_egopose_3d,
     load_keystep_segments,
     load_label_mapping,
+    load_take_streams,
     timestamp_to_frame,
 )
 
@@ -145,6 +149,15 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     )
     assert covered["teacher_usable_windows"] == 1
     assert covered["teacher_usable_all_required_parts"] == 1
+    long_onset = audit_egopose_coverage(
+        window,
+        pose_dir,
+        fps=10,
+        min_baseline_frames=4,
+        min_duration_seconds=0.5,
+        max_gap_frames=2,
+    )
+    assert long_onset["teacher_usable_windows"] == 0
 
     shoulder_frames = annotation(
         list(range(40, 51)),
@@ -166,12 +179,220 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     )
     assert sparse["teacher_windows_with_pose_file"] == 1
     assert sparse["teacher_windows_with_search"] == 1
-    assert sparse["teacher_windows_with_bounded_search_gaps"] == 0
+    assert sparse["teacher_windows_with_contiguous_search"] == 0
     assert sparse["teacher_usable_windows"] == 0
+
+    short_gap_frames = [frame for frame in range(40, 53) if frame != 46]
+    pose_path.write_text(
+        json.dumps(annotation(short_gap_frames, joint_names)), encoding="utf-8"
+    )
+    short_gap = audit_egopose_coverage(
+        window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
+    )
+    assert short_gap["teacher_windows_with_search"] == 1
+    assert short_gap["teacher_windows_with_contiguous_search"] == 0
+    assert short_gap["teacher_usable_windows"] == 0
+
+    lost_head_joints: dict[str, list[dict]] = {}
+    for frame in range(40, 57):
+        names = joint_names
+        if frame >= 46:
+            names = tuple(
+                name for name in joint_names if name not in {"right-eye", "right-ear"}
+            )
+        lost_head_joints.update(annotation([frame], names))
+    pose_path.write_text(json.dumps(lost_head_joints), encoding="utf-8")
+    fixed_set = audit_egopose_coverage(
+        window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
+    )
+    assert fixed_set["teacher_usable_by_part"]["head"] == 0
+    assert fixed_set["teacher_usable_by_part"]["torso"] == 1
 
 
 def test_timestamp_to_frame_uses_half_up_rounding() -> None:
     assert timestamp_to_frame(0.05, 10) == 1
+
+
+def test_real_egopose_cadence_uses_separate_source_and_sample_rates(
+    tmp_path: Path,
+) -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=5.6,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    windows = build_anticipation_windows(
+        [segment], observation_seconds=4, horizons=(0.5,)
+    )
+    names = (
+        "nose",
+        "left-eye",
+        "right-eye",
+        "left-ear",
+        "right-ear",
+        "left-shoulder",
+        "right-shoulder",
+        "left-elbow",
+        "right-elbow",
+        "left-wrist",
+        "right-wrist",
+        "left-hip",
+        "right-hip",
+        "left-knee",
+        "right-knee",
+        "left-ankle",
+        "right-ankle",
+    )
+    joints = {name: {"x": 0.0, "y": 0.0, "z": 0.0} for name in names}
+    pose_dir = tmp_path / "pose"
+    pose_dir.mkdir()
+    (pose_dir / "take-1.json").write_text(
+        json.dumps(
+            {
+                str(frame): [{"annotation3D": joints}]
+                for frame in range(120, 169, 3)
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = audit_egopose_coverage(
+        windows,
+        pose_dir,
+        fps=10,
+        source_fps=30,
+        max_source_frame_delta=1,
+        min_baseline_frames=4,
+        max_gap_frames=2,
+    )
+
+    assert report["teacher_usable_all_required_parts"] == 1
+
+
+def test_real_annotation_adapters_resolve_streams_and_named_pose(tmp_path: Path) -> None:
+    takes = [
+        {
+            "take_uid": "take-1",
+            "take_name": "cooking-1",
+            "root_dir": "takes/cooking-1",
+            "is_dropped": False,
+            "best_exo": "cam02",
+            "frame_aligned_videos": {
+                "aria01": {"rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}},
+                "cam02": {"0": {"relative_path": "frame_aligned_videos/cam02.mp4"}},
+            },
+        }
+    ]
+    takes_path = tmp_path / "takes.json"
+    takes_path.write_text(json.dumps(takes), encoding="utf-8")
+    streams = load_take_streams(takes_path)["take-1"]
+    assert streams.best_exo_camera == "cam02"
+    assert streams.exo_video == Path(
+        "takes/cooking-1/frame_aligned_videos/downscaled/448/cam02.mp4"
+    )
+
+    pose_path = tmp_path / "pose.json"
+    pose_path.write_text(
+        json.dumps(
+            {
+                "120": [
+                    {
+                        "annotation3D": {"nose": {"x": 1.0, "y": 2.0, "z": 3.0}},
+                        "annotation2D": {
+                            "cam02": {"nose": {"x": 1920.0, "y": 1080.0}}
+                        },
+                    }
+                ],
+                "123": [
+                    {
+                        "annotation3D": {"nose": {"x": 4.0, "y": 5.0, "z": 6.0}},
+                        "annotation2D": {
+                            "cam02": {"nose": {"x": 3840.0, "y": 2160.0}}
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    camera_path = tmp_path / "camera.json"
+    camera_path.write_text(
+        json.dumps(
+            {
+                "cam02": {
+                    "camera_intrinsics": [
+                        [1000.0, 0.0, 1920.0],
+                        [0.0, 1000.0, 1080.0],
+                        [0.0, 0.0, 1.0],
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    timestamps = (4.0, 4.1, 4.2)
+    pose3d = load_egopose_3d(pose_path, timestamps)
+    pose2d = load_egopose_2d(
+        pose_path, camera_path, timestamps, camera="cam02"
+    )
+
+    assert pose3d.source_frames == (120, 123, None)
+    assert pose3d.valid[:, 0].tolist() == [True, True, False]
+    assert pose3d.values[1, 0].tolist() == [4.0, 5.0, 6.0]
+    assert pose2d.values[0, 0].tolist() == [0.0, 0.0, 1.0]
+    assert pose2d.values[1, 0].tolist() == [1.0, 1.0, 1.0]
+
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="cooking-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    body_dir = tmp_path / "body"
+    camera_dir = tmp_path / "cameras"
+    body_dir.mkdir()
+    camera_dir.mkdir()
+    (body_dir / "take-1.json").touch()
+    (camera_dir / "take-1.json").touch()
+    manifest = build_sample_manifest(
+        build_anticipation_windows(
+            [segment], observation_seconds=4, horizons=(0.5,)
+        ),
+        {"take-1": streams},
+        data_root=tmp_path,
+        body_pose_dir=body_dir,
+        camera_pose_dir=camera_dir,
+    )
+    assert manifest[0].label_id == 0
+    assert manifest[0].exo_video == tmp_path / streams.exo_video
+    assert manifest[0].window.observation_end == 4.5
+    (body_dir / "take-1.json").unlink()
+    assert len(
+        build_sample_manifest(
+            [manifest[0].window],
+            {"take-1": streams},
+            data_root=tmp_path,
+            body_pose_dir=body_dir,
+            camera_pose_dir=camera_dir,
+        )
+    ) == 1
+    assert not build_sample_manifest(
+        [manifest[0].window],
+        {"take-1": streams},
+        data_root=tmp_path,
+        body_pose_dir=body_dir,
+        camera_pose_dir=camera_dir,
+        require_pose=True,
+    )
 
 
 def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
@@ -207,3 +428,32 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
     mapping = load_label_mapping(mapping_path)
     mapped = load_keystep_segments(annotation_path, label_mapping=mapping)
     assert mapped[0].target_id == 0
+
+
+def test_keystep_loader_rejects_invalid_top_level_and_label(tmp_path: Path) -> None:
+    path = tmp_path / "annotations.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="top-level object"):
+        load_keystep_segments(path)
+
+    path.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "take_uid": "take-1",
+                        "take_name": "take-1",
+                        "start_time": 5.0,
+                        "end_time": 6.0,
+                        "step_unique_id": 1,
+                        "label_id": -1,
+                        "step_name": "step",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        load_keystep_segments(path)
+    assert load_keystep_segments(path, skip_invalid=True) == []

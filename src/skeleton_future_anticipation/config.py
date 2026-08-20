@@ -47,6 +47,7 @@ class SkeletonFutureConfig:
     max_root_gap_frames: int = 3
     mlp_ratio: int = 4
     scout_frames: int = 4
+    tube_frames: int = 16
     crop_size: int = 112
     crop_fraction: float = 0.5
     dropout: float = 0.1
@@ -76,6 +77,8 @@ class SkeletonFutureConfig:
             raise ValueError("mlp_ratio must be positive")
         if self.scout_frames < 2:
             raise ValueError("scout_frames must be at least 2 for trajectory routing")
+        if self.tube_frames < 2:
+            raise ValueError("tube_frames must be at least 2")
         if self.future_transition_steps < 2:
             raise ValueError("future_transition_steps must be at least 2")
         if not math.isfinite(self.transition_prior_weight) or self.transition_prior_weight < 0:
