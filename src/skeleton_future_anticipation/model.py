@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 from .config import SkeletonFutureConfig, TemporalSlice
 from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membership_matrix
-from .temporal import bounded_interpolation_valid, interpolate_missing
+from .temporal import bounded_interpolation_valid, interpolate_missing, scout_frame_indices
 
 
 class ContinuousTimeEmbedding(nn.Module):
@@ -484,7 +484,7 @@ class SkeletonTransitionEncoder(nn.Module):
         valid: torch.Tensor,
         spec: TemporalSlice,
         scale_index: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         history = features[:, -spec.history_frames :]
         history_valid = valid[:, -spec.history_frames :]
         batch, _, parts, dim = history.shape
@@ -531,7 +531,8 @@ class SkeletonTransitionEncoder(nn.Module):
         tokens = tokens + self.time_embedding(centers)[None, :, None]
         tokens = tokens + self.scale_embedding[scale_index][None, None, None]
         tokens = torch.where(slice_valid[..., None], tokens, torch.zeros_like(tokens))
-        return tokens.flatten(1, 2), slice_valid.flatten(1)
+        token_time_centers = centers[:, None].expand(-1, parts).flatten()
+        return tokens.flatten(1, 2), slice_valid.flatten(1), token_time_centers
 
     def forward(self, pose: torch.Tensor, horizon: torch.Tensor) -> dict[str, torch.Tensor]:
         if pose.ndim != 4 or pose.shape[2:] != (
@@ -567,6 +568,27 @@ class SkeletonTransitionEncoder(nn.Module):
         groups = part_groups + root_groups
         tokens = torch.cat([group[0] for group in groups], dim=1)
         token_valid = torch.cat([group[1] for group in groups], dim=1)
+        token_time_centers = torch.cat([group[2] for group in groups])
+        token_scale_ids = torch.cat(
+            [
+                torch.full(
+                    (group[0].shape[1],),
+                    scale_index,
+                    device=tokens.device,
+                    dtype=torch.long,
+                )
+                for scale_index, group in enumerate(part_groups)
+            ]
+            + [
+                torch.full(
+                    (group[0].shape[1],),
+                    scale_index,
+                    device=tokens.device,
+                    dtype=torch.long,
+                )
+                for scale_index, group in enumerate(root_groups)
+            ]
+        )
         if not token_valid.any(dim=1).all():
             raise ValueError("The final observation window contains no valid skeleton token")
         encoded = self.order_encoder(tokens, src_key_padding_mask=~token_valid)
@@ -593,12 +615,27 @@ class SkeletonTransitionEncoder(nn.Module):
         skeleton_semantic = F.normalize(
             torch.einsum("bn,bne->be", attention, token_semantics), dim=-1
         )
+        scale_semantics = []
+        scale_valid = []
+        for scale_index in range(len(self.config.slices)):
+            scale_mask = token_valid & (token_scale_ids[None] == scale_index)
+            weights = attention * scale_mask
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            scale_semantics.append(
+                F.normalize(torch.einsum("bn,bne->be", weights, token_semantics), dim=-1)
+            )
+            scale_valid.append(scale_mask.any(dim=-1))
         return {
             "tokens": encoded,
             "intention": intention,
+            "semantic_query": semantic_query,
             "skeleton_semantic_embedding": skeleton_semantic,
             "token_attention": attention,
-            "token_semantics": token_semantics,
+            "token_attention_logits": attention_logits,
+            "token_scale_ids": token_scale_ids,
+            "token_time_centers": token_time_centers,
+            "scale_semantics": torch.stack(scale_semantics, dim=1),
+            "scale_valid": torch.stack(scale_valid, dim=1),
             "part_features": part_features,
             "part_centers": part_centers,
             "part_valid": part_valid,
@@ -646,8 +683,8 @@ class FutureTransitionPredictor(nn.Module):
             memory_key_padding_mask=~token_valid,
         )
         logits = self.part_head(decoded)
-        future_pose_offsets = (
-            self.pose_head(decoded).reshape(decoded.shape[0], self.num_steps, -1, 2).tanh()
+        future_pose_offsets = self.pose_head(decoded).reshape(
+            decoded.shape[0], self.num_steps, -1, 2
         )
         hazards = logits.sigmoid()
         survival_before = torch.cumprod(
@@ -829,6 +866,7 @@ class ObjectRouter(nn.Module):
             torch.einsum("ban,ban->ba", local_attention, local_distance_squared).clamp_min(0)
         )
         return {
+            "logits": logits,
             "attention": attention,
             "centers": centers,
             "spread": spread,
@@ -1153,12 +1191,8 @@ class SkeletonFutureAnticipator(nn.Module):
             :, :, : self.skeleton_encoder.num_parts
         ].cumsum(dim=1)
 
-        scout_indices = (
-            torch.linspace(
-                0, exo_video.shape[1] - 1, self.config.scout_frames, device=exo_video.device
-            )
-            .round()
-            .long()
+        scout_indices = scout_frame_indices(
+            exo_video.shape[1], self.config.scout_frames, device=exo_video.device
         )
         scene = self._scene_features(exo_video.index_select(1, scout_indices))
         if scene["global"].shape[-1] != self.config.visual_dim:
@@ -1227,7 +1261,12 @@ class SkeletonFutureAnticipator(nn.Module):
             "expected_transition_phase": future_transition["expected_phase"],
             "frame_part_weights": frame_part_weights,
             "token_attention": skeleton["token_attention"],
-            "token_semantics": skeleton["token_semantics"],
+            "token_attention_logits": skeleton["token_attention_logits"],
+            "token_scale_ids": skeleton["token_scale_ids"],
+            "token_time_centers": skeleton["token_time_centers"],
+            "semantic_query": skeleton["semantic_query"],
+            "scale_semantics": skeleton["scale_semantics"],
+            "scale_valid": skeleton["scale_valid"],
             "token_valid": skeleton["token_valid"],
             "past_body_centers": past_body_centers,
             "past_body_route_valid": route_valid,
@@ -1239,6 +1278,10 @@ class SkeletonFutureAnticipator(nn.Module):
             "object_centers": object_route["centers"],
             "object_crop_scales": object_crop_scales,
             "object_attention": object_route["attention"],
+            "object_logits": object_route["logits"],
+            "object_grid_size": torch.tensor(
+                scene["grid_size"], device=exo_video.device, dtype=torch.long
+            ),
             "tube_features": tube_features,
         }
         if future_ego_video is not None:

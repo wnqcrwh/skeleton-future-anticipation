@@ -2,27 +2,40 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
+from torch.utils.data import DataLoader
 
-from htpn.ego_exo4d import (
+from skeleton_future_anticipation.ego_exo4d import (
+    EgoExo4DAnticipationDataset,
     KeystepSegment,
     TakeStreams,
     audit_egopose_coverage,
+    build_action_text_prototypes,
     build_anticipation_windows,
+    build_observation_timestamps,
     build_sample_manifest,
     build_teacher_timeline,
+    detections_to_patch_targets,
+    file_sha256,
+    generate_interaction_object_target,
+    interaction_target_key,
+    load_action_text_prototypes,
     load_egopose_2d,
     load_egopose_3d,
+    load_interaction_target_artifact,
     load_keystep_segments,
+    load_label_descriptions,
     load_label_mapping,
     load_take_streams,
+    stable_text_detections,
     timestamp_to_frame,
 )
+from skeleton_future_anticipation.temporal import scout_frame_indices
 
 
 def test_official_keystep_schema_builds_causal_windows() -> None:
     fixture = (
-        Path(__file__).parents[1]
-        / "experiments/ego_exo4d_probe/sample/keystep_segment_train.json"
+        Path(__file__).parents[1] / "experiments/ego_exo4d_probe/sample/keystep_segment_train.json"
     )
     segments = load_keystep_segments(fixture)
     windows = build_anticipation_windows(
@@ -32,11 +45,11 @@ def test_official_keystep_schema_builds_causal_windows() -> None:
     assert len(segments) == 3
     assert len(windows) == 5
     assert all(window.observation_end < window.segment.start_time for window in windows)
+    timestamps = build_observation_timestamps(windows[0], num_frames=60, fps=15)
+    assert timestamps[0] == pytest.approx(windows[0].observation_start)
+    assert timestamps[-1] == pytest.approx(windows[0].observation_end - 1 / 15)
     assert all(window.teacher_start == window.segment.start_time - 1.0 for window in windows)
-    assert all(
-        window.teacher_search_start == window.segment.start_time - 0.5
-        for window in windows
-    )
+    assert all(window.teacher_search_start == window.segment.start_time - 0.5 for window in windows)
     assert all(window.teacher_end <= window.teacher_requested_end for window in windows)
     assert segments[1].target_id == 12
 
@@ -52,9 +65,7 @@ def test_short_action_keeps_requested_axis_and_censors_unavailable_suffix() -> N
         label_id=0,
         step_name="short action",
     )
-    window = build_anticipation_windows(
-        [segment], observation_seconds=4, horizons=(0.5,)
-    )[0]
+    window = build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,))[0]
     assert window.teacher_start == 4.0
     assert window.teacher_search_start == 4.5
     assert window.teacher_requested_end == 6.0
@@ -79,13 +90,9 @@ def test_rejects_horizon_that_overlaps_onset_search_teacher() -> None:
         step_name="step",
     )
     with pytest.raises(ValueError, match="overlap"):
-        build_anticipation_windows(
-            [segment], observation_seconds=4, horizons=(0.25,)
-        )
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.25,))
     with pytest.raises(ValueError, match="finite"):
-        build_anticipation_windows(
-            [segment], observation_seconds=4, horizons=(float("nan"),)
-        )
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(float("nan"),))
 
 
 def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path) -> None:
@@ -99,9 +106,7 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
         label_id=0,
         step_name="step",
     )
-    window = build_anticipation_windows(
-        [segment], observation_seconds=4, horizons=(0.5,)
-    )
+    window = build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,))
     pose_dir = tmp_path / "pose"
     pose_dir.mkdir()
 
@@ -126,15 +131,11 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     )
 
     def annotation(frames: list[int], names: tuple[str, ...]) -> dict[str, list[dict]]:
-        joints = {
-            name: {"x": 0.0, "y": 0.0, "z": 0.0} for name in names
-        }
+        joints = {name: {"x": 0.0, "y": 0.0, "z": 0.0} for name in names}
         return {str(frame): [{"annotation3D": joints}] for frame in frames}
 
     pose_path = pose_dir / "take-1.json"
-    pose_path.write_text(
-        json.dumps(annotation(list(range(40, 51)), ("nose",))), encoding="utf-8"
-    )
+    pose_path.write_text(json.dumps(annotation(list(range(40, 51)), ("nose",))), encoding="utf-8")
     nose_only = audit_egopose_coverage(
         window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
     )
@@ -142,9 +143,7 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     assert nose_only["teacher_usable_windows"] == 0
     assert nose_only["teacher_root_usable_windows"] == 0
 
-    pose_path.write_text(
-        json.dumps(annotation(list(range(40, 51)), joint_names)), encoding="utf-8"
-    )
+    pose_path.write_text(json.dumps(annotation(list(range(40, 51)), joint_names)), encoding="utf-8")
     covered = audit_egopose_coverage(
         window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
     )
@@ -163,9 +162,7 @@ def test_pose_audit_checks_window_frames_not_only_file_existence(tmp_path: Path)
     assert better_covered_shoulders["teacher_usable_all_required_parts"] == 1
 
     sparse_frames = list(range(40, 46)) + [50, 51, 52]
-    pose_path.write_text(
-        json.dumps(annotation(sparse_frames, joint_names)), encoding="utf-8"
-    )
+    pose_path.write_text(json.dumps(annotation(sparse_frames, joint_names)), encoding="utf-8")
     sparse = audit_egopose_coverage(
         window, pose_dir, fps=10, min_baseline_frames=4, max_gap_frames=2
     )
@@ -191,12 +188,8 @@ def test_real_annotation_adapters_resolve_streams_and_pose(tmp_path: Path) -> No
                     "is_dropped": False,
                     "best_exo": "cam02",
                     "frame_aligned_videos": {
-                        "aria01": {
-                            "rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}
-                        },
-                        "cam02": {
-                            "0": {"relative_path": "frame_aligned_videos/cam02.mp4"}
-                        },
+                        "aria01": {"rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}},
+                        "cam02": {"0": {"relative_path": "frame_aligned_videos/cam02.mp4"}},
                     },
                 }
             ]
@@ -207,9 +200,7 @@ def test_real_annotation_adapters_resolve_streams_and_pose(tmp_path: Path) -> No
     assert streams.best_exo_camera == "cam02"
     assert streams.ego_camera == "aria01"
     original_streams = load_take_streams(takes_path, downscaled="")["take-1"]
-    assert original_streams.exo_video == Path(
-        "takes/cooking-1/frame_aligned_videos/cam02.mp4"
-    )
+    assert original_streams.exo_video == Path("takes/cooking-1/frame_aligned_videos/cam02.mp4")
 
     pose_path = tmp_path / "pose.json"
     pose_path.write_text(
@@ -316,12 +307,7 @@ def test_pose_audit_maps_10_fps_timeline_to_30_fps_source(tmp_path: Path) -> Non
         )
     }
     (pose_dir / "take-1.json").write_text(
-        json.dumps(
-            {
-                str(frame): [{"annotation3D": joints}]
-                for frame in range(120, 169, 3)
-            }
-        ),
+        json.dumps({str(frame): [{"annotation3D": joints}] for frame in range(120, 169, 3)}),
         encoding="utf-8",
     )
     report = audit_egopose_coverage(
@@ -350,7 +336,13 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
                         "end_time": 6.0,
                         "step_unique_id": 1567,
                         "step_name": "Stir the mixture",
-                    }
+                    },
+                    {
+                        "start_time": 7.0,
+                        "end_time": 8.0,
+                        "step_unique_id": 9999,
+                        "step_name": "Not in the benchmark",
+                    },
                 ],
             }
         }
@@ -386,4 +378,345 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
 
     mapping = load_label_mapping(mapping_path)
     mapped = load_keystep_segments(annotation_path, label_mapping=mapping)
+    assert len(mapped) == 1
     assert mapped[0].target_id == 0
+
+
+def test_official_mapping_builds_and_validates_text_prototypes(tmp_path: Path) -> None:
+    mapping_path = tmp_path / "label_mapping.csv"
+    mapping_path.write_text(
+        "label_id,step_unique_id,step_name\n0,10,Pour water\n1,12,Open drawer\n",
+        encoding="utf-8",
+    )
+    assert load_label_mapping(mapping_path) == {10: 0, 12: 1}
+    descriptions = load_label_descriptions(mapping_path)
+    assert descriptions == {0: ("Pour water",), 1: ("Open drawer",)}
+    descriptions[0] += ("Pour liquid into a container",)
+
+    def encode(prompts: list[str]) -> torch.Tensor:
+        encoded = torch.zeros(len(prompts), 4)
+        for index, prompt in enumerate(prompts):
+            encoded[index, index if "drawer" not in prompt else 3] = 1
+        return encoded
+
+    prototypes = build_action_text_prototypes(descriptions, encode)
+    assert prototypes.shape == (2, 4)
+    assert torch.allclose(prototypes.norm(dim=-1), torch.ones(2))
+    prototype_path = tmp_path / "prototypes.pt"
+    torch.save(
+        {
+            "prototypes": prototypes,
+            "metadata": {
+                "format_version": 2,
+                "model": "test",
+                "revision": "fixed",
+                "pooling": "mean",
+                "prompt_template": "a person will {action}",
+                "num_classes": 2,
+                "semantic_dim": 4,
+                "mapping_sha256": file_sha256(mapping_path),
+            },
+        },
+        prototype_path,
+    )
+    loaded = load_action_text_prototypes(prototype_path, num_classes=2, semantic_dim=4)
+    assert torch.allclose(loaded, prototypes)
+
+    legacy_path = tmp_path / "legacy.pt"
+    torch.save(prototypes, legacy_path)
+    with pytest.raises(ValueError, match="legacy"):
+        load_action_text_prototypes(legacy_path, num_classes=2, semantic_dim=4)
+
+
+def test_offline_detections_create_multi_object_patch_targets() -> None:
+    detections = (
+        torch.tensor([[1.0, 1.0, 5.0, 5.0, 0.9], [11.0, 11.0, 15.0, 15.0, 0.8]]),
+        torch.tensor([[1.0, 1.0, 5.0, 5.0, 0.1]]),
+    )
+    target = detections_to_patch_targets(
+        detections, image_size=(16, 16), grid_size=(2, 2), min_confidence=0.25
+    )
+    assert target["mask"].shape == (2, 2, 2)
+    assert torch.allclose(target["mask"][0], torch.tensor([[0.9, 0.0], [0.0, 0.8]]))
+    assert target["valid"].tolist() == [True, False]
+    assert torch.allclose(target["confidence"], torch.tensor([0.9, 0.0]))
+    assert target["image_size"].tolist() == [16, 16]
+    assert target["grid_size"].tolist() == [2, 2]
+
+    frames = torch.rand(2, 3, 16, 16)
+    generated = generate_interaction_object_target(
+        frames,
+        ("cup", "drawer"),
+        lambda _frames, _prompts: detections,
+        sample_key="take-1|1|5.000000|0.500000",
+        scout_timestamps=(1.0, 2.0),
+        grid_size=(2, 2),
+    )
+    assert torch.equal(generated["mask"], target["mask"])
+
+
+def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: Path) -> None:
+    key = "take-1|1|5.000000|0.500000"
+    target = {
+        "mask": torch.tensor([[[0.8, 0.0], [0.0, 0.0]]]),
+        "valid": torch.tensor([True]),
+        "confidence": torch.tensor([0.8]),
+        "image_size": torch.tensor([28, 28]),
+        "grid_size": torch.tensor([2, 2]),
+        "sample_key": key,
+        "scout_timestamps": torch.tensor([1.0], dtype=torch.float64),
+        "prompts": ("cup",),
+        "source": "test",
+        "detector_model": "detector",
+        "detector_revision": "revision",
+        "min_stability_iou": 0.5,
+        "min_confidence": 0.35,
+    }
+    metadata = {
+        "detector_model": "detector",
+        "detector_revision": "revision",
+        "box_threshold": 0.15,
+        "text_threshold": 0.2,
+        "min_confidence": 0.35,
+        "min_stability_iou": 0.5,
+        "resize_scale": 0.9,
+        "brightness_scale": 0.85,
+        "mapping_sha256": "a" * 64,
+        "prompts_sha256": "b" * 64,
+        "annotations_sha256": "c" * 64,
+        "takes_sha256": "d" * 64,
+        "observation_frames": 60,
+        "model_fps": 15.0,
+        "scout_frames": 1,
+        "patch_size": 14,
+        "horizons": [0.5],
+    }
+    path = tmp_path / "targets.pt"
+    torch.save({"format_version": 2, "metadata": metadata, "targets": {key: target}}, path)
+    targets, loaded_metadata = load_interaction_target_artifact(path)
+    assert targets[key]["confidence"].item() == pytest.approx(0.8)
+    assert loaded_metadata == metadata
+
+    legacy = tmp_path / "legacy_targets.pt"
+    torch.save({key: target}, legacy)
+    with pytest.raises(ValueError, match="legacy"):
+        load_interaction_target_artifact(legacy)
+
+
+def test_detection_stability_downweights_boxes_that_move_under_perturbations() -> None:
+    predictions = iter(
+        (
+            (torch.tensor([[0.0, 0.0, 8.0, 8.0, 0.9]]),),
+            (torch.tensor([[0.0, 0.0, 8.0, 8.0, 0.9]]),),
+            (torch.tensor([[1.875, 1.0, 8.875, 8.0, 0.9]]),),
+        )
+    )
+    stable = stable_text_detections(
+        torch.rand(1, 3, 16, 16),
+        ("cup",),
+        lambda _frames, _prompts: next(predictions),
+    )
+    assert stable[0][0, 4] == pytest.approx(0.7)
+
+
+def test_detection_stability_rejects_a_high_confidence_box_that_moves() -> None:
+    predictions = iter(
+        (
+            (torch.tensor([[1.0, 1.0, 8.0, 8.0, 0.99]]),),
+            (torch.tensor([[5.0, 0.0, 13.0, 8.0, 0.99]]),),
+            (torch.tensor([[0.0, 0.0, 8.0, 8.0, 0.99]]),),
+        )
+    )
+    stable = stable_text_detections(
+        torch.rand(1, 3, 16, 16),
+        ("cup",),
+        lambda _frames, _prompts: next(predictions),
+    )
+    assert stable[0][0, 4] == 0
+
+
+def test_detection_stability_uses_real_centered_scale_and_inverse_box_mapping() -> None:
+    seen = []
+    predictions = iter(
+        (
+            (torch.tensor([[0.0, 0.0, 8.0, 8.0, 0.9]]),),
+            (torch.tensor([[0.0, 0.0, 8.0, 8.0, 0.9]]),),
+            (torch.tensor([[4.0, 4.0, 8.0, 8.0, 0.9]]),),
+        )
+    )
+
+    def detector(frames: torch.Tensor, _prompts: tuple[str, ...]):
+        seen.append(frames.clone())
+        return next(predictions)
+
+    stable = stable_text_detections(
+        torch.ones(1, 3, 16, 16),
+        ("cup",),
+        detector,
+        resize_scale=0.5,
+    )
+    assert torch.allclose(seen[1], torch.full_like(seen[1], 0.85))
+    assert seen[2][..., :4, :].sum() == 0
+    assert seen[2][..., 4:12, 4:12].min() == 1
+    assert stable[0][0, 4] == pytest.approx(0.9)
+
+
+def test_dataset_joins_rgb_pose_teachers_labels_and_object_masks(tmp_path: Path) -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="cooking-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="Pour water",
+    )
+    stream = TakeStreams(
+        take_uid="take-1",
+        take_name="cooking-1",
+        best_exo_camera="cam02",
+        ego_camera="aria01",
+        exo_video=Path("exo.mp4"),
+        ego_video=Path("ego.mp4"),
+    )
+    pose_dir = tmp_path / "pose"
+    camera_dir = tmp_path / "camera"
+    pose_dir.mkdir()
+    camera_dir.mkdir()
+    joint_names = (
+        "nose",
+        "left-eye",
+        "right-eye",
+        "left-ear",
+        "right-ear",
+        "left-shoulder",
+        "right-shoulder",
+        "left-elbow",
+        "right-elbow",
+        "left-wrist",
+        "right-wrist",
+        "left-hip",
+        "right-hip",
+        "left-knee",
+        "right-knee",
+        "left-ankle",
+        "right-ankle",
+    )
+    pose_payload = {}
+    for frame in range(25):
+        pose_payload[str(frame)] = [
+            {
+                "annotation2D": {"cam02": {name: {"x": 8.0, "y": 8.0} for name in joint_names}},
+                "annotation3D": {
+                    name: {"x": frame / 100, "y": 0.0, "z": 1.0} for name in joint_names
+                },
+            }
+        ]
+    (pose_dir / "take-1.json").write_text(json.dumps(pose_payload), encoding="utf-8")
+    (camera_dir / "take-1.json").write_text(
+        json.dumps(
+            {
+                "cam02": {
+                    "camera_intrinsics": [
+                        [1.0, 0.0, 8.0],
+                        [0.0, 1.0, 8.0],
+                        [0.0, 0.0, 1.0],
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": stream},
+        data_root=tmp_path,
+        body_pose_dir=pose_dir,
+        camera_pose_dir=camera_dir,
+        require_pose=True,
+    )[0]
+    observation_times = build_observation_timestamps(sample.window, num_frames=12, fps=4)
+    scout_timestamps = torch.tensor(observation_times, dtype=torch.float64).index_select(
+        0, scout_frame_indices(12, 2)
+    )
+    target = {
+        "mask": torch.tensor([[[1.0, 0], [0, 0]], [[0, 0], [0, 0]]]),
+        "valid": torch.tensor([True, False]),
+        "confidence": torch.tensor([0.9, 0.0]),
+        "image_size": torch.tensor([16, 16]),
+        "grid_size": torch.tensor([2, 2]),
+        "sample_key": interaction_target_key(sample),
+        "scout_timestamps": scout_timestamps,
+    }
+
+    def video_reader(
+        _path: str | Path, timestamps: tuple[float, ...]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.full((len(timestamps), 3, 16, 16), 0.5), torch.ones(
+            len(timestamps), dtype=torch.bool
+        )
+
+    mapping = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
+    dataset = EgoExo4DAnticipationDataset(
+        [sample],
+        label_mapping=mapping,
+        class_text_embeddings=torch.eye(7, 8),
+        num_classes=7,
+        interaction_targets={interaction_target_key(sample): target},
+        observation_frames=12,
+        model_fps=4,
+        teacher_fps=4,
+        source_pose_fps=4,
+        scout_frames=2,
+        video_reader=video_reader,
+    )
+    item = dataset[0]
+    assert item["exo_video"].shape == (12, 3, 16, 16)
+    assert item["tracked_pose"].shape == (12, 17, 3)
+    assert item["future_pose2d"].shape == (9, 17, 2)
+    assert item["future_pose3d"].shape == (9, 17, 3)
+    assert item["future_ego_video"].shape == (5, 3, 16, 16)
+    assert item["future_pose3d_boundary_index"] == 4
+    assert item["future_pose3d_search_start_index"] == 2
+    assert item["future_pose2d_search_start_index"] == 2
+    assert item["interaction_object_valid"].tolist() == [True, False]
+    assert torch.allclose(item["interaction_object_confidence"], torch.tensor([0.9, 0.0]))
+
+    batch = next(iter(DataLoader(dataset, batch_size=1)))
+    assert batch["exo_video"].shape == (1, 12, 3, 16, 16)
+    assert batch["target"].tolist() == [0]
+
+    without_grounding = EgoExo4DAnticipationDataset(
+        [sample],
+        label_mapping=mapping,
+        class_text_embeddings=torch.eye(7, 8),
+        num_classes=7,
+        observation_frames=12,
+        model_fps=4,
+        teacher_fps=4,
+        source_pose_fps=4,
+        scout_frames=2,
+        video_reader=video_reader,
+    )[0]
+    assert "interaction_object_mask" not in without_grounding
+
+    partial_grounding = EgoExo4DAnticipationDataset(
+        [sample],
+        label_mapping=mapping,
+        class_text_embeddings=torch.eye(7, 8),
+        num_classes=7,
+        interaction_targets={},
+        observation_frames=12,
+        model_fps=4,
+        teacher_fps=4,
+        source_pose_fps=4,
+        scout_frames=2,
+        video_reader=video_reader,
+    )[0]
+    assert not partial_grounding["interaction_object_valid"].any()
+    assert partial_grounding["interaction_object_mask"].shape == (2, 1, 1)
+
+    target["scout_timestamps"] = scout_timestamps + 0.1
+    with pytest.raises(ValueError, match="timestamps"):
+        dataset[0]

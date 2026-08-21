@@ -3,6 +3,16 @@ from __future__ import annotations
 import torch
 
 
+def scout_frame_indices(
+    num_frames: int, scout_frames: int, *, device: torch.device | None = None
+) -> torch.Tensor:
+    """Select the same evenly spaced observation frames online and offline."""
+
+    if num_frames < 1 or scout_frames < 1 or scout_frames > num_frames:
+        raise ValueError("scout frame count must be in [1, num_frames]")
+    return torch.linspace(0, num_frames - 1, scout_frames, device=device).round().long()
+
+
 def bounded_interpolation_valid(valid: torch.Tensor, max_gap: int) -> torch.Tensor:
     """Keep observations and internal gaps no longer than ``max_gap`` frames."""
 
@@ -14,9 +24,7 @@ def bounded_interpolation_valid(valid: torch.Tensor, max_gap: int) -> torch.Tens
     indices = torch.arange(steps, device=valid.device)[None].expand_as(valid)
     left = torch.cummax(torch.where(valid, indices, -1), dim=1).values
     right = torch.flip(
-        torch.cummin(
-            torch.flip(torch.where(valid, indices, steps), dims=(1,)), dim=1
-        ).values,
+        torch.cummin(torch.flip(torch.where(valid, indices, steps), dims=(1,)), dim=1).values,
         dims=(1,),
     )
     internal = (left >= 0) & (right < steps)
@@ -35,9 +43,7 @@ def interpolate_missing(values: torch.Tensor, valid: torch.Tensor) -> torch.Tens
     indices = torch.arange(steps, device=values.device)[None].expand_as(valid)
     left = torch.cummax(torch.where(valid, indices, -1), dim=1).values
     right = torch.flip(
-        torch.cummin(
-            torch.flip(torch.where(valid, indices, steps), dims=(1,)), dim=1
-        ).values,
+        torch.cummin(torch.flip(torch.where(valid, indices, steps), dims=(1,)), dim=1).values,
         dims=(1,),
     )
     left = torch.where(left < 0, right, left)

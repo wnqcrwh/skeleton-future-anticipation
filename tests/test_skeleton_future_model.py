@@ -2,7 +2,7 @@ import pytest
 import torch
 from torch import nn
 
-from htpn import (
+from skeleton_future_anticipation import (
     DINOv2Encoder,
     ObjectRouter,
     SkeletonFutureAnticipator,
@@ -14,7 +14,7 @@ from htpn import (
     coco17_parts,
     future_3d_onset_target,
 )
-from htpn.parts import part_membership_matrix
+from skeleton_future_anticipation.parts import part_membership_matrix
 
 
 class FakeDINOv2(nn.Module):
@@ -117,6 +117,17 @@ def small_model() -> SkeletonFutureAnticipator:
     )
 
 
+def empty_object_mask(outputs: dict[str, torch.Tensor]) -> torch.Tensor:
+    height, width = outputs["object_grid_size"].tolist()
+    return torch.zeros(
+        *outputs["object_logits"].shape[:2],
+        height,
+        width,
+        device=outputs["object_logits"].device,
+        dtype=outputs["object_logits"].dtype,
+    )
+
+
 def test_local_video_encoder_is_replaceable_without_changing_the_model() -> None:
     reference = small_model()
     local_video_encoder = AlternateLocalVideoEncoder(reference.config.video_dim)
@@ -182,9 +193,15 @@ def test_config_rejects_invalid_model_contracts(kwargs: dict[str, object]) -> No
     (
         {"transition_weight": -1.0},
         {"semantic_weight": -1.0},
-        {"semantic_attention_weight": -1.0},
+        {"semantic_multiscale_weight": -1.0},
+        {"semantic_teacher_temperature": 0.0},
+        {"semantic_coverage_weight": -1.0},
+        {"minimum_temporal_entropy_fraction": -1.0},
+        {"minimum_scale_entropy_fraction": 1.1},
         {"future_branch_weight": -1.0},
         {"grounding_weight": -1.0},
+        {"grounding_mode_weight": -1.0},
+        {"grounding_margin": -1.0},
         {"semantic_temperature": 0.0},
         {"view_weight": float("nan")},
         {"teacher_fps": 0.0},
@@ -801,7 +818,7 @@ def test_route_curvature_does_not_penalize_constant_velocity() -> None:
     }
     losses = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         future_branch_weight=0,
         grounding_weight=0,
     )(outputs, torch.tensor([1]))
@@ -852,11 +869,18 @@ def test_training_forward_loss_and_backward() -> None:
     assert outputs["future_path_activity"].shape == (2, 6, 10)
     assert outputs["object_centers"].shape == (2, 2, 2)
     assert outputs["object_attention"].shape == (2, 2, 16)
+    assert outputs["object_logits"].shape == (2, 2, 16)
+    assert outputs["object_grid_size"].tolist() == [4, 4]
+    assert outputs["semantic_query"].shape == (2, 48)
+    assert outputs["scale_semantics"].shape == (2, 3, 48)
+    assert outputs["token_attention_logits"].shape == outputs["token_attention"].shape
+    assert outputs["token_scale_ids"].shape == outputs["token_attention"].shape[1:]
+    assert outputs["token_time_centers"].shape == outputs["token_attention"].shape[1:]
     assert outputs["tube_features"].shape == (2, 2, 24)
 
     pose2d_teacher = pose3d[..., :2].tanh()
-    interaction_object_mask = torch.zeros_like(outputs["object_attention"])
-    interaction_object_mask[..., 0] = 1
+    interaction_object_mask = empty_object_mask(outputs)
+    interaction_object_mask[..., 0, 0] = 1
     losses = SkeletonFutureLoss()(
         outputs,
         torch.tensor([1, 4]),
@@ -874,7 +898,7 @@ def test_training_forward_loss_and_backward() -> None:
     assert losses["transition"] > 0
     assert losses["trajectory"] > 0
     assert losses["semantic"] > 0
-    assert losses["semantic_attention"] > 0
+    assert losses["semantic_multiscale"] > 0
     assert losses["future_branch"] > 0
     assert losses["grounding"] > 0
     assert losses["order"] > 0
@@ -929,9 +953,9 @@ def test_out_of_frame_future_pose_keeps_pose_head_gradients() -> None:
     pose[:, -1, :, :2] = 0.8
     with torch.no_grad():
         model.future_transition.pose_head[1].weight.zero_()
-        model.future_transition.pose_head[1].bias.fill_(torch.atanh(torch.tensor(0.5)))
+        model.future_transition.pose_head[1].bias.fill_(1.5)
     outputs = model(exo, pose, horizon)
-    assert (outputs["future_pose2d"] > 1).any()
+    assert (outputs["future_pose2d"] > 2).any()
     outputs["future_pose2d"].square().mean().backward()
     gradient = model.future_transition.pose_head[1].bias.grad
     assert gradient is not None and gradient.abs().sum() > 0
@@ -978,7 +1002,7 @@ def test_batch_one_view_teacher_has_gradient() -> None:
     outputs = model(exo, pose2d, horizon, future_ego)
     losses = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         future_branch_weight=0,
         grounding_weight=0,
     )(
@@ -1012,7 +1036,7 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     assert original["teacher_view_valid"].tolist() == [True, False]
     losses = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         future_branch_weight=0,
         grounding_weight=0,
     )(original, torch.tensor([1, 2]))
@@ -1022,7 +1046,7 @@ def test_future_view_teacher_ignores_padding_and_allows_missing_samples() -> Non
     no_view_losses = SkeletonFutureLoss(
         view_weight=0,
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         future_branch_weight=0,
         grounding_weight=0,
     )(without_teacher, torch.tensor([1, 2]))
@@ -1268,14 +1292,15 @@ def test_semantic_fusion_has_no_direct_transition_or_scene_bypass() -> None:
     assert model.fusion[0].normalized_shape == (expected,)
 
 
-def test_semantic_attention_loss_penalizes_collapsed_token_semantics() -> None:
+def test_semantic_loss_uses_soft_prototype_similarity_and_trains_every_scale() -> None:
     model = small_model().eval()
     exo, pose, horizon, _ = past_inputs(model, batch=1)
-    with torch.no_grad():
-        base = model(exo, pose, horizon)
+    base = model(exo, pose, horizon)
+    base["semantic_query"].retain_grad()
+    base["scale_semantics"].retain_grad()
     criterion = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=1,
+        semantic_multiscale_weight=1,
         skeleton_weight=0,
         future_branch_weight=0,
         grounding_weight=0,
@@ -1286,26 +1311,89 @@ def test_semantic_attention_loss_penalizes_collapsed_token_semantics() -> None:
         hierarchy_weight=0,
         smoothness_weight=0,
     )
-    valid = torch.zeros_like(base["token_valid"])
-    valid[:, :2] = True
-    collapsed = dict(base)
-    collapsed["token_valid"] = valid
-    collapsed["token_semantics"] = torch.zeros_like(base["token_semantics"])
-    collapsed["token_semantics"][:, :2, 0] = 1
-    collapsed["token_attention"] = valid.to(base["token_attention"].dtype) / 2
+    loss = criterion(base, torch.tensor([0]))["semantic_multiscale"]
+    loss.backward()
+    assert base["semantic_query"].grad is not None
+    assert base["scale_semantics"].grad is not None
+    assert base["semantic_query"].grad.abs().sum() > 0
+    assert (base["scale_semantics"].grad.abs().sum(dim=-1) > 0).all()
 
-    diverse = dict(collapsed)
-    diverse["token_semantics"] = collapsed["token_semantics"].clone()
-    diverse["token_semantics"][:, 1, 0] = 0
-    diverse["token_semantics"][:, 1, 1] = 1
-    relevance = torch.tensor([[1.0, 0.0]], dtype=base["token_attention"].dtype) / 0.07
-    diverse_attention = torch.zeros_like(base["token_attention"])
-    diverse_attention[:, :2] = relevance.softmax(dim=-1)
-    diverse["token_attention"] = diverse_attention
+    prototypes = base["class_text_embeddings"].clone()
+    prototypes[1] = torch.nn.functional.normalize(prototypes[0] + 0.1 * prototypes[1], dim=0)
+    similar = dict(base)
+    similar["class_text_embeddings"] = prototypes
+    similar["semantic_query"] = prototypes[1][None].expand_as(base["semantic_query"])
+    similar["scale_semantics"] = prototypes[1][None, None].expand_as(base["scale_semantics"])
+    unrelated = dict(similar)
+    unrelated["semantic_query"] = prototypes[2][None].expand_as(base["semantic_query"])
+    unrelated["scale_semantics"] = prototypes[2][None, None].expand_as(base["scale_semantics"])
+    assert (
+        criterion(similar, torch.tensor([0]))["semantic_contrast"]
+        < criterion(unrelated, torch.tensor([0]))["semantic_contrast"]
+    )
 
-    collapsed_loss = criterion(collapsed, torch.tensor([0]))["semantic_attention"]
-    diverse_loss = criterion(diverse, torch.tensor([0]))["semantic_attention"]
-    assert collapsed_loss > diverse_loss
+    first_scale_logits = torch.full_like(base["token_attention_logits"], -20.0)
+    first_scale_logits[:, base["token_scale_ids"] == 0] = 0
+    attended_correct = dict(similar, token_attention_logits=first_scale_logits)
+    attended_correct["scale_semantics"] = (
+        prototypes[2][None, None].expand_as(base["scale_semantics"]).clone()
+    )
+    attended_correct["scale_semantics"][:, 0] = prototypes[1]
+    attended_wrong = dict(attended_correct)
+    attended_wrong["scale_semantics"] = (
+        prototypes[1][None, None].expand_as(base["scale_semantics"]).clone()
+    )
+    attended_wrong["scale_semantics"][:, 0] = prototypes[2]
+    assert (
+        criterion(attended_correct, torch.tensor([0]))["semantic_contrast"]
+        < criterion(attended_wrong, torch.tensor([0]))["semantic_contrast"]
+    )
+
+
+def test_semantic_coverage_penalizes_attention_confined_to_recent_time() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        outputs = model(exo, pose, horizon)
+    criterion = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=1,
+        semantic_coverage_weight=1,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        grounding_weight=0,
+        view_weight=0,
+        transition_weight=0,
+        trajectory_weight=0,
+        order_weight=0,
+        hierarchy_weight=0,
+        smoothness_weight=0,
+    )
+    valid = outputs["token_valid"]
+    scale_ids = outputs["token_scale_ids"]
+    time_centers = outputs["token_time_centers"]
+    collapsed_logits = torch.full_like(outputs["token_attention_logits"], -20.0)
+    recent = torch.zeros_like(valid)
+    for scale_index in range(outputs["scale_semantics"].shape[1]):
+        scale = scale_ids == scale_index
+        recent_center = time_centers[scale].max()
+        recent |= valid & scale[None] & (time_centers[None] == recent_center)
+    collapsed_logits[recent] = 0.0
+    collapsed_logits.requires_grad_()
+    collapsed = dict(outputs, token_attention_logits=collapsed_logits)
+    collapsed_losses = criterion(collapsed, torch.tensor([0]))
+    collapsed_coverage = collapsed_losses["semantic_temporal_coverage"]
+    collapsed_coverage.backward()
+
+    balanced = dict(outputs, token_attention_logits=torch.zeros_like(collapsed_logits))
+    balanced_losses = criterion(balanced, torch.tensor([0]))
+    assert collapsed_losses["semantic_temporal_coverage"] > 0
+    assert collapsed_losses["semantic_scale_coverage"] == 0
+    assert balanced_losses["semantic_temporal_coverage"] == 0
+    assert balanced_losses["semantic_scale_coverage"] == 0
+    assert collapsed_logits.grad is not None
+    assert collapsed_logits.grad[recent].sum() > 0
+    assert collapsed_logits.grad[valid & ~recent].sum() < 0
 
 
 def test_future_branch_and_object_grounding_have_direct_objectives() -> None:
@@ -1313,11 +1401,11 @@ def test_future_branch_and_object_grounding_have_direct_objectives() -> None:
     model = small_model().train()
     exo, pose, horizon, _ = past_inputs(model, batch=1)
     outputs = model(exo, pose, horizon)
-    object_mask = torch.zeros_like(outputs["object_attention"])
-    object_mask[..., 0] = 1
+    object_mask = empty_object_mask(outputs)
+    object_mask[..., 0, 0] = 1
     losses = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         skeleton_weight=0,
         future_branch_weight=1,
         grounding_weight=1,
@@ -1343,7 +1431,7 @@ def test_grounding_objective_cannot_silently_train_without_a_mask() -> None:
         outputs = model(exo, pose, horizon)
     criterion = SkeletonFutureLoss(
         semantic_weight=0,
-        semantic_attention_weight=0,
+        semantic_multiscale_weight=0,
         skeleton_weight=0,
         future_branch_weight=0,
         grounding_weight=1,
@@ -1356,6 +1444,169 @@ def test_grounding_objective_cannot_silently_train_without_a_mask() -> None:
     )
     with pytest.raises(ValueError, match="interaction_object_mask is required"):
         criterion(outputs, torch.tensor([1]))
+    wrong_grid = torch.zeros(*outputs["object_logits"].shape[:2], 2, 8)
+    with pytest.raises(ValueError, match="exact grid"):
+        criterion(outputs, torch.tensor([1]), interaction_object_mask=wrong_grid)
+
+
+def test_grounding_keeps_gradients_for_tiny_positive_mass_and_penalizes_wrong_mode() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        outputs = model(exo, pose, horizon)
+    logits = torch.full_like(outputs["object_logits"], -30.0)
+    logits[..., 0] = 0
+    logits.requires_grad_()
+    outputs["object_logits"] = logits
+    object_mask = empty_object_mask(outputs)
+    object_mask.flatten(2)[..., 1:5] = 1
+    criterion = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=0,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        grounding_weight=1,
+        view_weight=0,
+        transition_weight=0,
+        trajectory_weight=0,
+        order_weight=0,
+        hierarchy_weight=0,
+        smoothness_weight=0,
+    )
+    losses = criterion(outputs, torch.tensor([1]), interaction_object_mask=object_mask)
+    losses["loss"].backward()
+    assert losses["grounding_mass"] > 20
+    assert losses["grounding_mode"] > 0
+    assert logits.grad is not None and logits.grad[..., 1:5].abs().sum() > 0
+
+
+def test_grounding_ignores_invisible_frames_and_handles_an_all_invalid_batch() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        outputs = model(exo, pose, horizon)
+    logits = outputs["object_logits"].detach().clone().requires_grad_()
+    outputs["object_logits"] = logits
+    object_mask = empty_object_mask(outputs)
+    object_mask[:, 0, 0, 0] = 1
+    criterion = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=0,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        grounding_weight=1,
+        view_weight=0,
+        transition_weight=0,
+        trajectory_weight=0,
+        order_weight=0,
+        hierarchy_weight=0,
+        smoothness_weight=0,
+    )
+    visible = torch.tensor([[True, False]])
+    losses = criterion(
+        outputs,
+        torch.tensor([1]),
+        interaction_object_mask=object_mask,
+        interaction_object_valid=visible,
+    )
+    losses["loss"].backward()
+    assert losses["grounding_valid_count"] == 1
+    assert logits.grad is not None and logits.grad[:, 0].abs().sum() > 0
+    assert logits.grad[:, 1].abs().sum() == 0
+
+    all_invalid = criterion(
+        outputs,
+        torch.tensor([1]),
+        interaction_object_mask=torch.zeros_like(object_mask),
+        interaction_object_valid=torch.zeros_like(visible),
+    )
+    assert torch.isfinite(all_invalid["grounding"])
+    assert all_invalid["grounding"] == 0
+    assert all_invalid["grounding_valid_count"] == 0
+
+
+def test_grounding_uses_soft_teacher_confidence_weights() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        outputs = model(exo, pose, horizon)
+    logits = torch.zeros_like(outputs["object_logits"])
+    logits[:, 0, 0] = 4
+    logits[:, 1, 1] = 4
+    outputs["object_logits"] = logits
+    object_mask = empty_object_mask(outputs)
+    object_mask[:, :, 0, 0] = 1
+    criterion = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=0,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        grounding_weight=1,
+        view_weight=0,
+        transition_weight=0,
+        trajectory_weight=0,
+        order_weight=0,
+        hierarchy_weight=0,
+        smoothness_weight=0,
+    )
+    valid = torch.ones(1, 2, dtype=torch.bool)
+    equal = criterion(
+        outputs,
+        torch.tensor([1]),
+        interaction_object_mask=object_mask,
+        interaction_object_valid=valid,
+        interaction_object_confidence=torch.ones(1, 2),
+    )["grounding"]
+    weighted = criterion(
+        outputs,
+        torch.tensor([1]),
+        interaction_object_mask=object_mask,
+        interaction_object_valid=valid,
+        interaction_object_confidence=torch.tensor([[1.0, 0.1]]),
+    )["grounding"]
+    assert weighted < equal
+
+
+def test_grounding_preserves_absolute_teacher_reliability() -> None:
+    model = small_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    with torch.no_grad():
+        base_outputs = model(exo, pose, horizon)
+    criterion = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=0,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        grounding_weight=1,
+        view_weight=0,
+        transition_weight=0,
+        trajectory_weight=0,
+        order_weight=0,
+        hierarchy_weight=0,
+        smoothness_weight=0,
+    )
+    valid = torch.tensor([[True, False]])
+
+    def loss_and_gradient(confidence: float) -> tuple[torch.Tensor, torch.Tensor]:
+        outputs = dict(base_outputs)
+        logits = torch.zeros_like(base_outputs["object_logits"], requires_grad=True)
+        outputs["object_logits"] = logits
+        object_mask = empty_object_mask(outputs)
+        object_mask[:, 0, 0, 0] = confidence
+        loss = criterion(
+            outputs,
+            torch.tensor([1]),
+            interaction_object_mask=object_mask,
+            interaction_object_valid=valid,
+            interaction_object_confidence=torch.tensor([[confidence, 0.0]]),
+        )["grounding"]
+        loss.backward()
+        return loss.detach(), logits.grad.detach().norm()
+
+    high_loss, high_gradient = loss_and_gradient(1.0)
+    low_loss, low_gradient = loss_and_gradient(0.1)
+    assert low_loss == pytest.approx(float(high_loss) * 0.1)
+    assert low_gradient == pytest.approx(float(high_gradient) * 0.1)
 
 
 def test_action_semantics_train_the_future_path_through_routed_pixels() -> None:

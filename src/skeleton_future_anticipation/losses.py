@@ -367,10 +367,16 @@ class SkeletonFutureLoss(nn.Module):
         *,
         semantic_weight: float = 1.0,
         semantic_temperature: float = 0.07,
-        semantic_attention_weight: float = 0.05,
+        semantic_teacher_temperature: float = 0.2,
+        semantic_coverage_weight: float = 0.1,
+        minimum_temporal_entropy_fraction: float = 0.5,
+        minimum_scale_entropy_fraction: float = 0.5,
+        semantic_multiscale_weight: float = 0.05,
         skeleton_weight: float = 0.3,
         future_branch_weight: float = 0.5,
         grounding_weight: float = 0.2,
+        grounding_mode_weight: float = 0.1,
+        grounding_margin: float = 0.1,
         view_weight: float = 0.2,
         transition_weight: float = 0.1,
         trajectory_weight: float = 0.2,
@@ -388,10 +394,12 @@ class SkeletonFutureLoss(nn.Module):
         super().__init__()
         loss_weights = (
             semantic_weight,
-            semantic_attention_weight,
+            semantic_coverage_weight,
+            semantic_multiscale_weight,
             skeleton_weight,
             future_branch_weight,
             grounding_weight,
+            grounding_mode_weight,
             view_weight,
             transition_weight,
             trajectory_weight,
@@ -401,8 +409,17 @@ class SkeletonFutureLoss(nn.Module):
         )
         if not all(math.isfinite(weight) and weight >= 0 for weight in loss_weights):
             raise ValueError("loss weights must be finite and non-negative")
-        if not math.isfinite(semantic_temperature) or semantic_temperature <= 0:
-            raise ValueError("semantic_temperature must be positive")
+        semantic_temperatures = (semantic_temperature, semantic_teacher_temperature)
+        if not all(math.isfinite(value) and value > 0 for value in semantic_temperatures):
+            raise ValueError("semantic temperatures must be positive")
+        entropy_fractions = (
+            minimum_temporal_entropy_fraction,
+            minimum_scale_entropy_fraction,
+        )
+        if not all(math.isfinite(value) and 0 <= value <= 1 for value in entropy_fractions):
+            raise ValueError("minimum semantic entropy fractions must be in [0, 1]")
+        if not math.isfinite(grounding_margin) or grounding_margin < 0:
+            raise ValueError("grounding_margin must be finite and non-negative")
         teacher_options = (
             onset_threshold_z,
             teacher_fps,
@@ -424,10 +441,16 @@ class SkeletonFutureLoss(nn.Module):
             raise ValueError("teacher motion threshold and duration are invalid")
         self.semantic_weight = semantic_weight
         self.semantic_temperature = semantic_temperature
-        self.semantic_attention_weight = semantic_attention_weight
+        self.semantic_teacher_temperature = semantic_teacher_temperature
+        self.semantic_coverage_weight = semantic_coverage_weight
+        self.minimum_temporal_entropy_fraction = minimum_temporal_entropy_fraction
+        self.minimum_scale_entropy_fraction = minimum_scale_entropy_fraction
+        self.semantic_multiscale_weight = semantic_multiscale_weight
         self.skeleton_weight = skeleton_weight
         self.future_branch_weight = future_branch_weight
         self.grounding_weight = grounding_weight
+        self.grounding_mode_weight = grounding_mode_weight
+        self.grounding_margin = grounding_margin
         self.view_weight = view_weight
         self.transition_weight = transition_weight
         self.trajectory_weight = trajectory_weight
@@ -465,6 +488,8 @@ class SkeletonFutureLoss(nn.Module):
         future_pose2d_valid: torch.Tensor | None = None,
         future_pose2d_search_start_index: torch.Tensor | None = None,
         interaction_object_mask: torch.Tensor | None = None,
+        interaction_object_valid: torch.Tensor | None = None,
+        interaction_object_confidence: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         semantic = F.cross_entropy(outputs["logits"] / self.semantic_temperature, targets)
         skeleton = F.cross_entropy(outputs["skeleton_logits"] / self.semantic_temperature, targets)
@@ -477,59 +502,218 @@ class SkeletonFutureLoss(nn.Module):
                 targets,
             )
 
-        semantic_attention = outputs["logits"].sum() * 0
-        if self.semantic_attention_weight:
+        semantic_multiscale = outputs["logits"].sum() * 0
+        semantic_contrast = semantic_multiscale
+        semantic_temporal_coverage = semantic_multiscale
+        semantic_scale_coverage = semantic_multiscale
+        if self.semantic_multiscale_weight:
             required = (
-                "token_semantics",
-                "token_attention",
+                "semantic_query",
+                "scale_semantics",
+                "scale_valid",
+                "token_attention_logits",
                 "token_valid",
+                "token_scale_ids",
+                "token_time_centers",
                 "class_text_embeddings",
             )
             if any(name not in outputs for name in required):
-                raise ValueError("semantic token outputs are required for semantic-attention loss")
-            token_semantics = outputs["token_semantics"]
-            token_attention = outputs["token_attention"]
+                raise ValueError("multi-scale semantic outputs are required for semantic loss")
+            semantic_query = outputs["semantic_query"]
+            scale_semantics = outputs["scale_semantics"]
+            scale_valid = outputs["scale_valid"]
+            token_attention_logits = outputs["token_attention_logits"]
             token_valid = outputs["token_valid"]
+            token_scale_ids = outputs["token_scale_ids"]
+            token_time_centers = outputs["token_time_centers"]
+            if semantic_query.shape != (scale_semantics.shape[0], scale_semantics.shape[2]):
+                raise ValueError("semantic query and scale embeddings must share [B, E]")
+            if scale_valid.shape != scale_semantics.shape[:2] or scale_valid.dtype != torch.bool:
+                raise ValueError("semantic scale validity must be boolean and match scale views")
+            if (
+                token_attention_logits.shape != token_valid.shape
+                or token_valid.dtype != torch.bool
+                or token_scale_ids.shape != (token_valid.shape[1],)
+                or token_scale_ids.dtype != torch.long
+                or token_time_centers.shape != token_scale_ids.shape
+                or not token_time_centers.is_floating_point()
+                or not torch.isfinite(token_time_centers).all()
+            ):
+                raise ValueError("semantic token attention, validity, scale, and time do not match")
+            if token_attention_logits.shape[0] != scale_semantics.shape[0]:
+                raise ValueError("semantic token and scale batch sizes do not match")
+            if not token_valid.any(dim=-1).all():
+                raise ValueError("every sample needs at least one valid semantic token")
+            if (token_scale_ids < 0).any() or (token_scale_ids >= scale_semantics.shape[1]).any():
+                raise ValueError("semantic token scale ids are out of range")
             prototypes = outputs["class_text_embeddings"]
             target_prototypes = prototypes.index_select(0, targets)
-            target_relevance = torch.einsum("bne,be->bn", token_semantics, target_prototypes)
-            target_relevance = target_relevance.masked_fill(
-                ~token_valid, torch.finfo(target_relevance.dtype).min
+            semantic_targets = (
+                target_prototypes @ prototypes.transpose(0, 1) / self.semantic_teacher_temperature
+            ).softmax(dim=-1)
+            token_log_attention = F.log_softmax(
+                token_attention_logits.masked_fill(~token_valid, -torch.inf), dim=-1
             )
-            attention_target = (target_relevance / self.semantic_temperature).softmax(dim=-1)
-            alignment = F.kl_div(
-                token_attention.clamp_min(1e-8).log(),
-                attention_target.detach(),
-                reduction="batchmean",
+
+            scale_log_mass = []
+            for scale_index in range(scale_semantics.shape[1]):
+                scale_mask = token_valid & (token_scale_ids[None] == scale_index)
+                scale_log_mass.append(
+                    torch.logsumexp(
+                        token_log_attention.masked_fill(~scale_mask, -torch.inf), dim=-1
+                    )
+                )
+            scale_log_mass = torch.stack(scale_log_mass, dim=-1)
+            safe_scale_log_mass = torch.where(
+                scale_valid, scale_log_mass, torch.zeros_like(scale_log_mass)
             )
-            pair_valid = token_valid[:, :, None] & token_valid[:, None, :]
-            pair_valid &= ~torch.eye(
-                token_valid.shape[1], device=token_valid.device, dtype=torch.bool
-            )[None]
-            pair_similarity = torch.einsum("bne,bme->bnm", token_semantics, token_semantics)
-            diversity = (pair_similarity.square() * pair_valid).sum()
-            diversity = diversity / pair_valid.sum().clamp_min(1)
-            semantic_attention = alignment + 0.1 * diversity
+            scale_mass = torch.where(
+                scale_valid, scale_log_mass.exp(), torch.zeros_like(scale_log_mass)
+            )
+            scale_entropy = -(scale_mass * safe_scale_log_mass).sum(dim=-1)
+            maximum_scale_entropy = scale_valid.sum(dim=-1).to(scale_entropy.dtype).log()
+            semantic_scale_coverage = F.relu(
+                self.minimum_scale_entropy_fraction * maximum_scale_entropy - scale_entropy
+            ).mean()
+
+            num_time_bins = scale_semantics.shape[1]
+            token_age = (-token_time_centers).clamp_min(0)
+            oldest_age = token_age.max().clamp_min(torch.finfo(token_age.dtype).eps)
+            token_time_ids = ((token_age / oldest_age) * num_time_bins).floor().long()
+            token_time_ids = token_time_ids.clamp_max(num_time_bins - 1)
+            time_log_mass = []
+            time_valid = []
+            for time_index in range(num_time_bins):
+                time_mask = token_valid & (token_time_ids[None] == time_index)
+                time_valid.append(time_mask.any(dim=-1))
+                time_log_mass.append(
+                    torch.logsumexp(token_log_attention.masked_fill(~time_mask, -torch.inf), dim=-1)
+                )
+            time_valid = torch.stack(time_valid, dim=-1)
+            time_log_mass = torch.stack(time_log_mass, dim=-1)
+            safe_time_log_mass = torch.where(
+                time_valid, time_log_mass, torch.zeros_like(time_log_mass)
+            )
+            time_mass = torch.where(
+                time_valid, time_log_mass.exp(), torch.zeros_like(time_log_mass)
+            )
+            time_entropy = -(time_mass * safe_time_log_mass).sum(dim=-1)
+            maximum_time_entropy = time_valid.sum(dim=-1).to(time_entropy.dtype).log()
+            semantic_temporal_coverage = F.relu(
+                self.minimum_temporal_entropy_fraction * maximum_time_entropy - time_entropy
+            ).mean()
+
+            query_log_probs = (
+                semantic_query @ prototypes.transpose(0, 1) / self.semantic_temperature
+            ).log_softmax(dim=-1)
+            query_contrast = -(semantic_targets.detach() * query_log_probs).sum(dim=-1).mean()
+            scale_log_probs = (
+                scale_semantics @ prototypes.transpose(0, 1) / self.semantic_temperature
+            ).log_softmax(dim=-1)
+            scale_contrast = -torch.einsum("bc,bsc->bs", semantic_targets.detach(), scale_log_probs)
+            scale_contrast = (scale_contrast * scale_mass.detach()).sum(dim=-1).mean()
+            semantic_contrast = 0.5 * (query_contrast + scale_contrast)
+            semantic_multiscale = semantic_contrast + self.semantic_coverage_weight * (
+                semantic_temporal_coverage + semantic_scale_coverage
+            )
 
         grounding = outputs["logits"].sum() * 0
+        grounding_mass = grounding
+        grounding_mode = grounding
+        grounding_valid_count = grounding.detach()
         if self.grounding_weight:
             if interaction_object_mask is None:
                 raise ValueError(
                     "interaction_object_mask is required when grounding_weight is non-zero"
                 )
-            attention = outputs["object_attention"]
-            if interaction_object_mask.shape != attention.shape:
-                raise ValueError("interaction_object_mask must match object_attention")
-            object_mask = interaction_object_mask.to(device=attention.device, dtype=attention.dtype)
+            if "object_logits" not in outputs or "object_grid_size" not in outputs:
+                raise ValueError("object logits and their two-dimensional grid are required")
+            object_logits = outputs["object_logits"]
+            object_grid_size = outputs["object_grid_size"]
+            if (
+                object_grid_size.shape != (2,)
+                or object_grid_size.dtype != torch.long
+                or (object_grid_size < 1).any()
+            ):
+                raise ValueError("object_grid_size must contain two positive dimensions")
+            expected_mask_shape = (
+                *object_logits.shape[:2],
+                *object_grid_size.tolist(),
+            )
+            if interaction_object_mask.shape != expected_mask_shape:
+                raise ValueError("interaction_object_mask must match object logits and exact grid")
+            object_mask = interaction_object_mask.to(
+                device=object_logits.device, dtype=object_logits.dtype
+            ).flatten(2)
             if (
                 not torch.isfinite(object_mask).all()
                 or ((object_mask < 0) | (object_mask > 1)).any()
             ):
                 raise ValueError("interaction_object_mask must contain finite values in [0, 1]")
-            if not (object_mask.sum(dim=-1) > 0).all():
-                raise ValueError("every routed frame needs at least one interaction-object patch")
-            grounded_mass = (attention * object_mask).sum(dim=-1)
-            grounding = -grounded_mass.clamp_min(1e-8).log().mean()
+            if interaction_object_valid is None:
+                object_valid = torch.ones(
+                    object_logits.shape[:2], device=object_logits.device, dtype=torch.bool
+                )
+            else:
+                if (
+                    interaction_object_valid.shape != object_logits.shape[:2]
+                    or interaction_object_valid.dtype != torch.bool
+                ):
+                    raise ValueError(
+                        "interaction_object_valid must be boolean with shape [B, scout_frames]"
+                    )
+                object_valid = interaction_object_valid.to(device=object_logits.device)
+            if interaction_object_confidence is None:
+                object_confidence = object_valid.to(object_logits.dtype)
+            else:
+                if (
+                    interaction_object_confidence.shape != object_logits.shape[:2]
+                    or not interaction_object_confidence.is_floating_point()
+                ):
+                    raise ValueError(
+                        "interaction_object_confidence must be floating point with shape "
+                        "[B, scout_frames]"
+                    )
+                object_confidence = interaction_object_confidence.to(
+                    device=object_logits.device, dtype=object_logits.dtype
+                )
+                if (
+                    not torch.isfinite(object_confidence).all()
+                    or ((object_confidence < 0) | (object_confidence > 1)).any()
+                    or (object_valid & (object_confidence <= 0)).any()
+                    or (~object_valid & (object_confidence != 0)).any()
+                ):
+                    raise ValueError(
+                        "interaction_object_confidence must be in [0, 1], positive exactly "
+                        "on valid frames"
+                    )
+            positive = object_mask > 0
+            if (object_valid & ~positive.any(dim=-1)).any():
+                raise ValueError("every valid routed frame needs an interaction-object patch")
+            grounding_valid_count = object_valid.sum().to(object_logits.dtype).detach()
+            if object_valid.any():
+                valid_logits = object_logits[object_valid]
+                valid_mask = object_mask[object_valid]
+                valid_positive = positive[object_valid]
+                valid_confidence = object_confidence[object_valid]
+                relative_mask = valid_mask / valid_confidence[:, None].clamp_min(1e-8)
+                relative_mask = relative_mask.clamp(max=1)
+                log_mask = relative_mask.masked_fill(~valid_positive, 1).log()
+                positive_logits = (valid_logits + log_mask).masked_fill(~valid_positive, -torch.inf)
+                grounding_mass_per_frame = torch.logsumexp(valid_logits, dim=-1) - torch.logsumexp(
+                    positive_logits, dim=-1
+                )
+                grounding_mass = (grounding_mass_per_frame * valid_confidence).sum()
+                grounding_mass = grounding_mass / object_valid.sum()
+                weighted_inside_logits = (valid_logits + log_mask).masked_fill(
+                    ~valid_positive, -torch.inf
+                )
+                max_inside = weighted_inside_logits.amax(dim=-1)
+                max_outside = valid_logits.masked_fill(valid_positive, -torch.inf).amax(dim=-1)
+                grounding_mode_per_frame = F.relu(max_outside - max_inside + self.grounding_margin)
+                grounding_mode = (grounding_mode_per_frame * valid_confidence).sum()
+                grounding_mode = grounding_mode / object_valid.sum()
+                grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
         trajectory = outputs["future_pose2d"].sum() * 0
         if future_pose2d is not None:
             if future_pose2d_search_start_index is None:
@@ -652,7 +836,7 @@ class SkeletonFutureLoss(nn.Module):
 
         total = (
             self.semantic_weight * semantic
-            + self.semantic_attention_weight * semantic_attention
+            + self.semantic_multiscale_weight * semantic_multiscale
             + self.skeleton_weight * skeleton
             + self.future_branch_weight * future_branch
             + self.grounding_weight * grounding
@@ -667,10 +851,16 @@ class SkeletonFutureLoss(nn.Module):
             "loss": total,
             "final": semantic,
             "semantic": semantic,
-            "semantic_attention": semantic_attention,
+            "semantic_multiscale": semantic_multiscale,
+            "semantic_contrast": semantic_contrast,
+            "semantic_temporal_coverage": semantic_temporal_coverage,
+            "semantic_scale_coverage": semantic_scale_coverage,
             "skeleton": skeleton,
             "future_branch": future_branch,
             "grounding": grounding,
+            "grounding_mass": grounding_mass,
+            "grounding_mode": grounding_mode,
+            "grounding_valid_count": grounding_valid_count,
             "trajectory": trajectory,
             "view": view,
             "transition": transition,

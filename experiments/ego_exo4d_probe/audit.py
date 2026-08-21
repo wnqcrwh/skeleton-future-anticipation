@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from htpn.ego_exo4d import (
+from skeleton_future_anticipation.ego_exo4d import (
     audit_egopose_coverage,
     build_anticipation_windows,
     load_keystep_segments,

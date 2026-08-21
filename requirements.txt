@@ -8,6 +8,7 @@ pytorchvideo @ git+https://github.com/facebookresearch/pytorchvideo.git@f3142bb0
 ego4d>=1.7.1,<2.0
 awscli>=1.32,<2.0
 av>=18,<19
+transformers>=4.49,<5.0
 
 # Development and validation
 pytest>=7.4,<9.0
