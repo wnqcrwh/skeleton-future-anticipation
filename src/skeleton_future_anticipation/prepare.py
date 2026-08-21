@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from torch.nn import functional as F
 
+from .config import SkeletonFutureConfig
 from .ego_exo4d import (
     INTERACTION_TARGET_FORMAT_VERSION,
     PROTOTYPE_FORMAT_VERSION,
@@ -25,7 +26,9 @@ from .ego_exo4d import (
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
+    load_observation_pose,
     load_take_streams,
+    observation_pose_coverage,
     read_video_frames,
     stable_text_detections,
 )
@@ -226,6 +229,86 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
     )
 
 
+def _select_takes_command(args: argparse.Namespace) -> None:
+    """Select take UIDs whose causal skeleton input passes the training preflight."""
+
+    config = SkeletonFutureConfig()
+    mapping = load_label_mapping(args.label_mapping)
+    streams = load_take_streams(args.data_root / "takes.json")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {
+        "mapping_sha256": file_sha256(args.label_mapping),
+        "takes_sha256": file_sha256(args.data_root / "takes.json"),
+        "horizons": [float(value) for value in args.horizons],
+        "observation_frames": config.observation_frames,
+        "model_fps": float(config.fps),
+        "source_pose_fps": float(args.source_pose_fps),
+        "min_observation_frame_coverage": float(args.min_observation_frame_coverage),
+        "min_observation_joint_coverage": float(args.min_observation_joint_coverage),
+        "splits": {},
+    }
+
+    for split in args.splits:
+        annotations = args.data_root / f"annotations/keystep_{split}.json"
+        body_pose_dir = args.data_root / f"annotations/ego_pose/{split}/body/annotation"
+        camera_pose_dir = args.data_root / f"annotations/ego_pose/{split}/camera_pose"
+        segments = load_keystep_segments(
+            annotations, label_mapping=mapping, skip_invalid=True
+        )
+        windows = build_anticipation_windows(
+            segments,
+            observation_seconds=config.observation_frames / config.fps,
+            horizons=tuple(args.horizons),
+        )
+        samples = build_sample_manifest(
+            windows,
+            streams,
+            data_root=args.data_root,
+            body_pose_dir=body_pose_dir,
+            camera_pose_dir=camera_pose_dir,
+            require_pose=True,
+        )
+        candidate_takes = {sample.window.segment.take_uid for sample in samples}
+        selected_takes: set[str] = set()
+        for sample in samples:
+            take_uid = sample.window.segment.take_uid
+            if take_uid in selected_takes:
+                continue
+            try:
+                pose = load_observation_pose(
+                    sample,
+                    num_frames=config.observation_frames,
+                    model_fps=config.fps,
+                    source_pose_fps=args.source_pose_fps,
+                )
+                frame_coverage, joint_coverage = observation_pose_coverage(pose)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                frame_coverage >= args.min_observation_frame_coverage
+                and joint_coverage >= args.min_observation_joint_coverage
+            ):
+                selected_takes.add(take_uid)
+
+        selected = sorted(selected_takes)
+        if not selected:
+            raise ValueError(f"no {split} take passes the observation-pose preflight")
+        output = args.output_dir / f"{split}_take_uids.txt"
+        output.write_text("\n".join(selected) + "\n", encoding="utf-8")
+        report["splits"][split] = {
+            "annotations_sha256": file_sha256(annotations),
+            "mapped_segments": len(segments),
+            "candidate_windows": len(windows),
+            "takes_with_pose_files": len(candidate_takes),
+            "selected_takes": len(selected),
+            "output": str(output),
+        }
+
+    metadata = args.output_dir / "take_selection.json"
+    metadata.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps({"metadata": str(metadata), **report["splits"]}, ensure_ascii=False))
+
+
 def _load_prompts(path: Path) -> dict[int, tuple[str, ...]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -415,6 +498,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mapping.add_argument("--num-classes", type=int, default=278)
     mapping.set_defaults(handler=_label_mapping_command)
 
+    selection = subparsers.add_parser(
+        "select-takes",
+        help="select train/val take UIDs with usable causal body pose before video download",
+    )
+    selection.add_argument("--data-root", type=Path, required=True)
+    selection.add_argument("--label-mapping", type=Path, required=True)
+    selection.add_argument("--output-dir", type=Path, default=Path("artifacts"))
+    selection.add_argument("--splits", nargs="+", choices=("train", "val"), default=("train", "val"))
+    selection.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
+    selection.add_argument("--source-pose-fps", type=float, default=30.0)
+    selection.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
+    selection.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
+    selection.set_defaults(handler=_select_takes_command)
+
     targets = subparsers.add_parser(
         "interaction-targets", help="generate confidence-weighted offline object targets"
     )
@@ -450,6 +547,16 @@ def main(argv: list[str] | None = None) -> None:
         getattr(args, "max_samples", None) is not None and args.max_samples < 1
     ):
         raise ValueError("class and sample limits must be positive")
+    if any(
+        not 0 <= value <= 1
+        for value in (
+            getattr(args, "min_observation_frame_coverage", 0.0),
+            getattr(args, "min_observation_joint_coverage", 0.0),
+        )
+    ):
+        raise ValueError("observation pose coverage thresholds must be in [0, 1]")
+    if getattr(args, "source_pose_fps", 1.0) <= 0:
+        raise ValueError("source pose fps must be positive")
     for name in ("box_threshold", "text_threshold", "min_confidence", "min_stability_iou"):
         value = getattr(args, name, None)
         if value is not None and not 0 <= value <= 1:

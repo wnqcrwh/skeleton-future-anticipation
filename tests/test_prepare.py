@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
 from skeleton_future_anticipation.ego_exo4d import load_label_mapping
+from skeleton_future_anticipation.parts import COCO17_JOINT_NAMES
 from skeleton_future_anticipation.prepare import GroundingDinoDetector, main
 
 
@@ -70,3 +72,99 @@ def test_development_label_mapping_is_deterministic_and_explicitly_nonbenchmark(
     assert load_label_mapping(output) == {824: 0, 843: 1}
     assert output.with_suffix(".csv.metadata.json").is_file()
     assert '"benchmark_comparable": false' in capsys.readouterr().out
+
+
+def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:
+    data_root = tmp_path / "ego_exo4d"
+    annotations = data_root / "annotations"
+    body_dir = annotations / "ego_pose/train/body/annotation"
+    camera_dir = annotations / "ego_pose/train/camera_pose"
+    body_dir.mkdir(parents=True)
+    camera_dir.mkdir(parents=True)
+    takes = []
+    segments = []
+    for take_uid in ("covered", "nose-only"):
+        takes.append(
+            {
+                "take_uid": take_uid,
+                "take_name": take_uid,
+                "root_dir": f"takes/{take_uid}",
+                "is_dropped": False,
+                "best_exo": "cam02",
+                "frame_aligned_videos": {
+                    "aria01": {
+                        "rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}
+                    },
+                    "cam02": {
+                        "0": {"relative_path": "frame_aligned_videos/cam02.mp4"}
+                    },
+                },
+            }
+        )
+        segments.append(
+            {
+                "take_uid": take_uid,
+                "take_name": take_uid,
+                "scenario_name": "test",
+                "start_time": 5.0,
+                "end_time": 6.0,
+                "step_unique_id": 10,
+                "step_name": "stir mixture",
+            }
+        )
+        names = COCO17_JOINT_NAMES if take_uid == "covered" else ("nose",)
+        entry = {
+            "annotation2D": {
+                "cam02": {name: {"x": 8.0, "y": 8.0} for name in names}
+            }
+        }
+        (body_dir / f"{take_uid}.json").write_text(
+            json.dumps({str(frame): [entry] for frame in range(8, 68)}),
+            encoding="utf-8",
+        )
+        (camera_dir / f"{take_uid}.json").write_text(
+            json.dumps(
+                {
+                    "cam02": {
+                        "camera_intrinsics": [
+                            [1.0, 0.0, 8.0],
+                            [0.0, 1.0, 8.0],
+                            [0.0, 0.0, 1.0],
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    (data_root / "takes.json").write_text(json.dumps(takes), encoding="utf-8")
+    (annotations / "keystep_train.json").write_text(
+        json.dumps({"segments": segments}), encoding="utf-8"
+    )
+    mapping = tmp_path / "mapping.csv"
+    mapping.write_text(
+        "label_id,step_unique_id,step_name\n0,10,stir mixture\n", encoding="utf-8"
+    )
+    output = tmp_path / "artifacts"
+
+    main(
+        [
+            "select-takes",
+            "--data-root",
+            str(data_root),
+            "--label-mapping",
+            str(mapping),
+            "--output-dir",
+            str(output),
+            "--splits",
+            "train",
+            "--horizons",
+            "0.5",
+            "--source-pose-fps",
+            "15",
+        ]
+    )
+
+    assert (output / "train_take_uids.txt").read_text(encoding="utf-8") == "covered\n"
+    report = json.loads((output / "take_selection.json").read_text(encoding="utf-8"))
+    assert report["splits"]["train"]["takes_with_pose_files"] == 2
+    assert report["splits"]["train"]["selected_takes"] == 1

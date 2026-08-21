@@ -1006,6 +1006,37 @@ def build_observation_timestamps(
     return timestamps
 
 
+def load_observation_pose(
+    sample: EgoExo4DSample,
+    *,
+    num_frames: int,
+    model_fps: float,
+    source_pose_fps: float,
+) -> SampledPose:
+    """Load the causal 2D pose window used by both selection and training."""
+
+    timestamps = build_observation_timestamps(
+        sample.window, num_frames=num_frames, fps=model_fps
+    )
+    return load_egopose_2d(
+        sample.body_pose,
+        sample.camera_pose,
+        timestamps,
+        camera=sample.exo_camera,
+        source_fps=source_pose_fps,
+    )
+
+
+def observation_pose_coverage(pose: SampledPose) -> tuple[float, float]:
+    """Return observation-frame and joint coverage fractions."""
+
+    if pose.valid.ndim != 2 or pose.valid.dtype != torch.bool or pose.valid.numel() == 0:
+        raise ValueError("observation pose validity must be a non-empty boolean [T, J] tensor")
+    frame_coverage = float(pose.valid.any(dim=-1).float().mean())
+    joint_coverage = float(pose.valid.float().mean())
+    return frame_coverage, joint_coverage
+
+
 def interaction_target_key(sample: EgoExo4DSample) -> str:
     """Return a stable key shared by offline pseudo labels and the Dataset."""
 

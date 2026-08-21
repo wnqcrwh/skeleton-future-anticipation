@@ -644,7 +644,8 @@ To train with audited object targets, also add:
 ### 8. Download only the required Ego-Exo4D subset
 
 The guarded downloader performs a dry run unless `RUN_DOWNLOAD=1` is set. Download annotations and
-metadata first, audit usable windows, then fetch only selected 448p takes:
+metadata first, generate the chosen label mapping, then let the repository select takes using the
+same observation-pose preflight as training:
 
 ```bash
 bash experiments/ego_exo4d_probe/download_subset.sh
@@ -653,13 +654,27 @@ RUN_DOWNLOAD=1 MODE=metadata \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
 
+python prepare.py select-takes \
+  --data-root /path/to/ego_exo4d \
+  --label-mapping artifacts/development_label_mapping.csv \
+  --output-dir artifacts
+
 RUN_DOWNLOAD=1 MODE=subset \
-  TAKE_UIDS="take_uid_1 take_uid_2" \
+  TAKE_UIDS="$(tr '\n' ' ' < artifacts/train_take_uids.txt)" \
+  EGOEXO_OUT=/path/to/ego_exo4d \
+  bash experiments/ego_exo4d_probe/download_subset.sh
+
+RUN_DOWNLOAD=1 MODE=subset \
+  TAKE_UIDS="$(tr '\n' ' ' < artifacts/val_take_uids.txt)" \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
 ```
 
-Do not download the full multi-terabyte release for initial development. See
+`select-takes` needs only `takes.json`, keystep annotations, body-pose JSON, and camera-pose JSON;
+it runs before video download. It writes sorted train/validation UID files plus
+`take_selection.json`, which records hashes, thresholds, candidate counts, and selected counts.
+The defaults require 75% observation-frame coverage and 50% joint coverage, exactly matching the
+training preflight. Do not download the full multi-terabyte release for initial development. See
 [`experiments/ego_exo4d_probe/README.md`](experiments/ego_exo4d_probe/README.md) for the metadata and
 pose-coverage audit command.
 

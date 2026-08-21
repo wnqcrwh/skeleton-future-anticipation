@@ -15,17 +15,17 @@ from .config import SkeletonFutureConfig
 from .ego_exo4d import (
     EgoExo4DAnticipationDataset,
     build_anticipation_windows,
-    build_observation_timestamps,
     build_sample_manifest,
     file_sha256,
     interaction_target_key,
     load_action_text_prototypes,
-    load_egopose_2d,
     load_interaction_target_artifact,
     load_keystep_segments,
     load_label_mapping,
+    load_observation_pose,
     load_prototype_metadata,
     load_take_streams,
+    observation_pose_coverage,
 )
 from .losses import SkeletonFutureLoss
 from .model import DINOv2Encoder, SkeletonFutureAnticipator, X3DFeatureEncoder
@@ -177,21 +177,16 @@ def _build_samples(
             rejected["missing_video"] += 1
             continue
         try:
-            observation_times = build_observation_timestamps(
-                sample.window, num_frames=observation_frames, fps=model_fps
-            )
-            pose = load_egopose_2d(
-                sample.body_pose,
-                sample.camera_pose,
-                observation_times,
-                camera=sample.exo_camera,
-                source_fps=source_pose_fps,
+            pose = load_observation_pose(
+                sample,
+                num_frames=observation_frames,
+                model_fps=model_fps,
+                source_pose_fps=source_pose_fps,
             )
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             rejected["invalid_pose_or_camera"] += 1
             continue
-        frame_coverage = float(pose.valid.any(dim=-1).float().mean())
-        joint_coverage = float(pose.valid.float().mean())
+        frame_coverage, joint_coverage = observation_pose_coverage(pose)
         if frame_coverage < min_observation_frame_coverage:
             rejected["insufficient_observation_frames"] += 1
             continue
