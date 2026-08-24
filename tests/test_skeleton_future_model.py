@@ -12,6 +12,7 @@ from skeleton_future_anticipation import (
     TubeCropper,
     X3DFeatureEncoder,
     coco17_parts,
+    freeze_batchnorm_running_stats,
     future_3d_onset_target,
 )
 from skeleton_future_anticipation.parts import part_membership_matrix
@@ -117,6 +118,74 @@ def small_model() -> SkeletonFutureAnticipator:
     )
 
 
+def small_hand_model() -> SkeletonFutureAnticipator:
+    base = small_model()
+    config = SkeletonFutureConfig(
+        **{
+            **base.config.__dict__,
+            "hand_refinement": "rgb-forecast",
+        }
+    )
+    return SkeletonFutureAnticipator(
+        config,
+        scene_encoder=DINOv2Encoder(FakeDINOv2(), patch_size=8),
+        local_video_encoder=X3DFeatureEncoder(fake_x3d(), output_dim=24),
+        class_text_embeddings=base.class_text_embeddings,
+    )
+
+
+def test_forecast_driven_hand_refinement_uses_three_tubes_and_zero_residual() -> None:
+    model = small_hand_model().eval()
+    exo, pose, horizon, _ = past_inputs(model)
+    outputs = model(exo, pose, horizon)
+    assert outputs["hand_selection_logits"].shape == (2, 2)
+    assert outputs["tube_features"].shape == (2, 3, model.config.video_dim)
+    assert torch.equal(outputs["refined_active_wrist_path"], outputs["coarse_selected_wrist_path"])
+    assert outputs["hand_gate"].shape == (2, 1)
+    assert outputs["hand_semantic_logits"].shape == (2, model.config.num_classes)
+
+
+def test_hand_teacher_losses_are_masked_and_forecast_gradient_is_finite() -> None:
+    model = small_hand_model().train()
+    exo, pose, horizon, _ = past_inputs(model)
+    outputs = model(exo, pose, horizon)
+    teacher, valid = future_pose(batch=2)
+    criterion = SkeletonFutureLoss(
+        grounding_weight=0,
+        transition_weight=0,
+        view_weight=0,
+    )
+    losses = criterion(
+        outputs,
+        torch.tensor([0, 1]),
+        future_pose2d=teacher[..., :2],
+        future_pose2d_valid=valid,
+        future_pose2d_search_start_index=torch.tensor([16, 16]),
+    )
+    losses["loss"].backward()
+    gradient = model.hand_forecast.residual_head.weight.grad
+    assert gradient is not None and torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+    assert torch.isfinite(losses["hand_select"])
+    assert torch.isfinite(losses["hand_wrist"])
+    assert torch.isfinite(losses["hand_semantic"])
+
+
+def test_annotation_compute_flattens_only_inside_model_and_restores_four_horizons() -> None:
+    model = small_model().eval()
+    exo, pose, _, _ = past_inputs(model, batch=1)
+    horizons = torch.tensor([[0.5, 1.0, 2.0, 4.0]])
+    outputs = model(
+        exo[:, None].expand(-1, 4, *exo.shape[1:]).contiguous(),
+        pose[:, None].expand(-1, 4, *pose.shape[1:]).contiguous(),
+        horizons,
+    )
+    assert outputs["logits"].shape == (1, 4, model.config.num_classes)
+    losses = SkeletonFutureLoss(grounding_weight=0, transition_weight=0, view_weight=0)(
+        outputs, torch.tensor([0])
+    )
+    assert torch.isfinite(losses["loss"])
+
+
 def empty_object_mask(outputs: dict[str, torch.Tensor]) -> torch.Tensor:
     height, width = outputs["object_grid_size"].tolist()
     return torch.zeros(
@@ -158,6 +227,15 @@ def test_official_x3d_s_adapter_removes_classifier_and_applies_input_contract() 
     assert outputs.shape == (2, 24)
     with pytest.raises(ValueError, match="at least 37 frames"):
         encoder(torch.rand(1, 3, 36, 32, 48))
+
+
+def test_freeze_batchnorm_keeps_affine_trainable_and_other_layers_training() -> None:
+    module = nn.Sequential(nn.Conv3d(3, 3, 1), nn.BatchNorm3d(3))
+    module.train()
+    freeze_batchnorm_running_stats(module)
+    assert module[0].training
+    assert not module[1].training
+    assert module[1].weight.requires_grad and module[1].bias.requires_grad
 
 
 @pytest.mark.parametrize(

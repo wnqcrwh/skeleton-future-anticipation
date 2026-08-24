@@ -52,6 +52,9 @@ class SkeletonFutureConfig:
     crop_size: int = 112
     min_crop_fraction: float = 0.15
     crop_fraction: float = 0.5
+    hand_refinement: str = "none"
+    hand_crop_fraction: float = 0.25
+    hand_min_crop_fraction: float = 0.1
     dropout: float = 0.1
     freeze_scene_encoder: bool = True
     slices: tuple[TemporalSlice, ...] = field(default_factory=default_slices)
@@ -98,6 +101,13 @@ class SkeletonFutureConfig:
             0 < self.min_crop_fraction <= self.crop_fraction <= 1
         ):
             raise ValueError("crop fractions must satisfy 0 < min <= max <= 1")
+        if self.hand_refinement not in {"none", "rgb-forecast"}:
+            raise ValueError("hand_refinement must be 'none' or 'rgb-forecast'")
+        hand_crop_fractions = (self.hand_min_crop_fraction, self.hand_crop_fraction)
+        if not all(math.isfinite(value) for value in hand_crop_fractions) or not (
+            0 < self.hand_min_crop_fraction <= self.hand_crop_fraction <= 1
+        ):
+            raise ValueError("hand crop fractions must satisfy 0 < min <= max <= 1")
         if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
         if not self.slices:

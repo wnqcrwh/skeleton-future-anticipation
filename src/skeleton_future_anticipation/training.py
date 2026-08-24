@@ -2,20 +2,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import random
 import time
 import warnings
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import DataLoader, WeightedRandomSampler
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Sampler
 
 from .config import SkeletonFutureConfig
 from .ego_exo4d import (
+    REQUIRED_HORIZONS,
     EgoExo4DAnticipationDataset,
+    build_annotation_groups,
+    build_annotation_sample_manifest,
     build_anticipation_windows,
+    build_observation_timestamps,
     build_sample_manifest,
     file_sha256,
     interaction_target_key,
@@ -27,9 +36,16 @@ from .ego_exo4d import (
     load_prototype_metadata,
     load_take_streams,
     observation_pose_coverage,
+    observation_pose_passes,
+    read_video_frames,
 )
 from .losses import SkeletonFutureLoss
-from .model import DINOv2Encoder, SkeletonFutureAnticipator, X3DFeatureEncoder
+from .model import (
+    DINOv2Encoder,
+    SkeletonFutureAnticipator,
+    X3DFeatureEncoder,
+    freeze_batchnorm_running_stats,
+)
 
 
 def select_device(name: str) -> torch.device:
@@ -42,6 +58,112 @@ def select_device(name: str) -> torch.device:
     return torch.device("cpu")
 
 
+def deterministic_seed(base_seed: int, epoch: int, rank: int, purpose: str) -> int:
+    """Stable domain-separated seed; never relies on Python's randomized hash."""
+
+    domains = {"sampler": 0x51A7, "model_rng": 0xB0D1}
+    if purpose not in domains or min(base_seed, epoch, rank) < 0:
+        raise ValueError("seed inputs and purpose are invalid")
+    return (base_seed + 1_000_003 * epoch + 9_176 * rank + domains[purpose]) % (2**63 - 1)
+
+
+class EpochWeightedAnnotationSampler(Sampler[int]):
+    def __init__(
+        self,
+        annotation_weights: torch.Tensor,
+        num_samples_per_rank: int,
+        base_seed: int,
+        global_rank: int,
+        world_size: int,
+    ) -> None:
+        if (
+            annotation_weights.ndim != 1
+            or not annotation_weights.numel()
+            or not torch.isfinite(annotation_weights).all()
+            or (annotation_weights <= 0).any()
+        ):
+            raise ValueError("annotation_weights must be a positive finite vector")
+        if (
+            num_samples_per_rank < 1
+            or global_rank < 0
+            or world_size < 1
+            or global_rank >= world_size
+        ):
+            raise ValueError("sampler rank and sample count are invalid")
+        self.weights = annotation_weights.to(torch.float64).cpu()
+        self.num_samples = num_samples_per_rank
+        self.base_seed = base_seed
+        self.rank = global_rank
+        self.world_size = world_size
+        self.epoch = 0
+        self.last_indices: list[int] = []
+
+    def set_epoch(self, epoch: int) -> None:
+        if epoch < 0:
+            raise ValueError("epoch must be non-negative")
+        self.epoch = epoch
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(
+            deterministic_seed(self.base_seed, self.epoch, self.rank, "sampler")
+        )
+        self.last_indices = torch.multinomial(
+            self.weights,
+            self.num_samples,
+            replacement=True,
+            generator=generator,
+        ).tolist()
+        return iter(self.last_indices)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+class StridedDistributedSampler(Sampler[int]):
+    """Natural non-padding validation partition."""
+
+    def __init__(self, length: int, rank: int, world_size: int) -> None:
+        if length < 0 or rank < 0 or world_size < 1 or rank >= world_size:
+            raise ValueError("validation partition arguments are invalid")
+        self.indices = range(rank, length, world_size)
+
+    def __iter__(self):
+        return iter(self.indices)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+
+@dataclass(frozen=True)
+class DistributedContext:
+    rank: int
+    local_rank: int
+    world_size: int
+    device: torch.device
+    initialized_here: bool
+
+    @property
+    def is_rank0(self) -> bool:
+        return self.rank == 0
+
+
+def initialize_distributed(device_name: str) -> DistributedContext:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    initialized_here = False
+    if world_size > 1 and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() and device_name != "cpu" else "gloo"
+        dist.init_process_group(backend=backend)
+        initialized_here = True
+    if world_size > 1 and torch.cuda.is_available() and device_name != "cpu":
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        device = select_device(device_name)
+    return DistributedContext(rank, local_rank, world_size, device, initialized_here)
+
+
 def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     return {
         key: value.to(device, non_blocking=device.type == "cuda")
@@ -51,18 +173,31 @@ def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[st
     }
 
 
+def _parse_part_thresholds(values: list[str]) -> dict[str, float] | None:
+    if not values:
+        return None
+    result = {}
+    for value in values:
+        name, separator, raw = value.partition("=")
+        threshold = float(raw) if separator else float("nan")
+        if not name or not math.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("part thresholds must use METRIC=VALUE with VALUE in [0,1]")
+        result[name] = threshold
+    return result
+
+
 def _class_counts(label_ids: list[int], num_classes: int) -> torch.Tensor:
     labels = torch.tensor(label_ids, dtype=torch.long)
-    if labels.ndim != 1 or num_classes < 1 or (
-        labels.numel() and (int(labels.min()) < 0 or int(labels.max()) >= num_classes)
+    if (
+        labels.ndim != 1
+        or num_classes < 1
+        or (labels.numel() and (int(labels.min()) < 0 or int(labels.max()) >= num_classes))
     ):
         raise ValueError("class labels must be one-dimensional and inside the mapping")
     return torch.bincount(labels, minlength=num_classes)
 
 
-def _sqrt_inverse_frequency_weights(
-    label_ids: list[int], num_classes: int
-) -> torch.Tensor:
+def _sqrt_inverse_frequency_weights(label_ids: list[int], num_classes: int) -> torch.Tensor:
     labels = torch.tensor(label_ids, dtype=torch.long)
     counts = _class_counts(label_ids, num_classes)
     if not labels.numel():
@@ -73,9 +208,7 @@ def _sqrt_inverse_frequency_weights(
 def _validate_train_class_coverage(
     mapping: dict[int, int], class_counts: torch.Tensor, *, smoke_run: bool
 ) -> list[int]:
-    missing_label_ids = set(
-        (class_counts == 0).nonzero(as_tuple=False).flatten().tolist()
-    )
+    missing_label_ids = set((class_counts == 0).nonzero(as_tuple=False).flatten().tolist())
     missing_step_ids = sorted(
         step_id for step_id, label_id in mapping.items() if label_id in missing_label_ids
     )
@@ -124,7 +257,7 @@ def _forward_loss(
 
 
 def run_epoch(
-    model: SkeletonFutureAnticipator,
+    model: torch.nn.Module,
     criterion: SkeletonFutureLoss,
     loader: DataLoader,
     device: torch.device,
@@ -135,56 +268,130 @@ def run_epoch(
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
+    base_model = model.module if isinstance(model, DDP) else model
+    if training and hasattr(base_model, "local_video_encoder"):
+        freeze_batchnorm_running_stats(base_model.local_video_encoder)
     criterion.train(training)
     loss_sums: defaultdict[str, float] = defaultdict(float)
-    examples = top1 = top5 = 0
-    class_total = torch.zeros(model.config.num_classes, dtype=torch.long)
+    annotations = examples = top1 = top5 = 0
+    class_total = torch.zeros(base_model.config.num_classes, dtype=torch.long, device=device)
     class_correct = torch.zeros_like(class_total)
+    horizon_total = torch.zeros(4, dtype=torch.long, device=device)
+    horizon_top1 = torch.zeros_like(horizon_total)
+    horizon_top5 = torch.zeros_like(horizon_total)
+    horizon_class_total = torch.zeros(
+        4, base_model.config.num_classes, dtype=torch.long, device=device
+    )
+    horizon_class_correct = torch.zeros_like(horizon_class_total)
     started = time.perf_counter()
 
     for batch_index, raw_batch in enumerate(loader):
         if max_batches is not None and batch_index >= max_batches:
             break
         batch = move_batch_to_device(raw_batch, device)
+        hand_gradient_norm = None
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
             outputs, losses = _forward_loss(model, criterion, batch)
             if training:
                 losses["loss"].backward()
+                hand_gradients = [
+                    parameter.grad.detach().square().sum()
+                    for name, parameter in model.named_parameters()
+                    if parameter.grad is not None
+                    and any(token in name for token in ("hand_", "hoi_"))
+                ]
+                if hand_gradients:
+                    hand_gradient_norm = torch.stack(hand_gradients).sum().sqrt()
                 if grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
-        targets = batch["target"]
-        batch_size = targets.shape[0]
-        predictions = outputs["logits"].argmax(dim=-1)
-        top_ids = outputs["logits"].topk(min(5, outputs["logits"].shape[-1]), dim=-1).indices
+        annotation_targets = batch["target"]
+        annotations += annotation_targets.shape[0]
+        logits = outputs["logits"]
+        if logits.ndim == 3:
+            batch_size, num_horizons = logits.shape[:2]
+            targets = annotation_targets[:, None].expand(-1, num_horizons).reshape(-1)
+            flat_logits = logits.flatten(0, 1)
+        else:
+            batch_size, num_horizons = annotation_targets.shape[0], 1
+            targets = annotation_targets
+            flat_logits = logits
+        predictions = flat_logits.argmax(dim=-1)
+        top_ids = flat_logits.topk(min(5, flat_logits.shape[-1]), dim=-1).indices
         correct = predictions == targets
-        examples += batch_size
+        examples += targets.numel()
         top1 += int(correct.sum())
         top5 += int((top_ids == targets[:, None]).any(dim=-1).sum())
-        class_total += torch.bincount(targets.detach().cpu(), minlength=model.config.num_classes)
+        class_total += torch.bincount(targets.detach(), minlength=base_model.config.num_classes)
         class_correct += torch.bincount(
-            targets[correct].detach().cpu(), minlength=model.config.num_classes
+            targets[correct].detach(), minlength=base_model.config.num_classes
         )
+        if num_horizons == 4:
+            shaped_correct = correct.reshape(batch_size, 4)
+            shaped_top5 = (top_ids == targets[:, None]).any(dim=-1).reshape(batch_size, 4)
+            expanded_targets = targets.reshape(batch_size, 4)
+            for index in range(4):
+                horizon_total[index] += batch_size
+                horizon_top1[index] += shaped_correct[:, index].sum()
+                horizon_top5[index] += shaped_top5[:, index].sum()
+                horizon_class_total[index] += torch.bincount(
+                    expanded_targets[:, index], minlength=base_model.config.num_classes
+                )
+                horizon_class_correct[index] += torch.bincount(
+                    expanded_targets[:, index][shaped_correct[:, index]],
+                    minlength=base_model.config.num_classes,
+                )
         for name, value in losses.items():
             if value.ndim == 0:
                 loss_sums[name] += float(value.detach()) * batch_size
+        if hand_gradient_norm is not None:
+            loss_sums["hand_gradient_norm"] += float(hand_gradient_norm) * batch_size
 
+    counts = torch.tensor([annotations, examples, top1, top5], device=device, dtype=torch.float64)
+    if dist.is_initialized():
+        dist.all_reduce(counts)
+        dist.all_reduce(class_total)
+        dist.all_reduce(class_correct)
+        dist.all_reduce(horizon_total)
+        dist.all_reduce(horizon_top1)
+        dist.all_reduce(horizon_top5)
+        dist.all_reduce(horizon_class_total)
+        dist.all_reduce(horizon_class_correct)
+    annotations, examples, top1, top5 = counts.tolist()
     if examples == 0:
         raise ValueError("the DataLoader produced no batches")
     present = class_total > 0
-    metrics = {name: value / examples for name, value in loss_sums.items()}
+    if dist.is_initialized():
+        gathered_names: list[list[str] | None] = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered_names, sorted(loss_sums))
+        names = sorted({name for rank_names in gathered_names for name in (rank_names or [])})
+        values = torch.tensor([loss_sums.get(name, 0.0) for name in names], device=device)
+        dist.all_reduce(values)
+        loss_sums = defaultdict(float, dict(zip(names, values.tolist(), strict=True)))
+    metrics = {name: value / annotations for name, value in loss_sums.items()}
     metrics.update(
         {
             "top1": top1 / examples,
             "top5": top5 / examples,
             "mean_recall": float((class_correct[present] / class_total[present]).float().mean()),
             "examples": float(examples),
+            "annotations": float(annotations),
             "seconds": time.perf_counter() - started,
         }
     )
+    if horizon_total.any():
+        for index, horizon in enumerate(REQUIRED_HORIZONS):
+            present_h = horizon_class_total[index] > 0
+            metrics[f"top1@{horizon:g}"] = float(horizon_top1[index] / horizon_total[index])
+            metrics[f"top5@{horizon:g}"] = float(horizon_top5[index] / horizon_total[index])
+            metrics[f"mean_recall@{horizon:g}"] = float(
+                (horizon_class_correct[index, present_h] / horizon_class_total[index, present_h])
+                .float()
+                .mean()
+            )
     return metrics
 
 
@@ -203,41 +410,90 @@ def _build_samples(
     min_observation_frame_coverage: float,
     min_observation_joint_coverage: float,
     limit: int | None,
+    pose_filter_mode: str = "legacy",
+    part_thresholds: dict[str, float] | None = None,
+    video_reader=read_video_frames,
 ) -> tuple[list, dict[str, int]]:
     segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
     windows = build_anticipation_windows(segments, observation_seconds=4.0, horizons=horizons)
-    samples = build_sample_manifest(
-        windows,
-        streams,
-        data_root=data_root,
-        body_pose_dir=body_pose_dir,
-        camera_pose_dir=camera_pose_dir,
-        require_pose=False,
-    )
+    production_groups = tuple(sorted(horizons)) == REQUIRED_HORIZONS
+    if production_groups:
+        samples = build_annotation_sample_manifest(
+            build_annotation_groups(windows),
+            streams,
+            data_root=data_root,
+            body_pose_dir=body_pose_dir,
+            camera_pose_dir=camera_pose_dir,
+            require_pose=False,
+        )
+    else:
+        # Retained only for narrow single-window diagnostics; main() rejects this mode.
+        samples = build_sample_manifest(
+            windows,
+            streams,
+            data_root=data_root,
+            body_pose_dir=body_pose_dir,
+            camera_pose_dir=camera_pose_dir,
+            require_pose=False,
+        )
     usable = []
     rejected: Counter[str] = Counter()
-    for sample in samples:
-        if not sample.exo_video.is_file() or not sample.ego_video.is_file():
-            rejected["missing_video"] += 1
-            continue
-        try:
-            pose = load_observation_pose(
-                sample,
-                num_frames=observation_frames,
-                model_fps=model_fps,
-                source_pose_fps=source_pose_fps,
-            )
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            rejected["invalid_pose_or_camera"] += 1
-            continue
-        frame_coverage, joint_coverage = observation_pose_coverage(pose)
-        if frame_coverage < min_observation_frame_coverage:
-            rejected["insufficient_observation_frames"] += 1
-            continue
-        if joint_coverage < min_observation_joint_coverage:
-            rejected["insufficient_observation_joints"] += 1
-            continue
-        usable.append(sample)
+    for item in samples:
+        horizon_samples = item.horizons if production_groups else (item,)
+        passed = []
+        reason = ""
+        for sample in horizon_samples:
+            if not sample.exo_video.is_file():
+                reason = "missing_exo_video"
+                passed.append(False)
+                continue
+            try:
+                pose = load_observation_pose(
+                    sample,
+                    num_frames=observation_frames,
+                    model_fps=model_fps,
+                    source_pose_fps=source_pose_fps,
+                )
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                reason = "invalid_pose_or_camera"
+                passed.append(False)
+                continue
+            frame_coverage, joint_coverage = observation_pose_coverage(pose)
+            if frame_coverage < min_observation_frame_coverage:
+                reason = "insufficient_observation_frames"
+                passed.append(False)
+                continue
+            if joint_coverage < min_observation_joint_coverage:
+                reason = "insufficient_observation_joints"
+                passed.append(False)
+                continue
+            if not observation_pose_passes(
+                pose,
+                mode=pose_filter_mode,
+                min_frame_coverage=min_observation_frame_coverage,
+                min_joint_coverage=min_observation_joint_coverage,
+                part_thresholds=part_thresholds,
+            ):
+                reason = "part_aware_pose_filter"
+                passed.append(False)
+                continue
+            if production_groups:
+                try:
+                    timestamps = build_observation_timestamps(
+                        sample.window, num_frames=observation_frames, fps=model_fps
+                    )
+                    _, rgb_valid = video_reader(sample.exo_video, timestamps)
+                except (OSError, RuntimeError, ValueError):
+                    rgb_valid = torch.zeros(1, dtype=torch.bool)
+                if not bool(rgb_valid.all()):
+                    reason = "invalid_causal_exo_rgb"
+                    passed.append(False)
+                    continue
+            passed.append(True)
+        if len(passed) == len(horizon_samples) and all(passed):
+            usable.append(item)
+        else:
+            rejected[reason or "not_4_of_4_core_usable"] += 1
     if limit is not None:
         usable = usable[:limit]
     return usable, dict(rejected)
@@ -276,9 +532,7 @@ def _validate_target_metadata(
         raise ValueError(f"{name} interaction-target metadata differs for: {', '.join(mismatched)}")
 
 
-def _validate_resume_arguments(
-    checkpoint: dict[str, Any], current: dict[str, Any]
-) -> None:
+def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, Any]) -> None:
     previous = checkpoint.get("arguments")
     if not isinstance(previous, dict):
         raise TypeError("checkpoint has no reproducible argument record")
@@ -300,6 +554,12 @@ def _validate_resume_arguments(
         "train_sampling",
         "dinov2_model",
         "dinov2_source",
+        "world_size",
+        "annotations_per_gpu",
+        "sampling_unit",
+        "base_seed",
+        "required_horizons",
+        "hand_refinement",
     )
     mismatched = [key for key in invariant_keys if previous.get(key) != current.get(key)]
     if mismatched:
@@ -355,17 +615,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--annotations-per-gpu", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, dest="legacy_batch_size")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--x3d-lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--grounding-weight", type=float, default=0.0)
+    parser.add_argument("--grounding-weight", type=float, default=0.2)
+    parser.add_argument("--hand-refinement", choices=("none", "rgb-forecast"), default="none")
+    parser.add_argument("--hand-select-weight", type=float, default=0.1)
+    parser.add_argument("--hand-wrist-weight", type=float, default=0.2)
+    parser.add_argument("--hand-semantic-weight", type=float, default=0.2)
+    parser.add_argument("--train-hand-pose-dir", type=Path)
+    parser.add_argument("--val-hand-pose-dir", type=Path)
+    parser.add_argument("--hand-pose-teacher-weight", type=float, default=0.0)
     parser.add_argument("--teacher-fps", type=float, default=10.0)
     parser.add_argument("--source-pose-fps", type=float, default=30.0)
     parser.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
     parser.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
+    parser.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
+    parser.add_argument("--part-threshold", action="append", default=[])
     parser.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
     parser.add_argument("--limit-train-samples", type=int)
     parser.add_argument("--limit-val-samples", type=int)
@@ -384,14 +654,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    if min(args.epochs, args.batch_size) < 1 or args.workers < 0:
+    if args.legacy_batch_size is not None:
+        if args.annotations_per_gpu != 1:
+            raise ValueError("use only --annotations-per-gpu")
+        args.annotations_per_gpu = args.legacy_batch_size
+    if min(args.epochs, args.annotations_per_gpu) < 1 or args.workers < 0:
         raise ValueError("epochs and batch size must be positive; workers must be non-negative")
-    if min(args.lr, args.x3d_lr, args.teacher_fps, args.source_pose_fps) <= 0 or min(
-        args.weight_decay, args.grad_clip
-    ) < 0:
+    if (
+        min(args.lr, args.x3d_lr, args.teacher_fps, args.source_pose_fps) <= 0
+        or min(args.weight_decay, args.grad_clip) < 0
+    ):
         raise ValueError("optimizer options are invalid")
     if args.grounding_weight > 0 and args.train_interaction_targets is None:
         raise ValueError("positive grounding weight requires train interaction targets")
+    if (
+        min(
+            args.hand_select_weight,
+            args.hand_wrist_weight,
+            args.hand_semantic_weight,
+            args.hand_pose_teacher_weight,
+        )
+        < 0
+    ):
+        raise ValueError("hand loss weights must be non-negative")
+    if args.hand_pose_teacher_weight:
+        raise ValueError(
+            "the optional 42-point HandPose API is reserved but its teacher encoder is not enabled"
+        )
     pose_coverage = (
         args.min_observation_frame_coverage,
         args.min_observation_joint_coverage,
@@ -399,12 +688,31 @@ def main(argv: list[str] | None = None) -> None:
     if any(not 0 <= value <= 1 for value in pose_coverage):
         raise ValueError("observation pose coverage thresholds must be in [0, 1]")
 
+    horizons = tuple(sorted(float(value) for value in args.horizons))
+    if horizons != REQUIRED_HORIZONS:
+        raise ValueError(f"training requires exactly the four horizons {REQUIRED_HORIZONS}")
+    part_thresholds = _parse_part_thresholds(args.part_threshold)
+    if args.pose_filter_mode == "part-aware" and not part_thresholds:
+        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
+    distributed = initialize_distributed(args.device)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    device = select_device(args.device)
+    device = distributed.device
     mapping = load_label_mapping(args.label_mapping)
-    config = SkeletonFutureConfig(num_classes=len(mapping))
+    config = SkeletonFutureConfig(num_classes=len(mapping), hand_refinement=args.hand_refinement)
     mapping_sha256 = file_sha256(args.label_mapping)
+    mapping_metadata_path = args.label_mapping.with_suffix(
+        args.label_mapping.suffix + ".metadata.json"
+    )
+    if not mapping_metadata_path.is_file():
+        raise ValueError("training requires final mapping metadata from prepare.py final-mapping")
+    mapping_metadata = json.loads(mapping_metadata_path.read_text(encoding="utf-8"))
+    if (
+        mapping_metadata.get("stage") != "final_usable_vocabulary"
+        or mapping_metadata.get("source_split") != "train"
+        or mapping_metadata.get("mapping_sha256") != mapping_sha256
+    ):
+        raise ValueError("training label mapping is not the train-only final usable vocabulary")
     prototypes = load_action_text_prototypes(
         args.prototypes,
         num_classes=config.num_classes,
@@ -414,7 +722,6 @@ def main(argv: list[str] | None = None) -> None:
     if prototype_metadata.get("mapping_sha256") != mapping_sha256:
         raise ValueError("prototype artifact was generated from a different label mapping")
     streams = load_take_streams(args.takes)
-    horizons = tuple(args.horizons)
     train_samples, train_rejected = _build_samples(
         args.train_annotations,
         mapping,
@@ -429,6 +736,8 @@ def main(argv: list[str] | None = None) -> None:
         min_observation_frame_coverage=args.min_observation_frame_coverage,
         min_observation_joint_coverage=args.min_observation_joint_coverage,
         limit=args.limit_train_samples,
+        pose_filter_mode=args.pose_filter_mode,
+        part_thresholds=part_thresholds,
     )
     val_samples, val_rejected = _build_samples(
         args.val_annotations,
@@ -444,6 +753,8 @@ def main(argv: list[str] | None = None) -> None:
         min_observation_frame_coverage=args.min_observation_frame_coverage,
         min_observation_joint_coverage=args.min_observation_joint_coverage,
         limit=args.limit_val_samples,
+        pose_filter_mode=args.pose_filter_mode,
+        part_thresholds=part_thresholds,
     )
     if not train_samples or not val_samples:
         raise ValueError("no complete train/validation samples match the downloaded takes")
@@ -491,6 +802,7 @@ def main(argv: list[str] | None = None) -> None:
         teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
         scout_frames=config.scout_frames,
+        hand_pose_dir=args.train_hand_pose_dir,
     )
     val_dataset = EgoExo4DAnticipationDataset(
         val_samples,
@@ -503,26 +815,41 @@ def main(argv: list[str] | None = None) -> None:
         teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
         scout_frames=config.scout_frames,
+        hand_pose_dir=args.val_hand_pose_dir,
     )
     loader_options = {
-        "batch_size": args.batch_size,
+        "batch_size": args.annotations_per_gpu,
         "num_workers": args.workers,
         "pin_memory": device.type == "cuda",
     }
-    train_sampler = None
-    if args.train_sampling == "sqrt-balanced":
-        train_sampler = WeightedRandomSampler(
-            _sqrt_inverse_frequency_weights(train_label_ids, config.num_classes),
-            num_samples=len(train_dataset),
-            replacement=True,
-        )
+    steps_per_epoch = math.ceil(
+        len(train_dataset) / (distributed.world_size * args.annotations_per_gpu)
+    )
+    samples_per_rank = steps_per_epoch * args.annotations_per_gpu
+    weights = (
+        _sqrt_inverse_frequency_weights(train_label_ids, config.num_classes)
+        if args.train_sampling == "sqrt-balanced"
+        else torch.ones(len(train_dataset), dtype=torch.float64)
+    )
+    train_sampler = EpochWeightedAnnotationSampler(
+        weights,
+        samples_per_rank,
+        args.seed,
+        distributed.rank,
+        distributed.world_size,
+    )
     train_loader = DataLoader(
         train_dataset,
-        shuffle=train_sampler is None,
         sampler=train_sampler,
         **loader_options,
     )
-    val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
+    val_loader = DataLoader(
+        val_dataset,
+        sampler=StridedDistributedSampler(
+            len(val_dataset), distributed.rank, distributed.world_size
+        ),
+        **loader_options,
+    )
 
     dinov2 = torch.hub.load(
         args.dinov2_repo,
@@ -541,10 +868,16 @@ def main(argv: list[str] | None = None) -> None:
     train_criterion = SkeletonFutureLoss(
         grounding_weight=args.grounding_weight,
         teacher_fps=args.teacher_fps,
+        hand_select_weight=args.hand_select_weight,
+        hand_wrist_weight=args.hand_wrist_weight,
+        hand_semantic_weight=args.hand_semantic_weight,
     ).to(device)
     val_criterion = SkeletonFutureLoss(
         grounding_weight=args.grounding_weight if val_targets is not None else 0.0,
         teacher_fps=args.teacher_fps,
+        hand_select_weight=args.hand_select_weight,
+        hand_wrist_weight=args.hand_wrist_weight,
+        hand_semantic_weight=args.hand_semantic_weight,
     ).to(device)
 
     x3d_parameters = [
@@ -585,6 +918,12 @@ def main(argv: list[str] | None = None) -> None:
             ),
             "train_interaction_target_metadata": train_target_metadata,
             "val_interaction_target_metadata": val_target_metadata,
+            "world_size": distributed.world_size,
+            "annotations_per_gpu": args.annotations_per_gpu,
+            "sampling_unit": "annotation",
+            "base_seed": args.seed,
+            "required_horizons": list(REQUIRED_HORIZONS),
+            "final_mapping_sha256": mapping_sha256,
         }
     )
     start_epoch = 0
@@ -611,37 +950,66 @@ def main(argv: list[str] | None = None) -> None:
             torch.mps.set_rng_state(checkpoint["mps_rng_state"])
         start_epoch = int(checkpoint["epoch"]) + 1
         best_top1 = float(checkpoint["best_top1"])
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    (args.output_dir / "config.json").write_text(
-        json.dumps(argument_record, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-    print(
-        json.dumps(
-            {
-                "device": str(device),
-                "train_samples": len(train_dataset),
-                "val_samples": len(val_dataset),
-                "mapped_classes": config.num_classes,
-                "train_classes_present": int((train_class_counts > 0).sum()),
-                "val_classes_present": int((val_class_counts > 0).sum()),
-                "missing_train_step_unique_ids": missing_train_step_ids,
-                "train_sampling": args.train_sampling,
-                "train_preflight_rejected": train_rejected,
-                "val_preflight_rejected": val_rejected,
-                "grounding": train_targets is not None and args.grounding_weight > 0,
-                "train_grounding_samples": sum(
-                    interaction_target_key(sample) in (train_targets or {})
-                    for sample in train_samples
-                ),
-                "train_grounding_valid_frames": sum(
-                    int(target["valid"].sum()) for target in (train_targets or {}).values()
-                ),
-            },
-            ensure_ascii=False,
+    if distributed.world_size > 1:
+        model = DDP(
+            model,
+            device_ids=[distributed.local_rank] if device.type == "cuda" else None,
         )
-    )
+    if distributed.is_rank0:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "config.json").write_text(
+            json.dumps(argument_record, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+    if dist.is_initialized():
+        dist.barrier()
+
+    if distributed.is_rank0:
+        print(
+            json.dumps(
+                {
+                    "device": str(device),
+                    "world_size": distributed.world_size,
+                    "annotations_per_gpu": args.annotations_per_gpu,
+                    "horizons_per_annotation": 4,
+                    "effective_windows_per_rank_step": 4 * args.annotations_per_gpu,
+                    "global_annotations_per_step": distributed.world_size
+                    * args.annotations_per_gpu,
+                    "global_windows_per_step": distributed.world_size
+                    * args.annotations_per_gpu
+                    * 4,
+                    "steps_per_epoch": steps_per_epoch,
+                    "global_annotation_draws_per_epoch": samples_per_rank * distributed.world_size,
+                    "train_samples": len(train_dataset),
+                    "val_samples": len(val_dataset),
+                    "mapped_classes": config.num_classes,
+                    "train_classes_present": int((train_class_counts > 0).sum()),
+                    "val_classes_present": int((val_class_counts > 0).sum()),
+                    "missing_train_step_unique_ids": missing_train_step_ids,
+                    "train_sampling": args.train_sampling,
+                    "train_preflight_rejected": train_rejected,
+                    "val_preflight_rejected": val_rejected,
+                    "grounding": train_targets is not None and args.grounding_weight > 0,
+                    "train_grounding_samples": sum(
+                        any(
+                            interaction_target_key(horizon) in (train_targets or {})
+                            for horizon in sample.horizons
+                        )
+                        for sample in train_samples
+                    ),
+                    "train_grounding_valid_frames": sum(
+                        int(target["valid"].sum()) for target in (train_targets or {}).values()
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        )
     for epoch in range(start_epoch, args.epochs):
+        train_sampler.set_epoch(epoch)
+        epoch_seed = deterministic_seed(args.seed, epoch, distributed.rank, "model_rng")
+        random.seed(epoch_seed)
+        torch.manual_seed(epoch_seed)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(epoch_seed)
         train_metrics = run_epoch(
             model,
             train_criterion,
@@ -651,8 +1019,21 @@ def main(argv: list[str] | None = None) -> None:
             grad_clip=args.grad_clip,
             max_batches=args.max_batches,
         )
+        sampled_labels = torch.tensor(
+            [train_label_ids[index] for index in train_sampler.last_indices],
+            device=device,
+            dtype=torch.long,
+        )
+        sampled_histogram = torch.bincount(sampled_labels, minlength=config.num_classes)
+        if dist.is_initialized():
+            dist.all_reduce(sampled_histogram)
+        train_metrics["sampled_unique_annotation_ratio_rank"] = len(
+            set(train_sampler.last_indices)
+        ) / len(train_sampler.last_indices)
+        train_metrics["global_class_histogram"] = sampled_histogram.tolist()
+        eval_model = model.module if isinstance(model, DDP) else model
         val_metrics = run_epoch(
-            model,
+            eval_model,
             val_criterion,
             val_loader,
             device,
@@ -661,31 +1042,35 @@ def main(argv: list[str] | None = None) -> None:
         scheduler.step()
         is_best = val_metrics["top1"] > best_top1
         best_top1 = max(best_top1, val_metrics["top1"])
-        _save_checkpoint(
-            args.output_dir / "latest.pt",
-            epoch=epoch,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            best_top1=best_top1,
-            arguments=argument_record,
-        )
-        if is_best:
+        checkpoint_model = model.module if isinstance(model, DDP) else model
+        if distributed.is_rank0:
             _save_checkpoint(
-                args.output_dir / "best.pt",
+                args.output_dir / "latest.pt",
                 epoch=epoch,
-                model=model,
+                model=checkpoint_model,
                 optimizer=optimizer,
                 scheduler=scheduler,
                 best_top1=best_top1,
                 arguments=argument_record,
             )
-        print(
-            json.dumps(
-                {"epoch": epoch, "train": train_metrics, "val": val_metrics},
-                ensure_ascii=False,
+            if is_best:
+                _save_checkpoint(
+                    args.output_dir / "best.pt",
+                    epoch=epoch,
+                    model=checkpoint_model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    best_top1=best_top1,
+                    arguments=argument_record,
+                )
+            print(
+                json.dumps(
+                    {"epoch": epoch, "train": train_metrics, "val": val_metrics},
+                    ensure_ascii=False,
+                )
             )
-        )
+    if distributed.initialized_here:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -51,6 +51,36 @@ class AnticipationWindow:
     teacher_requested_end: float
 
 
+REQUIRED_HORIZONS = (0.5, 1.0, 2.0, 4.0)
+
+
+def annotation_key(segment: KeystepSegment) -> str:
+    """Stable identity for one keystep annotation across all horizons."""
+
+    return (
+        f"{segment.take_uid}|{segment.step_unique_id}|"
+        f"{segment.start_time:.6f}|{segment.end_time:.6f}"
+    )
+
+
+@dataclass(frozen=True)
+class AnticipationAnnotationGroup:
+    segment: KeystepSegment
+    windows: tuple[AnticipationWindow, ...]
+
+    def __post_init__(self) -> None:
+        horizons = tuple(window.horizon for window in self.windows)
+        if len(self.windows) != len(REQUIRED_HORIZONS) or horizons != REQUIRED_HORIZONS:
+            raise ValueError(
+                f"annotation groups require horizons in fixed order {REQUIRED_HORIZONS}"
+            )
+        if any(
+            annotation_key(window.segment) != annotation_key(self.segment)
+            for window in self.windows
+        ):
+            raise ValueError("every grouped window must belong to the same annotation")
+
+
 @dataclass(frozen=True)
 class TeacherTimeline:
     timestamps: tuple[float, ...]
@@ -88,6 +118,27 @@ class EgoExo4DSample:
     camera_pose: Path
     exo_camera: str
     ego_camera: str
+
+
+@dataclass(frozen=True)
+class EgoExo4DAnnotationSample:
+    """One sampler item containing all four horizons of one annotation."""
+
+    group: AnticipationAnnotationGroup
+    horizons: tuple[EgoExo4DSample, ...]
+
+    def __post_init__(self) -> None:
+        if tuple(sample.window.horizon for sample in self.horizons) != REQUIRED_HORIZONS:
+            raise ValueError("annotation samples require exactly the four fixed horizons")
+        if any(
+            annotation_key(sample.window.segment) != annotation_key(self.group.segment)
+            for sample in self.horizons
+        ):
+            raise ValueError("annotation sample horizons do not share one annotation")
+
+    @property
+    def label_id(self) -> int:
+        return self.group.segment.target_id
 
 
 EGOPOSE_PART_JOINTS = {
@@ -745,17 +796,24 @@ def load_interaction_target_artifact(
         value = metadata[name]
         if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value < 1:
             raise ValueError(f"interaction-target metadata {name} must be in (0, 1)")
-    if any(
-        not isinstance(metadata[name], int) or metadata[name] < 1
-        for name in ("observation_frames", "scout_frames", "patch_size")
-    ) or not isinstance(metadata["model_fps"], (int, float)) or not math.isfinite(
-        metadata["model_fps"]
-    ) or metadata["model_fps"] <= 0:
+    if (
+        any(
+            not isinstance(metadata[name], int) or metadata[name] < 1
+            for name in ("observation_frames", "scout_frames", "patch_size")
+        )
+        or not isinstance(metadata["model_fps"], (int, float))
+        or not math.isfinite(metadata["model_fps"])
+        or metadata["model_fps"] <= 0
+    ):
         raise ValueError("interaction-target timing and grid metadata are invalid")
     horizons = metadata["horizons"]
-    if not isinstance(horizons, (list, tuple)) or not horizons or any(
-        not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
-        for value in horizons
+    if (
+        not isinstance(horizons, (list, tuple))
+        or not horizons
+        or any(
+            not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
+            for value in horizons
+        )
     ):
         raise ValueError("interaction-target horizons must be finite and positive")
     if not isinstance(targets, dict):
@@ -970,6 +1028,59 @@ def build_anticipation_windows(
     return windows
 
 
+def build_annotation_groups(
+    windows: Iterable[AnticipationWindow],
+    *,
+    required_horizons: tuple[float, ...] = REQUIRED_HORIZONS,
+) -> list[AnticipationAnnotationGroup]:
+    """Group complete horizons without mistaking a missing window for a passing one."""
+
+    if tuple(sorted(required_horizons)) != REQUIRED_HORIZONS:
+        raise ValueError(f"required_horizons must be exactly {REQUIRED_HORIZONS}")
+    grouped: dict[str, list[AnticipationWindow]] = {}
+    segments: dict[str, KeystepSegment] = {}
+    for window in windows:
+        key = annotation_key(window.segment)
+        grouped.setdefault(key, []).append(window)
+        segments[key] = window.segment
+
+    result: list[AnticipationAnnotationGroup] = []
+    for key in sorted(grouped):
+        ordered = tuple(sorted(grouped[key], key=lambda window: window.horizon))
+        horizons = tuple(window.horizon for window in ordered)
+        if len(ordered) != len(REQUIRED_HORIZONS) or horizons != REQUIRED_HORIZONS:
+            continue
+        result.append(AnticipationAnnotationGroup(segments[key], ordered))
+    return result
+
+
+def build_annotation_sample_manifest(
+    groups: Iterable[AnticipationAnnotationGroup],
+    streams: Mapping[str, TakeStreams],
+    *,
+    data_root: str | Path,
+    body_pose_dir: str | Path,
+    camera_pose_dir: str | Path,
+    require_pose: bool = False,
+) -> list[EgoExo4DAnnotationSample]:
+    """Join only complete annotation groups to their four materializable samples."""
+
+    result: list[EgoExo4DAnnotationSample] = []
+    for group in groups:
+        samples = build_sample_manifest(
+            group.windows,
+            streams,
+            data_root=data_root,
+            body_pose_dir=body_pose_dir,
+            camera_pose_dir=camera_pose_dir,
+            require_pose=require_pose,
+        )
+        if len(samples) != len(REQUIRED_HORIZONS):
+            continue
+        result.append(EgoExo4DAnnotationSample(group, tuple(samples)))
+    return result
+
+
 def build_teacher_timeline(window: AnticipationWindow, *, fps: float) -> TeacherTimeline:
     """Keep a fixed requested teacher axis and mask its unavailable suffix."""
 
@@ -1015,9 +1126,7 @@ def load_observation_pose(
 ) -> SampledPose:
     """Load the causal 2D pose window used by both selection and training."""
 
-    timestamps = build_observation_timestamps(
-        sample.window, num_frames=num_frames, fps=model_fps
-    )
+    timestamps = build_observation_timestamps(sample.window, num_frames=num_frames, fps=model_fps)
     return load_egopose_2d(
         sample.body_pose,
         sample.camera_pose,
@@ -1035,6 +1144,77 @@ def observation_pose_coverage(pose: SampledPose) -> tuple[float, float]:
     frame_coverage = float(pose.valid.any(dim=-1).float().mean())
     joint_coverage = float(pose.valid.float().mean())
     return frame_coverage, joint_coverage
+
+
+def observation_pose_quality(pose: SampledPose) -> dict[str, float]:
+    """Measure root, limb, and wrist support without choosing new hard thresholds."""
+
+    if pose.valid.ndim != 2 or pose.valid.shape[1] != 17 or pose.valid.dtype != torch.bool:
+        raise ValueError("observation pose validity must be boolean [T,17]")
+    valid = pose.valid
+
+    def coverage(indices: tuple[int, ...]) -> float:
+        return float(valid[:, indices].all(dim=-1).float().mean())
+
+    bilateral_hips = valid[:, (11, 12)].all(dim=-1)
+    bilateral_shoulders = valid[:, (5, 6)].all(dim=-1)
+    metrics = {
+        "frame_any_joint_coverage": float(valid.any(dim=-1).float().mean()),
+        "bilateral_hip_coverage": float(bilateral_hips.float().mean()),
+        "bilateral_shoulder_coverage": float(bilateral_shoulders.float().mean()),
+        "root_support_coverage": float((bilateral_hips | bilateral_shoulders).float().mean()),
+        "torso_coverage": coverage((5, 6, 11, 12)),
+        "left_arm_chain_coverage": coverage((5, 7, 9)),
+        "right_arm_chain_coverage": coverage((6, 8, 10)),
+        "left_leg_chain_coverage": coverage((11, 13, 15)),
+        "right_leg_chain_coverage": coverage((12, 14, 16)),
+        "left_wrist_coverage": float(valid[:, 9].float().mean()),
+        "right_wrist_coverage": float(valid[:, 10].float().mean()),
+        "mean_valid_parts_per_frame": float(
+            torch.stack(
+                (
+                    valid[:, (5, 6, 11, 12)].all(dim=-1),
+                    valid[:, (5, 7, 9)].all(dim=-1),
+                    valid[:, (6, 8, 10)].all(dim=-1),
+                    valid[:, (11, 13, 15)].all(dim=-1),
+                    valid[:, (12, 14, 16)].all(dim=-1),
+                ),
+                dim=-1,
+            )
+            .float()
+            .sum(dim=-1)
+            .mean()
+        ),
+    }
+    metrics["overall_joint_coverage"] = float(valid.float().mean())
+    return metrics
+
+
+def observation_pose_passes(
+    pose: SampledPose,
+    *,
+    mode: str = "legacy",
+    min_frame_coverage: float = 0.75,
+    min_joint_coverage: float = 0.5,
+    part_thresholds: Mapping[str, float] | None = None,
+) -> bool:
+    """Apply the legacy criterion or explicit audit-derived part thresholds."""
+
+    metrics = observation_pose_quality(pose)
+    legacy = (
+        metrics["frame_any_joint_coverage"] >= min_frame_coverage
+        and metrics["overall_joint_coverage"] >= min_joint_coverage
+    )
+    if mode == "legacy":
+        return legacy
+    if mode != "part-aware":
+        raise ValueError("pose filter mode must be 'legacy' or 'part-aware'")
+    if not part_thresholds:
+        raise ValueError("part-aware filtering requires audit-derived part_thresholds")
+    unknown = set(part_thresholds) - metrics.keys()
+    if unknown:
+        raise ValueError(f"unknown pose quality metrics: {sorted(unknown)}")
+    return all(metrics[name] >= threshold for name, threshold in part_thresholds.items())
 
 
 def interaction_target_key(sample: EgoExo4DSample) -> str:
@@ -1248,12 +1428,7 @@ def stable_text_detections(
 
     stable = []
     for frame_index in range(frames.shape[0]):
-        base = (
-            predictions[0][frame_index]
-            .detach()
-            .to(device="cpu", dtype=torch.float32)
-            .clone()
-        )
+        base = predictions[0][frame_index].detach().to(device="cpu", dtype=torch.float32).clone()
         if base.ndim != 2 or base.shape[1] != 5:
             raise ValueError("stability filtering requires detector results shaped [N, 5]")
         if base.shape[0] == 0:
@@ -1343,11 +1518,11 @@ def read_video_frames(
 
 
 class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
-    """Materialize causal RGB, past pose, future teachers, labels, and object masks."""
+    """Materialize one annotation item, keeping its four horizons together."""
 
     def __init__(
         self,
-        samples: Sequence[EgoExo4DSample],
+        samples: Sequence[EgoExo4DAnnotationSample | EgoExo4DSample],
         *,
         label_mapping: Mapping[int, int],
         class_text_embeddings: torch.Tensor,
@@ -1359,6 +1534,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         source_pose_fps: float = 30.0,
         scout_frames: int = 4,
         interaction_patch_size: int = 14,
+        hand_pose_dir: str | Path | None = None,
         video_reader: Callable[
             [str | Path, Sequence[float]], tuple[torch.Tensor, torch.Tensor]
         ] = read_video_frames,
@@ -1381,7 +1557,8 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             or (class_text_embeddings.norm(dim=-1) <= 1e-8).any()
         ):
             raise ValueError("prototype rows must match num_classes and be finite and non-zero")
-        for sample in samples:
+        for item in samples:
+            sample = item.horizons[0] if isinstance(item, EgoExo4DAnnotationSample) else item
             mapped = label_mapping.get(sample.window.segment.step_unique_id)
             if mapped is None or mapped != sample.label_id:
                 raise ValueError("sample label does not match the experiment label mapping")
@@ -1393,13 +1570,32 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         self.source_pose_fps = source_pose_fps
         self.scout_frames = scout_frames
         self.interaction_patch_size = interaction_patch_size
+        self.hand_pose_dir = Path(hand_pose_dir) if hand_pose_dir is not None else None
         self.video_reader = video_reader
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        sample = self.samples[index]
+        item = self.samples[index]
+        if not isinstance(item, EgoExo4DAnnotationSample):
+            # Compatibility for callers materializing a single diagnostic window.
+            return self._materialize_sample(item)
+        horizons = [self._materialize_sample(sample) for sample in item.horizons]
+        result: dict[str, Any] = {
+            "annotation_key": annotation_key(item.group.segment),
+            "sample_key": [horizon["sample_key"] for horizon in horizons],
+            "target": torch.tensor(item.label_id, dtype=torch.long),
+            "horizon": torch.tensor(REQUIRED_HORIZONS, dtype=torch.float32),
+        }
+        for name in horizons[0]:
+            if name in result or name in {"target", "horizon", "sample_key"}:
+                continue
+            values = [horizon[name] for horizon in horizons]
+            result[name] = torch.stack(values) if isinstance(values[0], torch.Tensor) else values
+        return result
+
+    def _materialize_sample(self, sample: EgoExo4DSample) -> dict[str, Any]:
         observation_times = build_observation_timestamps(
             sample.window, num_frames=self.observation_frames, fps=self.model_fps
         )
@@ -1430,15 +1626,21 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         )
         future_ego_timestamps = timeline.timestamps[timeline.boundary_index :]
         future_ego_timeline_valid = timeline_valid[timeline.boundary_index :]
-        future_ego_video, future_ego_valid = self.video_reader(
-            sample.ego_video, future_ego_timestamps
-        )
-        future_ego_valid &= future_ego_timeline_valid
-        future_ego_video = torch.where(
-            future_ego_valid[:, None, None, None],
-            future_ego_video,
-            torch.zeros_like(future_ego_video),
-        )
+        try:
+            future_ego_video, future_ego_valid = self.video_reader(
+                sample.ego_video, future_ego_timestamps
+            )
+            future_ego_valid &= future_ego_timeline_valid
+            future_ego_video = torch.where(
+                future_ego_valid[:, None, None, None],
+                future_ego_video,
+                torch.zeros_like(future_ego_video),
+            )
+        except (OSError, RuntimeError, ValueError):
+            future_ego_video = torch.zeros(
+                len(future_ego_timestamps), 3, *exo_video.shape[-2:], dtype=exo_video.dtype
+            )
+            future_ego_valid = torch.zeros(len(future_ego_timestamps), dtype=torch.bool)
 
         result = {
             "sample_key": interaction_target_key(sample),
@@ -1455,6 +1657,12 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             "future_pose3d_boundary_index": torch.tensor(timeline.boundary_index),
             "future_pose3d_search_start_index": torch.tensor(timeline.search_start_index),
             "future_pose2d_search_start_index": torch.tensor(timeline.search_start_index),
+            "future_hand_pose2d": torch.zeros(
+                len(timeline.timestamps), 2, 21, 2, dtype=torch.float32
+            ),
+            "future_hand_pose2d_valid": torch.zeros(
+                len(timeline.timestamps), 2, 21, dtype=torch.bool
+            ),
         }
         if self.interaction_targets is None:
             return result
@@ -1469,9 +1677,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             result["interaction_object_mask"] = torch.zeros(
                 self.scout_frames, grid_height, grid_width, dtype=torch.float32
             )
-            result["interaction_object_valid"] = torch.zeros(
-                self.scout_frames, dtype=torch.bool
-            )
+            result["interaction_object_valid"] = torch.zeros(self.scout_frames, dtype=torch.bool)
             result["interaction_object_confidence"] = torch.zeros(
                 self.scout_frames, dtype=torch.float32
             )

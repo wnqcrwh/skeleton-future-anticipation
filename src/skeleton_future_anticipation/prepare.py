@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,7 +17,12 @@ from .config import SkeletonFutureConfig
 from .ego_exo4d import (
     INTERACTION_TARGET_FORMAT_VERSION,
     PROTOTYPE_FORMAT_VERSION,
+    REQUIRED_HORIZONS,
+    EgoExo4DAnnotationSample,
+    annotation_key,
     build_action_text_prototypes,
+    build_annotation_groups,
+    build_annotation_sample_manifest,
     build_anticipation_windows,
     build_observation_timestamps,
     build_sample_manifest,
@@ -28,7 +35,8 @@ from .ego_exo4d import (
     load_label_mapping,
     load_observation_pose,
     load_take_streams,
-    observation_pose_coverage,
+    observation_pose_passes,
+    observation_pose_quality,
     read_video_frames,
     stable_text_detections,
 )
@@ -46,6 +54,20 @@ def _atomic_torch_save(value: Any, path: Path) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(value, temporary)
     temporary.replace(path)
+
+
+def _validate_final_mapping(path: Path) -> dict[str, Any]:
+    metadata_path = path.with_suffix(path.suffix + ".metadata.json")
+    if not metadata_path.is_file():
+        raise ValueError("artifact generation requires final mapping metadata")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if (
+        metadata.get("stage") != "final_usable_vocabulary"
+        or metadata.get("source_split") != "train"
+        or metadata.get("mapping_sha256") != file_sha256(path)
+    ):
+        raise ValueError("mapping is not the train-only final usable vocabulary")
+    return metadata
 
 
 def _encode_text(
@@ -128,6 +150,7 @@ class GroundingDinoDetector:
 
 
 def _prototype_command(args: argparse.Namespace) -> None:
+    _validate_final_mapping(args.label_mapping)
     device = select_device(args.device)
     descriptions = load_label_descriptions(args.label_mapping)
 
@@ -162,11 +185,79 @@ def _prototype_command(args: argparse.Namespace) -> None:
     print(json.dumps({"output": str(args.output), "shape": list(prototypes.shape)}))
 
 
+def _prototype_audit_command(args: argparse.Namespace) -> None:
+    """Audit final train prototypes before considering a context prototype bank."""
+
+    _validate_final_mapping(args.label_mapping)
+    mapping = load_label_mapping(args.label_mapping)
+    descriptions = load_label_descriptions(args.label_mapping)
+    artifact = torch.load(args.prototypes, map_location="cpu", weights_only=True)
+    prototypes = artifact.get("prototypes") if isinstance(artifact, dict) else None
+    if not isinstance(prototypes, torch.Tensor) or prototypes.ndim != 2:
+        raise ValueError("prototype artifact must contain a [classes,dim] tensor")
+    if prototypes.shape[0] != len(mapping):
+        raise ValueError("prototype count does not match final mapping")
+    prototypes = F.normalize(prototypes.float(), dim=-1)
+    similarity = prototypes @ prototypes.T
+    segments = load_keystep_segments(
+        args.train_annotations, label_mapping=mapping, skip_invalid=True
+    )
+    scenario_counts: defaultdict[int, Counter[str]] = defaultdict(Counter)
+    names_to_steps: defaultdict[str, set[int]] = defaultdict(set)
+    for segment in segments:
+        scenario_counts[segment.step_unique_id][segment.scenario] += 1
+        names_to_steps[segment.step_name.strip().casefold()].add(segment.step_unique_id)
+    inverse_mapping = {label_id: step_id for step_id, label_id in mapping.items()}
+
+    def collision_pairs(threshold: float) -> list[dict[str, Any]]:
+        indices = (torch.triu(similarity, diagonal=1) > threshold).nonzero()
+        return [
+            {
+                "label_id_a": int(left),
+                "label_id_b": int(right),
+                "step_unique_id_a": inverse_mapping[int(left)],
+                "step_unique_id_b": inverse_mapping[int(right)],
+                "cosine": float(similarity[left, right]),
+            }
+            for left, right in indices.tolist()
+        ]
+
+    report = {
+        "mapping_sha256": file_sha256(args.label_mapping),
+        "prototype_mapping_sha256": artifact.get("metadata", {}).get("mapping_sha256"),
+        "exact_duplicate_step_name_groups": [
+            {"step_name": name, "step_unique_ids": sorted(step_ids)}
+            for name, step_ids in sorted(names_to_steps.items())
+            if len(step_ids) > 1
+        ],
+        "same_step_name_across_distinct_step_unique_id": sum(
+            len(step_ids) > 1 for step_ids in names_to_steps.values()
+        ),
+        "prototype_cosine_gt_0_99": collision_pairs(0.99),
+        "prototype_cosine_gt_0_995": collision_pairs(0.995),
+        "scenario_distribution_per_class": {
+            str(label_id): dict(scenario_counts[inverse_mapping[label_id]])
+            for label_id in range(len(mapping))
+        },
+        "step_names": {
+            str(label_id): list(descriptions[label_id]) for label_id in range(len(mapping))
+        },
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps({"output": str(args.output), "classes": len(mapping)}))
+
+
 def _label_mapping_command(args: argparse.Namespace) -> None:
     counts: Counter[int] = Counter()
     names: defaultdict[int, Counter[str]] = defaultdict(Counter)
     scenarios: defaultdict[int, Counter[str]] = defaultdict(Counter)
+    seen_annotations: set[str] = set()
     for segment in load_keystep_segments(args.train_annotations, skip_invalid=True):
+        key = annotation_key(segment)
+        if key in seen_annotations:
+            continue
+        seen_annotations.add(key)
         counts[segment.step_unique_id] += 1
         names[segment.step_unique_id][segment.step_name] += 1
         scenarios[segment.step_unique_id][segment.scenario] += 1
@@ -178,25 +269,36 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
     with args.output.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(
             file,
-            fieldnames=("label_id", "step_unique_id", "step_name", "scenario_name", "count"),
+            fieldnames=(
+                "candidate_label_id",
+                "label_id",
+                "step_unique_id",
+                "step_name",
+                "scenario_name",
+                "raw_count",
+            ),
         )
         writer.writeheader()
         for label_id, step_id in enumerate(selected):
             writer.writerow(
                 {
+                    "candidate_label_id": label_id,
                     "label_id": label_id,
                     "step_unique_id": step_id,
                     "step_name": names[step_id].most_common(1)[0][0],
                     "scenario_name": scenarios[step_id].most_common(1)[0][0],
-                    "count": counts[step_id],
+                    "raw_count": counts[step_id],
                 }
             )
     metadata = {
         "source": "observed_training_labels",
+        "stage": "raw_candidate_pruning",
+        "source_split": "train",
         "train_annotations": str(args.train_annotations),
         "train_annotations_sha256": file_sha256(args.train_annotations),
         "mapping_sha256": file_sha256(args.output),
         "min_count": args.min_count,
+        "min_raw_count": args.min_count,
         "num_classes": len(selected),
         "label_order": "ascending step_unique_id",
     }
@@ -206,84 +308,388 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
     print(json.dumps({"output": str(args.output), "num_classes": len(selected)}))
 
 
+def _quantile_summary(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    if not rows:
+        return {}
+    names = [name for name in rows[0] if name.endswith("coverage") or name.startswith("mean_")]
+    quantiles = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90)
+    labels = ("p05", "p10", "p25", "median", "p75", "p90")
+    return {
+        name: {
+            label: float(torch.quantile(torch.tensor([row[name] for row in rows]), quantile))
+            for label, quantile in zip(labels, quantiles, strict=True)
+        }
+        for name in names
+    }
+
+
+def _pose_preflight(
+    samples: Sequence[EgoExo4DAnnotationSample],
+    *,
+    observation_frames: int,
+    model_fps: float,
+    source_pose_fps: float,
+    filter_mode: str,
+    min_frame_coverage: float,
+    min_joint_coverage: float,
+    part_thresholds: dict[str, float] | None,
+) -> tuple[list[EgoExo4DAnnotationSample], list[dict[str, Any]], Counter[str]]:
+    qualified: list[EgoExo4DAnnotationSample] = []
+    audit_rows: list[dict[str, Any]] = []
+    rejected: Counter[str] = Counter()
+    for item in samples:
+        passes = []
+        for sample in item.horizons:
+            try:
+                pose = load_observation_pose(
+                    sample,
+                    num_frames=observation_frames,
+                    model_fps=model_fps,
+                    source_pose_fps=source_pose_fps,
+                )
+                quality = observation_pose_quality(pose)
+                passed = observation_pose_passes(
+                    pose,
+                    mode=filter_mode,
+                    min_frame_coverage=min_frame_coverage,
+                    min_joint_coverage=min_joint_coverage,
+                    part_thresholds=part_thresholds,
+                )
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                quality = {
+                    "frame_any_joint_coverage": 0.0,
+                    "overall_joint_coverage": 0.0,
+                    "bilateral_hip_coverage": 0.0,
+                    "bilateral_shoulder_coverage": 0.0,
+                    "root_support_coverage": 0.0,
+                    "torso_coverage": 0.0,
+                    "left_arm_chain_coverage": 0.0,
+                    "right_arm_chain_coverage": 0.0,
+                    "left_leg_chain_coverage": 0.0,
+                    "right_leg_chain_coverage": 0.0,
+                    "left_wrist_coverage": 0.0,
+                    "right_wrist_coverage": 0.0,
+                    "mean_valid_parts_per_frame": 0.0,
+                }
+                passed = False
+            audit_rows.append(
+                {
+                    "annotation_key": annotation_key(item.group.segment),
+                    "take_uid": item.group.segment.take_uid,
+                    "step_unique_id": item.group.segment.step_unique_id,
+                    "horizon": sample.window.horizon,
+                    "passed": passed,
+                    **quality,
+                }
+            )
+            passes.append(passed)
+        if len(passes) == len(REQUIRED_HORIZONS) and all(passes):
+            qualified.append(item)
+        else:
+            rejected["not_4_of_4_pose_usable"] += 1
+    return qualified, audit_rows, rejected
+
+
+def _write_csv(path: Path, rows: Sequence[dict[str, Any]], fieldnames: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _parse_part_thresholds(values: Sequence[str]) -> dict[str, float] | None:
+    if not values:
+        return None
+    thresholds: dict[str, float] = {}
+    for value in values:
+        name, separator, raw_threshold = value.partition("=")
+        if not separator or not name:
+            raise ValueError("part thresholds must use METRIC=VALUE")
+        threshold = float(raw_threshold)
+        if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("part thresholds must be finite values in [0,1]")
+        thresholds[name] = threshold
+    return thresholds
+
+
 def _select_takes_command(args: argparse.Namespace) -> None:
-    """Select take UIDs whose causal skeleton input passes the training preflight."""
+    """Run pose-only 4/4 preflight and emit audit-driven candidate takes."""
 
     mapping = load_label_mapping(args.label_mapping)
     config = SkeletonFutureConfig(num_classes=len(mapping))
     streams = load_take_streams(args.data_root / "takes.json")
+    horizons = tuple(sorted(float(value) for value in args.horizons))
+    if horizons != REQUIRED_HORIZONS:
+        warnings.warn(
+            "non-production diagnostic selection does not create a usable vocabulary; "
+            f"production requires {REQUIRED_HORIZONS}",
+            stacklevel=2,
+        )
+        diagnostic_report: dict[str, Any] = {"splits": {}}
+        for split in args.splits:
+            annotations = args.data_root / f"annotations/keystep_{split}.json"
+            segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
+            samples = build_sample_manifest(
+                build_anticipation_windows(
+                    segments,
+                    observation_seconds=config.observation_frames / config.fps,
+                    horizons=horizons,
+                ),
+                streams,
+                data_root=args.data_root,
+                body_pose_dir=args.data_root / f"annotations/ego_pose/{split}/body/annotation",
+                camera_pose_dir=args.data_root / f"annotations/ego_pose/{split}/camera_pose",
+                require_pose=True,
+            )
+            selected = set()
+            for sample in samples:
+                try:
+                    pose = load_observation_pose(
+                        sample,
+                        num_frames=config.observation_frames,
+                        model_fps=config.fps,
+                        source_pose_fps=args.source_pose_fps,
+                    )
+                    if observation_pose_passes(
+                        pose,
+                        min_frame_coverage=args.min_observation_frame_coverage,
+                        min_joint_coverage=args.min_observation_joint_coverage,
+                    ):
+                        selected.add(sample.window.segment.take_uid)
+                except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                    pass
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            (args.output_dir / f"{split}_take_uids.txt").write_text(
+                "\n".join(sorted(selected)) + "\n", encoding="utf-8"
+            )
+            diagnostic_report["splits"][split] = {
+                "takes_with_pose_files": len(
+                    {sample.window.segment.take_uid for sample in samples}
+                ),
+                "selected_takes": len(selected),
+            }
+        (args.output_dir / "take_selection.json").write_text(
+            json.dumps(diagnostic_report, indent=2), encoding="utf-8"
+        )
+        return
+    part_thresholds = _parse_part_thresholds(args.part_threshold)
+    if args.pose_filter_mode == "part-aware" and not part_thresholds:
+        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "mapping_sha256": file_sha256(args.label_mapping),
         "takes_sha256": file_sha256(args.data_root / "takes.json"),
-        "horizons": [float(value) for value in args.horizons],
+        "horizons": list(REQUIRED_HORIZONS),
         "observation_frames": config.observation_frames,
         "model_fps": float(config.fps),
         "source_pose_fps": float(args.source_pose_fps),
         "min_observation_frame_coverage": float(args.min_observation_frame_coverage),
         "min_observation_joint_coverage": float(args.min_observation_joint_coverage),
+        "pose_filter_mode": args.pose_filter_mode,
+        "part_thresholds": part_thresholds,
         "splits": {},
     }
 
-    for split in args.splits:
+    if "train" not in args.splits:
+        raise ValueError("pose preflight must include train so validation cannot select classes")
+    ordered_splits = ("train", *(split for split in args.splits if split != "train"))
+    train_allowed_step_ids: set[int] | None = None
+    for split in ordered_splits:
         annotations = args.data_root / f"annotations/keystep_{split}.json"
         body_pose_dir = args.data_root / f"annotations/ego_pose/{split}/body/annotation"
         camera_pose_dir = args.data_root / f"annotations/ego_pose/{split}/camera_pose"
-        segments = load_keystep_segments(
-            annotations, label_mapping=mapping, skip_invalid=True
-        )
+        segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
         windows = build_anticipation_windows(
             segments,
             observation_seconds=config.observation_frames / config.fps,
-            horizons=tuple(args.horizons),
+            horizons=REQUIRED_HORIZONS,
         )
-        samples = build_sample_manifest(
-            windows,
+        groups = build_annotation_groups(windows)
+        samples = build_annotation_sample_manifest(
+            groups,
             streams,
             data_root=args.data_root,
             body_pose_dir=body_pose_dir,
             camera_pose_dir=camera_pose_dir,
             require_pose=True,
         )
-        candidate_takes = {sample.window.segment.take_uid for sample in samples}
-        selected_takes: set[str] = set()
-        for sample in samples:
-            take_uid = sample.window.segment.take_uid
-            if take_uid in selected_takes:
-                continue
-            try:
-                pose = load_observation_pose(
-                    sample,
-                    num_frames=config.observation_frames,
-                    model_fps=config.fps,
-                    source_pose_fps=args.source_pose_fps,
-                )
-                frame_coverage, joint_coverage = observation_pose_coverage(pose)
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if (
-                frame_coverage >= args.min_observation_frame_coverage
-                and joint_coverage >= args.min_observation_joint_coverage
-            ):
-                selected_takes.add(take_uid)
+        candidate_takes = {sample.group.segment.take_uid for sample in samples}
+        qualified, audit_rows, rejected = _pose_preflight(
+            samples,
+            observation_frames=config.observation_frames,
+            model_fps=config.fps,
+            source_pose_fps=args.source_pose_fps,
+            filter_mode=args.pose_filter_mode,
+            min_frame_coverage=args.min_observation_frame_coverage,
+            min_joint_coverage=args.min_observation_joint_coverage,
+            part_thresholds=part_thresholds,
+        )
+        if split == "train":
+            pose_counts = Counter(item.group.segment.step_unique_id for item in qualified)
+            train_allowed_step_ids = {
+                step_id for step_id, count in pose_counts.items() if count >= args.min_count
+            }
+        if train_allowed_step_ids is None:
+            raise ValueError("train must be processed before validation")
+        qualified = [
+            item
+            for item in qualified
+            if item.group.segment.step_unique_id in train_allowed_step_ids
+        ]
+        selected_takes = {item.group.segment.take_uid for item in qualified}
 
         selected = sorted(selected_takes)
         if not selected:
             raise ValueError(f"no {split} take passes the observation-pose preflight")
-        output = args.output_dir / f"{split}_take_uids.txt"
+        output = args.output_dir / (
+            "candidate_take_uids.txt" if split == "train" else "val_candidate_take_uids.txt"
+        )
         output.write_text("\n".join(selected) + "\n", encoding="utf-8")
+        audit_output = args.output_dir / f"pose_quality_audit_{split}.csv"
+        _write_csv(audit_output, audit_rows, tuple(audit_rows[0]) if audit_rows else ())
+        summary_output = args.output_dir / f"pose_quality_summary_{split}.json"
+        summary_output.write_text(
+            json.dumps(_quantile_summary(audit_rows), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        if split == "train":
+            stats_rows = [
+                {
+                    "step_unique_id": step_id,
+                    "pose_qualified_count": count,
+                    "retained": step_id in train_allowed_step_ids,
+                }
+                for step_id, count in sorted(pose_counts.items())
+            ]
+            _write_csv(
+                args.output_dir / "pose_qualified_class_stats.csv",
+                stats_rows,
+                ("step_unique_id", "pose_qualified_count", "retained"),
+            )
         report["splits"][split] = {
             "annotations_sha256": file_sha256(annotations),
             "mapped_segments": len(segments),
             "candidate_windows": len(windows),
+            "candidate_annotation_groups": len(groups),
             "takes_with_pose_files": len(candidate_takes),
+            "pose_qualified_annotations": len(qualified),
             "selected_takes": len(selected),
+            "rejected": dict(rejected),
+            "audit": str(audit_output),
+            "summary": str(summary_output),
             "output": str(output),
         }
 
     metadata = args.output_dir / "take_selection.json"
     metadata.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps({"metadata": str(metadata), **report["splits"]}, ensure_ascii=False))
+
+
+def _final_mapping_command(args: argparse.Namespace) -> None:
+    """Build the train-only vocabulary from exact 4/4 RGB+pose usable annotations."""
+
+    candidate_mapping = load_label_mapping(args.candidate_label_mapping)
+    part_thresholds = _parse_part_thresholds(args.part_threshold)
+    if args.pose_filter_mode == "part-aware" and not part_thresholds:
+        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
+    config = SkeletonFutureConfig(num_classes=len(candidate_mapping))
+    streams = load_take_streams(args.takes)
+    segments = load_keystep_segments(
+        args.train_annotations, label_mapping=candidate_mapping, skip_invalid=True
+    )
+    raw_counts = Counter(
+        segment.step_unique_id
+        for segment in {annotation_key(segment): segment for segment in segments}.values()
+    )
+    windows = build_anticipation_windows(
+        segments,
+        observation_seconds=config.observation_frames / config.fps,
+        horizons=REQUIRED_HORIZONS,
+    )
+    samples = build_annotation_sample_manifest(
+        build_annotation_groups(windows),
+        streams,
+        data_root=args.data_root,
+        body_pose_dir=args.train_body_pose_dir,
+        camera_pose_dir=args.train_camera_pose_dir,
+        require_pose=True,
+    )
+    pose_qualified, _, rejected = _pose_preflight(
+        samples,
+        observation_frames=config.observation_frames,
+        model_fps=config.fps,
+        source_pose_fps=args.source_pose_fps,
+        filter_mode=args.pose_filter_mode,
+        min_frame_coverage=args.min_observation_frame_coverage,
+        min_joint_coverage=args.min_observation_joint_coverage,
+        part_thresholds=part_thresholds,
+    )
+    pose_counts = Counter(item.group.segment.step_unique_id for item in pose_qualified)
+    usable: list[EgoExo4DAnnotationSample] = []
+    for item in pose_qualified:
+        try:
+            decoded = []
+            for sample in item.horizons:
+                timestamps = build_observation_timestamps(
+                    sample.window,
+                    num_frames=config.observation_frames,
+                    fps=config.fps,
+                )
+                _, valid = read_video_frames(sample.exo_video, timestamps)
+                decoded.append(bool(valid.all()))
+        except (OSError, RuntimeError, ValueError):
+            decoded = []
+        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
+            usable.append(item)
+        else:
+            rejected["not_4_of_4_rgb_decodable"] += 1
+
+    usable_counts = Counter(item.group.segment.step_unique_id for item in usable)
+    selected = sorted(
+        step_id for step_id, count in usable_counts.items() if count >= args.min_count
+    )
+    if not selected:
+        raise ValueError("no class has enough 4/4 RGB+pose usable train annotations")
+    names: defaultdict[int, Counter[str]] = defaultdict(Counter)
+    scenarios: defaultdict[int, Counter[str]] = defaultdict(Counter)
+    takes: defaultdict[int, set[str]] = defaultdict(set)
+    for item in usable:
+        segment = item.group.segment
+        names[segment.step_unique_id][segment.step_name] += 1
+        scenarios[segment.step_unique_id][segment.scenario] += 1
+        takes[segment.step_unique_id].add(segment.take_uid)
+    rows = [
+        {
+            "label_id": label_id,
+            "step_unique_id": step_id,
+            "step_name": names[step_id].most_common(1)[0][0],
+            "scenario_name": scenarios[step_id].most_common(1)[0][0],
+            "raw_count": raw_counts[step_id],
+            "pose_qualified_count": pose_counts[step_id],
+            "usable_annotation_count": usable_counts[step_id],
+            "unique_train_takes": len(takes[step_id]),
+        }
+        for label_id, step_id in enumerate(selected)
+    ]
+    _write_csv(args.output, rows, tuple(rows[0]))
+    metadata = {
+        "stage": "final_usable_vocabulary",
+        "source_split": "train",
+        "min_usable_annotation_count": args.min_count,
+        "required_horizons": list(REQUIRED_HORIZONS),
+        "candidate_mapping_sha256": file_sha256(args.candidate_label_mapping),
+        "train_annotations_sha256": file_sha256(args.train_annotations),
+        "mapping_sha256": file_sha256(args.output),
+        "num_classes": len(rows),
+        "rejected": dict(rejected),
+    }
+    args.output.with_suffix(args.output.suffix + ".metadata.json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    stats_path = args.output.parent / "final_train_annotation_stats.csv"
+    _write_csv(stats_path, rows, tuple(rows[0]))
+    print(json.dumps({"output": str(args.output), "num_classes": len(rows)}))
 
 
 def _load_prompts(path: Path) -> dict[int, tuple[str, ...]]:
@@ -323,22 +729,51 @@ def _save_preview(
 
 def _target_command(args: argparse.Namespace) -> None:
     device = select_device(args.device)
+    horizons = tuple(sorted(float(value) for value in args.horizons))
+    if horizons != REQUIRED_HORIZONS:
+        raise ValueError(f"interaction targets require exactly {REQUIRED_HORIZONS}")
+    part_thresholds = _parse_part_thresholds(args.part_threshold)
+    if args.pose_filter_mode == "part-aware" and not part_thresholds:
+        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
     mapping = load_label_mapping(args.label_mapping)
+    _validate_final_mapping(args.label_mapping)
     prompts = _load_prompts(args.object_prompts)
     segments = load_keystep_segments(args.annotations, label_mapping=mapping, skip_invalid=True)
-    windows = build_anticipation_windows(
-        segments, observation_seconds=4.0, horizons=tuple(args.horizons)
-    )
-    samples = build_sample_manifest(
-        windows,
+    windows = build_anticipation_windows(segments, observation_seconds=4.0, horizons=horizons)
+    groups = build_annotation_groups(windows)
+    annotation_samples = build_annotation_sample_manifest(
+        groups,
         load_take_streams(args.takes),
         data_root=args.data_root,
-        body_pose_dir=args.data_root,
-        camera_pose_dir=args.data_root,
+        body_pose_dir=args.body_pose_dir,
+        camera_pose_dir=args.camera_pose_dir,
+        require_pose=True,
     )
-    samples = [sample for sample in samples if sample.exo_video.is_file()]
+    pose_qualified, _, _ = _pose_preflight(
+        annotation_samples,
+        observation_frames=60,
+        model_fps=15,
+        source_pose_fps=args.source_pose_fps,
+        filter_mode=args.pose_filter_mode,
+        min_frame_coverage=args.min_observation_frame_coverage,
+        min_joint_coverage=args.min_observation_joint_coverage,
+        part_thresholds=part_thresholds,
+    )
+    usable_groups = []
+    for item in pose_qualified:
+        try:
+            exact_rgb = []
+            for sample in item.horizons:
+                timestamps = build_observation_timestamps(sample.window, num_frames=60, fps=15)
+                _, valid = read_video_frames(sample.exo_video, timestamps)
+                exact_rgb.append(bool(valid.all()))
+        except (OSError, RuntimeError, ValueError):
+            exact_rgb = []
+        if len(exact_rgb) == len(REQUIRED_HORIZONS) and all(exact_rgb):
+            usable_groups.append(item)
     if args.max_samples is not None:
-        samples = samples[: args.max_samples]
+        usable_groups = usable_groups[: args.max_samples]
+    samples = [sample for item in usable_groups for sample in item.horizons]
     if not samples:
         raise ValueError("no matching exo videos are downloaded")
     metadata = {
@@ -358,7 +793,7 @@ def _target_command(args: argparse.Namespace) -> None:
         "model_fps": 15.0,
         "scout_frames": 4,
         "patch_size": 14,
-        "horizons": [float(value) for value in args.horizons],
+        "horizons": list(REQUIRED_HORIZONS),
     }
     detector = GroundingDinoDetector(
         args.model,
@@ -398,14 +833,17 @@ def _target_command(args: argparse.Namespace) -> None:
             raise ValueError(f"missing scout RGB frames for {sample_key}")
         sample_prompts = prompts.get(sample.label_id, ())
         if sample_prompts:
-            detections = stable_text_detections(
-                frames,
-                sample_prompts,
-                detector,
-                resize_scale=args.resize_scale,
-                brightness_scale=args.brightness_scale,
-                min_stability_iou=args.min_stability_iou,
-            )
+            try:
+                detections = stable_text_detections(
+                    frames,
+                    sample_prompts,
+                    detector,
+                    resize_scale=args.resize_scale,
+                    brightness_scale=args.brightness_scale,
+                    min_stability_iou=args.min_stability_iou,
+                )
+            except (OSError, RuntimeError, ValueError):
+                detections = tuple(torch.empty(0, 5) for _ in range(frames.shape[0]))
         else:
             detections = tuple(torch.empty(0, 5) for _ in range(frames.shape[0]))
         target = detections_to_patch_targets(
@@ -466,8 +904,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     prototypes.add_argument("--device", default="auto")
     prototypes.set_defaults(handler=_prototype_command)
 
+    prototype_audit = subparsers.add_parser(
+        "prototype-audit", help="report text-prototype collisions on final usable train classes"
+    )
+    prototype_audit.add_argument("--label-mapping", type=Path, required=True)
+    prototype_audit.add_argument("--prototypes", type=Path, required=True)
+    prototype_audit.add_argument("--train-annotations", type=Path, required=True)
+    prototype_audit.add_argument("--output", type=Path, required=True)
+    prototype_audit.set_defaults(handler=_prototype_audit_command)
+
     mapping = subparsers.add_parser(
-        "label-mapping", help="map every observed training label to a contiguous class id"
+        "label-mapping", help="raw-count candidate pruning; this is not the final vocabulary"
     )
     mapping.add_argument("--train-annotations", type=Path, required=True)
     mapping.add_argument("--output", type=Path, required=True)
@@ -481,12 +928,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     selection.add_argument("--data-root", type=Path, required=True)
     selection.add_argument("--label-mapping", type=Path, required=True)
     selection.add_argument("--output-dir", type=Path, default=Path("artifacts"))
-    selection.add_argument("--splits", nargs="+", choices=("train", "val"), default=("train", "val"))
+    selection.add_argument(
+        "--splits", nargs="+", choices=("train", "val"), default=("train", "val")
+    )
     selection.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
     selection.add_argument("--source-pose-fps", type=float, default=30.0)
+    selection.add_argument("--min-count", type=int, default=10)
     selection.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
     selection.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
+    selection.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
+    selection.add_argument("--part-threshold", action="append", default=[])
     selection.set_defaults(handler=_select_takes_command)
+
+    final_mapping = subparsers.add_parser(
+        "final-mapping", help="build the final train vocabulary after exact RGB+pose preflight"
+    )
+    final_mapping.add_argument("--data-root", type=Path, required=True)
+    final_mapping.add_argument("--takes", type=Path, required=True)
+    final_mapping.add_argument("--candidate-label-mapping", type=Path, required=True)
+    final_mapping.add_argument("--train-annotations", type=Path, required=True)
+    final_mapping.add_argument("--train-body-pose-dir", type=Path, required=True)
+    final_mapping.add_argument("--train-camera-pose-dir", type=Path, required=True)
+    final_mapping.add_argument("--output", type=Path, required=True)
+    final_mapping.add_argument("--min-count", type=int, default=10)
+    final_mapping.add_argument("--source-pose-fps", type=float, default=30.0)
+    final_mapping.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
+    final_mapping.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
+    final_mapping.add_argument(
+        "--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy"
+    )
+    final_mapping.add_argument("--part-threshold", action="append", default=[])
+    final_mapping.set_defaults(handler=_final_mapping_command)
 
     targets = subparsers.add_parser(
         "interaction-targets", help="generate confidence-weighted offline object targets"
@@ -494,6 +966,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets.add_argument("--data-root", type=Path, required=True)
     targets.add_argument("--takes", type=Path, required=True)
     targets.add_argument("--annotations", type=Path, required=True)
+    targets.add_argument("--body-pose-dir", type=Path, required=True)
+    targets.add_argument("--camera-pose-dir", type=Path, required=True)
     targets.add_argument("--label-mapping", type=Path, required=True)
     targets.add_argument("--object-prompts", type=Path, required=True)
     targets.add_argument("--output", type=Path, required=True)
@@ -502,6 +976,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets.add_argument("--revision", default=DETECTOR_REVISION)
     targets.add_argument("--device", default="auto")
     targets.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
+    targets.add_argument("--source-pose-fps", type=float, default=30.0)
+    targets.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
+    targets.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
+    targets.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
+    targets.add_argument("--part-threshold", action="append", default=[])
     targets.add_argument("--box-threshold", type=float, default=0.15)
     targets.add_argument("--text-threshold", type=float, default=0.2)
     targets.add_argument("--min-confidence", type=float, default=0.35)

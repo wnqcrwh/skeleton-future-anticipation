@@ -9,16 +9,31 @@ from torch.utils.data import DataLoader
 
 from skeleton_future_anticipation import TakeStreams
 from skeleton_future_anticipation.training import (
+    EpochWeightedAnnotationSampler,
     _build_samples,
     _class_counts,
     _save_checkpoint,
     _sqrt_inverse_frequency_weights,
     _validate_resume_arguments,
     _validate_train_class_coverage,
+    deterministic_seed,
     move_batch_to_device,
     run_epoch,
     select_device,
 )
+
+
+def test_annotation_sampler_is_epoch_and_rank_deterministic() -> None:
+    weights = torch.tensor([0.5, 0.5, 1.0], dtype=torch.float64)
+    first = EpochWeightedAnnotationSampler(weights, 20, 7, 0, 2)
+    same = EpochWeightedAnnotationSampler(weights, 20, 7, 0, 2)
+    other_rank = EpochWeightedAnnotationSampler(weights, 20, 7, 1, 2)
+    assert list(first) == list(same)
+    assert list(first) != list(other_rank)
+    first.set_epoch(1)
+    assert list(first) != list(same)
+    assert len(first) == 20
+    assert deterministic_seed(7, 1, 0, "sampler") != deterministic_seed(7, 1, 0, "model_rng")
 
 
 class TinyExperimentModel(nn.Module):
@@ -197,9 +212,7 @@ def test_sample_limit_is_applied_after_pose_preflight(tmp_path: Path) -> None:
         "right-ankle",
     )
     valid_joint = {
-        "annotation2D": {
-            "cam02": {name: {"x": 8.0, "y": 8.0} for name in joint_names}
-        },
+        "annotation2D": {"cam02": {name: {"x": 8.0, "y": 8.0} for name in joint_names}},
         "annotation3D": {},
     }
     (body_dir / "bad.json").write_text("{}", encoding="utf-8")
@@ -208,14 +221,10 @@ def test_sample_limit_is_applied_after_pose_preflight(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     camera_payload = {
-        "cam02": {
-            "camera_intrinsics": [[1.0, 0.0, 8.0], [0.0, 1.0, 8.0], [0.0, 0.0, 1.0]]
-        }
+        "cam02": {"camera_intrinsics": [[1.0, 0.0, 8.0], [0.0, 1.0, 8.0], [0.0, 0.0, 1.0]]}
     }
     for take_uid in ("bad", "good"):
-        (camera_dir / f"{take_uid}.json").write_text(
-            json.dumps(camera_payload), encoding="utf-8"
-        )
+        (camera_dir / f"{take_uid}.json").write_text(json.dumps(camera_payload), encoding="utf-8")
         (tmp_path / f"{take_uid}-exo.mp4").touch()
         (tmp_path / f"{take_uid}-ego.mp4").touch()
     streams = {

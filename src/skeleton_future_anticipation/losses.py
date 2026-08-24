@@ -389,6 +389,10 @@ class SkeletonFutureLoss(nn.Module):
         onset_min_duration: float = 0.1,
         max_joint_gap_seconds: float = 0.1,
         max_root_gap_seconds: float = 0.2,
+        hand_select_weight: float = 0.1,
+        hand_wrist_weight: float = 0.2,
+        hand_semantic_weight: float = 0.2,
+        hand_teacher_temperature: float = 0.2,
         parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
@@ -406,12 +410,17 @@ class SkeletonFutureLoss(nn.Module):
             order_weight,
             hierarchy_weight,
             smoothness_weight,
+            hand_select_weight,
+            hand_wrist_weight,
+            hand_semantic_weight,
         )
         if not all(math.isfinite(weight) and weight >= 0 for weight in loss_weights):
             raise ValueError("loss weights must be finite and non-negative")
         semantic_temperatures = (semantic_temperature, semantic_teacher_temperature)
         if not all(math.isfinite(value) and value > 0 for value in semantic_temperatures):
             raise ValueError("semantic temperatures must be positive")
+        if not math.isfinite(hand_teacher_temperature) or hand_teacher_temperature <= 0:
+            raise ValueError("hand_teacher_temperature must be positive")
         entropy_fractions = (
             minimum_temporal_entropy_fraction,
             minimum_scale_entropy_fraction,
@@ -463,6 +472,10 @@ class SkeletonFutureLoss(nn.Module):
         self.onset_min_duration = onset_min_duration
         self.max_joint_gap_seconds = max_joint_gap_seconds
         self.max_root_gap_seconds = max_root_gap_seconds
+        self.hand_select_weight = hand_select_weight
+        self.hand_wrist_weight = hand_wrist_weight
+        self.hand_semantic_weight = hand_semantic_weight
+        self.hand_teacher_temperature = hand_teacher_temperature
         selected_parts = parts or coco17_parts()
         self.register_buffer(
             "membership",
@@ -491,6 +504,40 @@ class SkeletonFutureLoss(nn.Module):
         interaction_object_valid: torch.Tensor | None = None,
         interaction_object_confidence: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        if outputs["logits"].ndim == 3:
+            batch, horizons = outputs["logits"].shape[:2]
+            if horizons != 4 or targets.shape != (batch,):
+                raise ValueError("annotation loss requires logits [B,4,C] and targets [B]")
+            flat_outputs = {
+                name: value.flatten(0, 1)
+                if isinstance(value, torch.Tensor)
+                and value.ndim >= 2
+                and value.shape[:2] == (batch, horizons)
+                else value
+                for name, value in outputs.items()
+            }
+
+            def flatten_teacher(value: torch.Tensor | None) -> torch.Tensor | None:
+                if value is None:
+                    return None
+                if value.ndim >= 2 and value.shape[:2] == (batch, horizons):
+                    return value.flatten(0, 1)
+                return value
+
+            return self.forward(
+                flat_outputs,
+                targets[:, None].expand(-1, horizons).reshape(-1),
+                future_pose3d=flatten_teacher(future_pose3d),
+                future_pose3d_valid=flatten_teacher(future_pose3d_valid),
+                future_pose3d_boundary_index=flatten_teacher(future_pose3d_boundary_index),
+                future_pose3d_search_start_index=flatten_teacher(future_pose3d_search_start_index),
+                future_pose2d=flatten_teacher(future_pose2d),
+                future_pose2d_valid=flatten_teacher(future_pose2d_valid),
+                future_pose2d_search_start_index=flatten_teacher(future_pose2d_search_start_index),
+                interaction_object_mask=flatten_teacher(interaction_object_mask),
+                interaction_object_valid=flatten_teacher(interaction_object_valid),
+                interaction_object_confidence=flatten_teacher(interaction_object_confidence),
+            )
         semantic = F.cross_entropy(outputs["logits"] / self.semantic_temperature, targets)
         skeleton = F.cross_entropy(outputs["skeleton_logits"] / self.semantic_temperature, targets)
         future_branch = outputs["logits"].sum() * 0
@@ -621,6 +668,11 @@ class SkeletonFutureLoss(nn.Module):
         grounding_mass = grounding
         grounding_mode = grounding
         grounding_valid_count = grounding.detach()
+        grounding_valid_frame_fraction = grounding.detach()
+        attention_mass_inside_object = grounding.detach()
+        router_peak_inside_object_fraction = grounding.detach()
+        crop_object_hit_rate = grounding.detach()
+        router_center_to_object_center_distance = grounding.detach()
         if self.grounding_weight:
             if interaction_object_mask is None:
                 raise ValueError(
@@ -691,6 +743,7 @@ class SkeletonFutureLoss(nn.Module):
             if (object_valid & ~positive.any(dim=-1)).any():
                 raise ValueError("every valid routed frame needs an interaction-object patch")
             grounding_valid_count = object_valid.sum().to(object_logits.dtype).detach()
+            grounding_valid_frame_fraction = object_valid.float().mean().detach()
             if object_valid.any():
                 valid_logits = object_logits[object_valid]
                 valid_mask = object_mask[object_valid]
@@ -714,7 +767,45 @@ class SkeletonFutureLoss(nn.Module):
                 grounding_mode = (grounding_mode_per_frame * valid_confidence).sum()
                 grounding_mode = grounding_mode / object_valid.sum()
                 grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
+                attention = object_logits.softmax(dim=-1)[object_valid]
+                attention_mass_inside_object = (
+                    (attention * valid_positive.to(attention.dtype)).sum(dim=-1).mean().detach()
+                )
+                peaks = attention.argmax(dim=-1)
+                router_peak_inside_object_fraction = (
+                    valid_positive.gather(1, peaks[:, None]).float().mean().detach()
+                )
+                height, width = object_grid_size.tolist()
+                centers = outputs["object_centers"][object_valid]
+                center_x = ((centers[:, 0] + 1) * width / 2).floor().long().clamp(0, width - 1)
+                center_y = ((centers[:, 1] + 1) * height / 2).floor().long().clamp(0, height - 1)
+                center_ids = center_y * width + center_x
+                crop_object_hit_rate = (
+                    valid_positive.gather(1, center_ids[:, None]).float().mean().detach()
+                )
+                ys = torch.linspace(
+                    -1 + 1 / height,
+                    1 - 1 / height,
+                    height,
+                    device=object_logits.device,
+                    dtype=object_logits.dtype,
+                )
+                xs = torch.linspace(
+                    -1 + 1 / width,
+                    1 - 1 / width,
+                    width,
+                    device=object_logits.device,
+                    dtype=object_logits.dtype,
+                )
+                grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+                coordinates = torch.stack((grid_x, grid_y), dim=-1).flatten(0, 1)
+                target_mass = valid_mask / valid_mask.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                target_centers = target_mass @ coordinates
+                router_center_to_object_center_distance = (
+                    (centers - target_centers).norm(dim=-1).mean().detach()
+                )
         trajectory = outputs["future_pose2d"].sum() * 0
+        target_pose2d = target_pose2d_valid = None
         if future_pose2d is not None:
             if future_pose2d_search_start_index is None:
                 raise ValueError("future_pose2d_search_start_index is required with future_pose2d")
@@ -734,6 +825,90 @@ class SkeletonFutureLoss(nn.Module):
             ).sum(dim=-1)
             trajectory = (trajectory_error * target_pose2d_valid).sum()
             trajectory = trajectory / target_pose2d_valid.sum().clamp_min(1)
+
+        hand_select = outputs["logits"].sum() * 0
+        hand_wrist = hand_select
+        hand_semantic = hand_select
+        coarse_wrist_error = hand_select.detach()
+        refined_wrist_error = hand_select.detach()
+        wrist_refinement_gain = hand_select.detach()
+        if "hand_selection_logits" in outputs:
+            if future_pose2d is not None and future_pose2d_valid is not None:
+                wrist_ids = (9, 10)
+                motions = []
+                motion_valid = []
+                time_ids = torch.arange(future_pose2d.shape[1] - 1, device=future_pose2d.device)[
+                    None
+                ]
+                search_start = future_pose2d_search_start_index.to(future_pose2d.device)[:, None]
+                for wrist in wrist_ids:
+                    pair_valid = (
+                        future_pose2d_valid[:, 1:, wrist]
+                        & future_pose2d_valid[:, :-1, wrist]
+                        & (time_ids + 1 >= search_start)
+                    )
+                    displacement = (
+                        future_pose2d[:, 1:, wrist] - future_pose2d[:, :-1, wrist]
+                    ).norm(dim=-1)
+                    motions.append((displacement * pair_valid).sum(dim=-1))
+                    motion_valid.append(pair_valid.any(dim=-1))
+                motion = torch.stack(motions, dim=-1).to(outputs["logits"].device)
+                teacher_valid = torch.stack(motion_valid, dim=-1).to(outputs["logits"].device)
+                sample_teacher_valid = teacher_valid.any(dim=-1)
+                teacher_logits = (motion / self.hand_teacher_temperature).masked_fill(
+                    ~teacher_valid, -torch.inf
+                )
+                teacher_logits = torch.where(
+                    sample_teacher_valid[:, None], teacher_logits, torch.zeros_like(teacher_logits)
+                )
+                hand_teacher = teacher_logits.softmax(dim=-1)
+                select_per_sample = F.kl_div(
+                    F.log_softmax(outputs["hand_selection_logits"], dim=-1),
+                    hand_teacher,
+                    reduction="none",
+                ).sum(dim=-1)
+                hand_select = (select_per_sample * sample_teacher_valid).sum()
+                hand_select = hand_select / sample_teacher_valid.sum().clamp_min(1)
+
+                if target_pose2d is not None and target_pose2d_valid is not None:
+                    teacher_hand = hand_teacher.argmax(dim=-1)
+                    wrist_targets = torch.stack(
+                        (target_pose2d[:, :, 9], target_pose2d[:, :, 10]), dim=1
+                    )
+                    wrist_valid = torch.stack(
+                        (target_pose2d_valid[:, :, 9], target_pose2d_valid[:, :, 10]), dim=1
+                    )
+                    gather_index = teacher_hand[:, None, None, None].expand(
+                        -1, 1, wrist_targets.shape[2], 2
+                    )
+                    selected_target = wrist_targets.gather(1, gather_index)[:, 0]
+                    selected_valid = wrist_valid.gather(
+                        1, teacher_hand[:, None, None].expand(-1, 1, wrist_valid.shape[2])
+                    )[:, 0]
+                    selected_valid &= sample_teacher_valid[:, None]
+                    selected_valid &= outputs["hand_route_valid"][:, None]
+                    refined_error = F.smooth_l1_loss(
+                        outputs["refined_active_wrist_path"], selected_target, reduction="none"
+                    ).sum(dim=-1)
+                    coarse_error = (outputs["coarse_selected_wrist_path"] - selected_target).norm(
+                        dim=-1
+                    )
+                    refined_distance = (
+                        outputs["refined_active_wrist_path"] - selected_target
+                    ).norm(dim=-1)
+                    denominator = selected_valid.sum().clamp_min(1)
+                    hand_wrist = (refined_error * selected_valid).sum() / denominator
+                    coarse_wrist_error = (coarse_error * selected_valid).sum() / denominator
+                    refined_wrist_error = (refined_distance * selected_valid).sum() / denominator
+                    wrist_refinement_gain = coarse_wrist_error - refined_wrist_error
+            route_valid = outputs["hand_route_valid"].to(dtype=torch.bool)
+            semantic_per_sample = F.cross_entropy(
+                outputs["hand_semantic_logits"] / self.semantic_temperature,
+                targets,
+                reduction="none",
+            )
+            hand_semantic = (semantic_per_sample * route_valid).sum()
+            hand_semantic = hand_semantic / route_valid.sum().clamp_min(1)
         view = outputs["predicted_view"].sum() * 0
         if "teacher_view" in outputs:
             view_per_sample = 1 - F.cosine_similarity(
@@ -846,6 +1021,9 @@ class SkeletonFutureLoss(nn.Module):
             + self.order_weight * order
             + self.hierarchy_weight * hierarchy
             + self.smoothness_weight * smoothness
+            + self.hand_select_weight * hand_select
+            + self.hand_wrist_weight * hand_wrist
+            + self.hand_semantic_weight * hand_semantic
         )
         return {
             "loss": total,
@@ -861,10 +1039,24 @@ class SkeletonFutureLoss(nn.Module):
             "grounding_mass": grounding_mass,
             "grounding_mode": grounding_mode,
             "grounding_valid_count": grounding_valid_count,
+            "grounding_valid_frame_fraction": grounding_valid_frame_fraction,
+            "attention_mass_inside_object": attention_mass_inside_object,
+            "router_peak_inside_object_fraction": router_peak_inside_object_fraction,
+            "crop_object_hit_rate": crop_object_hit_rate,
+            "router_center_to_object_center_distance": router_center_to_object_center_distance,
             "trajectory": trajectory,
             "view": view,
             "transition": transition,
             "order": order,
             "hierarchy": hierarchy,
             "smoothness": smoothness,
+            "hand_select": hand_select,
+            "hand_wrist": hand_wrist,
+            "hand_semantic": hand_semantic,
+            "weighted_hand_select": self.hand_select_weight * hand_select,
+            "weighted_hand_wrist": self.hand_wrist_weight * hand_wrist,
+            "weighted_hand_semantic": self.hand_semantic_weight * hand_semantic,
+            "coarse_wrist_error": coarse_wrist_error,
+            "refined_wrist_error": refined_wrist_error,
+            "wrist_refinement_gain": wrist_refinement_gain,
         }

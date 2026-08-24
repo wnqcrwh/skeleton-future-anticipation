@@ -410,19 +410,20 @@ tensors on the output device, so no CUDA-only code path is required.
 
 ### 2. Prepare semantic prototypes
 
-Build the experiment vocabulary from the public training annotations, then generate one fixed
-semantic target per observed class:
+Complete the two-stage candidate/pose/RGB protocol in section 8, then generate one fixed semantic
+target per final usable class:
 
 ```bash
-python prepare.py label-mapping \
-  --train-annotations /path/to/annotations/keystep_train.json \
-  --output artifacts/observed_label_mapping.csv \
-  --min-count 10
-
 python prepare.py prototypes \
-  --label-mapping artifacts/observed_label_mapping.csv \
+  --label-mapping artifacts/final_label_mapping.csv \
   --output artifacts/action_text_prototypes.pt \
   --device cuda
+
+python prepare.py prototype-audit \
+  --label-mapping artifacts/final_label_mapping.csv \
+  --prototypes artifacts/action_text_prototypes.pt \
+  --train-annotations /path/to/annotations/keystep_train.json \
+  --output artifacts/prototype_collision_audit.json
 ```
 
 The command uses the pinned `sentence-transformers/all-mpnet-base-v2` revision and prompt template
@@ -430,10 +431,10 @@ The command uses the pinned `sentence-transformers/all-mpnet-base-v2` revision a
 dimension beside the tensor, plus the SHA-256 of the label mapping. Training rejects legacy raw
 tensors, incomplete metadata, or a prototype generated from a different mapping.
 
-The mapping is derived from training data only, ordered by `step_unique_id`, and records the source
-annotation hash and threshold. With the current public V2 annotations, the default minimum of ten
-training instances gives 289 classes and retains 14,689 training segments. Validation-only and
-rarer labels are filtered. Report any threshold change as a vocabulary ablation.
+The final mapping is derived from train-only annotations that pass all four causal RGB+pose
+horizons, ordered by `step_unique_id`, and records source hashes and thresholds. Its class count is
+data-dependent; no fixed vocabulary size is preserved. Validation-only and unusable labels are
+filtered. Run the collision audit before considering a scenario-conditioned prototype bank.
 
 ### 3. Construct the model
 
@@ -485,7 +486,9 @@ python prepare.py interaction-targets \
   --data-root /path/to/ego_exo4d \
   --takes /path/to/ego_exo4d/takes.json \
   --annotations /path/to/keystep_segment_train.json \
-  --label-mapping /path/to/keystep_benchmark/label_mapping.csv \
+  --body-pose-dir /path/to/ego_pose/train/body/annotation \
+  --camera-pose-dir /path/to/ego_pose/train/camera_pose \
+  --label-mapping artifacts/final_label_mapping.csv \
   --object-prompts artifacts/object_prompts.json \
   --output artifacts/train_interaction_targets.pt \
   --preview-dir artifacts/interaction_preview \
@@ -505,7 +508,8 @@ teacher contributes less gradient than the same geometry at `0.9`. Inspect previ
 scaling up. SAM2 is intentionally absent because coarse audited boxes are enough for this patch
 target. Grounding DINO is used only during preparation, not training or inference.
 
-The artifact records detector thresholds/revisions, perturbations, prompt, mapping, annotation and
+`--max-samples` counts complete annotations (four targets each), never individual horizons. The
+artifact records detector thresholds/revisions, perturbations, prompt, mapping, annotation and
 `takes.json` hashes, timing, grid contract, and horizons. `--resume` refuses to append when any
 setting or source file differs. Old flat-mask or unversioned artifacts are incompatible and must be
 regenerated. A partial artifact is allowed: missing samples receive an all-invalid grounding target
@@ -536,23 +540,23 @@ dataset = EgoExo4DAnticipationDataset(
     teacher_fps=10,
     scout_frames=4,
 )
-loader = DataLoader(dataset, batch_size=2, shuffle=True, num_workers=4)
+loader = DataLoader(dataset, batch_size=2, num_workers=4)
 ```
 
 The essential shapes are:
 
 | Tensor | Shape | Used at inference? |
 |---|---|---|
-| past exo RGB | `[B, T_video, 3, H, W]` | yes |
-| tracked past 2D pose | `[B, T_pose>=60, 17, 3]` | yes |
-| prediction horizon | `[B]` | yes |
+| annotation key | `B` strings | metadata |
+| past exo RGB | `[B, 4, T_video, 3, H, W]` | yes |
+| tracked past 2D pose | `[B, 4, T_pose>=60, 17, 3]` | yes |
+| prediction horizons | `[B, 4]`, fixed `.5/1/2/4` | yes |
 | contiguous experiment label | `[B]` | training/evaluation |
-| future 2D pose and validity | `[B, T_teacher, 17, 2]`, `[B, T_teacher, 17]` | training only |
-| future 3D pose and validity | `[B, T_teacher, 17, 3]`, `[B, T_teacher, 17]` | training only |
-| future ego RGB and validity | `[B, T_future, 3, H, W]`, `[B, T_future]` | training only |
-| interaction-object mask | `[B, scout_frames, grid_h, grid_w]` | training only |
-| interaction visibility | `[B, scout_frames]` | training only |
-| interaction confidence | `[B, scout_frames]` | training only |
+| future 2D pose and validity | `[B, 4, T_teacher, 17, 2]`, `[B, 4, T_teacher, 17]` | training only |
+| future 3D pose and validity | `[B, 4, T_teacher, 17, 3]`, `[B, 4, T_teacher, 17]` | training only |
+| future ego RGB and validity | `[B, 4, T_future, 3, H, W]`, `[B, 4, T_future]` | training only |
+| interaction-object mask | `[B, 4, scout_frames, grid_h, grid_w]` | training only |
+| interaction visibility/confidence | `[B, 4, scout_frames]` | training only |
 
 RGB must be floating point in `[0, 1]`. Past 2D coordinates use normalized exo-frame coordinates
 in `[-1, 1]`; the third channel is confidence/validity. All past frames in one sample must track the
@@ -617,12 +621,16 @@ python train.py \
   --limit-train-samples 32 \
   --limit-val-samples 32 \
   --epochs 2 \
-  --batch-size 1 \
+  --annotations-per-gpu 1 \
   --train-sampling sqrt-balanced \
+  --grounding-weight 0 \
+  --hand-refinement rgb-forecast \
   --device cuda
 ```
 
-Before applying `--limit-*-samples`, the command rejects windows with missing video files, invalid
+Each Dataset item is one keystep annotation containing the fixed ordered horizons
+`[0.5, 1.0, 2.0, 4.0]`. Before applying `--limit-*-samples`, the command rejects the whole annotation
+if any horizon has missing/undecodable causal exo RGB, invalid
 pose/camera JSON, less than 75% observation-frame pose coverage, or less than 50% joint coverage.
 These defaults prevent a nominally present but nearly empty skeleton from bypassing the paper's
 skeleton-driven branch. They can be changed with `--min-observation-frame-coverage` and
@@ -633,7 +641,7 @@ than merely the first file paths in the manifest.
 Formal training stops before loading the backbones if video/pose preflight leaves any mapped class
 without a usable causal window. Limited smoke runs warn and report their partial class coverage
 instead. Training uses square-root inverse-frequency sampling by default: a class with four times
-as many usable windows is sampled twice as often, rather than four times as often. Use
+as many usable annotations is sampled twice as often, rather than four times as often. Use
 `--train-sampling natural` only for the recorded natural-frequency ablation.
 
 The command uses AdamW with separate main/X3D learning rates, cosine scheduling, gradient clipping,
@@ -647,6 +655,11 @@ To train with audited object targets, also add:
 --train-interaction-targets artifacts/train_interaction_targets.pt \
 --grounding-weight 0.2
 ```
+
+Distributed training uses annotation-level independent replacement sampling with fixed per-rank
+steps. Launch it with `torchrun --standalone --nproc_per_node=4 train.py ...`; model initialization
+uses the same seed on every rank, sampler/model RNG domains are separate, validation is strided
+without duplicate padding, metrics are reduced from global counts, and only rank 0 writes files.
 
 ### 8. Download only the required Ego-Exo4D subset
 
@@ -663,28 +676,39 @@ RUN_DOWNLOAD=1 MODE=metadata \
 
 python prepare.py label-mapping \
   --train-annotations /path/to/ego_exo4d/annotations/keystep_train.json \
-  --output artifacts/observed_label_mapping.csv \
+  --output artifacts/candidate_label_mapping.csv \
   --min-count 10
 
 python prepare.py select-takes \
   --data-root /path/to/ego_exo4d \
-  --label-mapping artifacts/observed_label_mapping.csv \
+  --label-mapping artifacts/candidate_label_mapping.csv \
   --output-dir artifacts
 
 RUN_DOWNLOAD=1 MODE=subset \
-  TAKE_UIDS="$(tr '\n' ' ' < artifacts/train_take_uids.txt)" \
+  TAKE_UIDS="$(tr '\n' ' ' < artifacts/candidate_take_uids.txt)" \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
 
 RUN_DOWNLOAD=1 MODE=subset \
-  TAKE_UIDS="$(tr '\n' ' ' < artifacts/val_take_uids.txt)" \
+  TAKE_UIDS="$(tr '\n' ' ' < artifacts/val_candidate_take_uids.txt)" \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
+
+python prepare.py final-mapping \
+  --data-root /path/to/ego_exo4d \
+  --takes /path/to/ego_exo4d/takes.json \
+  --candidate-label-mapping artifacts/candidate_label_mapping.csv \
+  --train-annotations /path/to/ego_exo4d/annotations/keystep_train.json \
+  --train-body-pose-dir /path/to/ego_pose/train/body/annotation \
+  --train-camera-pose-dir /path/to/ego_pose/train/camera_pose \
+  --output artifacts/final_label_mapping.csv
 ```
 
 `select-takes` needs only `takes.json`, keystep annotations, body-pose JSON, and camera-pose JSON;
-it runs before video download. It writes sorted train/validation UID files plus
-`take_selection.json`, which records hashes, thresholds, candidate counts, and selected counts.
+it runs before video download. It writes `candidate_take_uids.txt`, pose quality audit/summary files,
+and pose-qualified class statistics. `final-mapping` then decodes every exact causal RGB timestamp
+for all four horizons and creates the only mapping accepted by training. Validation is filtered by
+that train-only mapping and cannot add or remove classes.
 The defaults require 75% observation-frame coverage and 50% joint coverage, exactly matching the
 training preflight. Do not download the full multi-terabyte release for initial development. See
 [`experiments/ego_exo4d_probe/README.md`](experiments/ego_exo4d_probe/README.md) for the metadata and

@@ -190,6 +190,14 @@ class X3DFeatureEncoder(nn.Module):
         return self.output_projection(features)
 
 
+def freeze_batchnorm_running_stats(module: nn.Module) -> None:
+    """Freeze only BatchNorm running statistics; affine parameters remain trainable."""
+
+    for child in module.modules():
+        if isinstance(child, nn.modules.batchnorm._BatchNorm):
+            child.eval()
+
+
 class SkeletonTransitionEncoder(nn.Module):
     """Encode causal past 2D part motion without inventing onset labels."""
 
@@ -938,6 +946,110 @@ class TubeCropper(nn.Module):
         return crops.permute(0, 2, 1, 3, 4).contiguous()
 
 
+class HandSelector(nn.Module):
+    """Choose one active hand using only student-predicted future state."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.LayerNorm(2 * dim + 8),
+            nn.Linear(2 * dim + 8, dim),
+            nn.GELU(),
+            nn.Linear(dim, 2),
+        )
+
+    def forward(
+        self,
+        intention: torch.Tensor,
+        horizon_embedding: torch.Tensor,
+        activity: torch.Tensor,
+        phase: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        if activity.shape != phase.shape or activity.shape[-1] != 4:
+            raise ValueError("hand selector activity and phase must have shape [B,4]")
+        logits = self.network(torch.cat((intention, horizon_embedding, activity, phase), dim=-1))
+        probabilities = logits.softmax(dim=-1)
+        hard = F.one_hot(probabilities.argmax(dim=-1), 2).to(probabilities.dtype)
+        straight_through = probabilities + (hard - probabilities).detach()
+        return {
+            "hand_selection_logits": logits,
+            "hand_selection_probs": probabilities,
+            "hand_selection_st": straight_through,
+        }
+
+
+class HandForecastHead(nn.Module):
+    def __init__(self, config: SkeletonFutureConfig) -> None:
+        super().__init__()
+        dim = config.skeleton_dim
+        self.coarse_projection = nn.Linear(2 * config.future_transition_steps, dim)
+        self.input_projection = nn.Sequential(
+            nn.LayerNorm(2 * config.video_dim + 3 * dim),
+            nn.Linear(2 * config.video_dim + 3 * dim, dim),
+            nn.GELU(),
+        )
+        self.feature_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU())
+        self.residual_head = nn.Linear(dim, 2 * config.future_transition_steps)
+        nn.init.zeros_(self.residual_head.weight)
+        nn.init.zeros_(self.residual_head.bias)
+        self.num_steps = config.future_transition_steps
+
+    def forward(
+        self,
+        hand_features: torch.Tensor,
+        object_features: torch.Tensor,
+        intention: torch.Tensor,
+        horizon_embedding: torch.Tensor,
+        coarse_wrist: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        coarse = self.coarse_projection(coarse_wrist.flatten(1))
+        hidden = self.input_projection(
+            torch.cat(
+                (hand_features, object_features, intention, horizon_embedding, coarse), dim=-1
+            )
+        )
+        feature = self.feature_head(hidden)
+        residual = self.residual_head(feature).reshape(-1, self.num_steps, 2)
+        return feature, residual
+
+
+class HandObjectInteractionRefiner(nn.Module):
+    def __init__(self, config: SkeletonFutureConfig) -> None:
+        super().__init__()
+        dim = config.skeleton_dim
+        self.object_projection = nn.Linear(config.video_dim, dim)
+        self.body_projection = nn.Linear(config.video_dim, dim)
+        self.motion_projection = nn.Linear(2 * config.future_transition_steps, dim)
+        self.attention = nn.MultiheadAttention(dim, config.num_heads, batch_first=True)
+        self.output = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, config.mlp_ratio * dim),
+            nn.GELU(),
+            nn.Linear(config.mlp_ratio * dim, dim),
+        )
+
+    def forward(
+        self,
+        hand_future_feature: torch.Tensor,
+        object_feature: torch.Tensor,
+        body_feature: torch.Tensor,
+        refined_wrist: torch.Tensor,
+    ) -> torch.Tensor:
+        key_value = torch.stack(
+            (
+                self.object_projection(object_feature),
+                self.body_projection(body_feature),
+                self.motion_projection(refined_wrist.flatten(1)),
+            ),
+            dim=1,
+        )
+        attended, _ = self.attention(
+            hand_future_feature[:, None], key_value, key_value, need_weights=False
+        )
+        hidden = hand_future_feature + attended[:, 0]
+        return hidden + self.output(hidden)
+
+
 class SkeletonFutureAnticipator(nn.Module):
     """Past 2D skeleton and exo RGB student with training-only future teachers.
 
@@ -1003,6 +1115,29 @@ class SkeletonFutureAnticipator(nn.Module):
             nn.LayerNorm(2 * self.config.video_dim),
             nn.Linear(2 * self.config.video_dim, self.config.semantic_dim),
         )
+        if self.config.hand_refinement == "rgb-forecast":
+            part_indices = {
+                part.name: index for index, part in enumerate(self.skeleton_encoder.parts)
+            }
+            required_hand_parts = ("left_wrist", "right_wrist", "left_elbow", "right_elbow")
+            if any(name not in part_indices for name in required_hand_parts):
+                raise ValueError("hand refinement requires left/right wrist and elbow parts")
+            self.hand_part_indices = tuple(part_indices[name] for name in required_hand_parts)
+            self.hand_selector = HandSelector(self.config.skeleton_dim)
+            self.hand_cropper = TubeCropper(self.config.crop_size, self.config.hand_crop_fraction)
+            self.hand_forecast = HandForecastHead(self.config)
+            self.hoi_refiner = HandObjectInteractionRefiner(self.config)
+            self.hoi_projection = nn.Linear(self.config.skeleton_dim, self.config.skeleton_dim)
+            self.hand_gate = nn.Sequential(
+                nn.LayerNorm(2 * self.config.skeleton_dim),
+                nn.Linear(2 * self.config.skeleton_dim, self.config.skeleton_dim),
+                nn.GELU(),
+                nn.Linear(self.config.skeleton_dim, 1),
+            )
+            self.hand_semantic_projector = nn.Sequential(
+                nn.LayerNorm(self.config.skeleton_dim),
+                nn.Linear(self.config.skeleton_dim, self.config.semantic_dim),
+            )
         if self.config.freeze_scene_encoder:
             self.scene_encoder.requires_grad_(False)
             self.scene_encoder.eval()
@@ -1011,6 +1146,8 @@ class SkeletonFutureAnticipator(nn.Module):
         super().train(mode)
         if self.config.freeze_scene_encoder:
             self.scene_encoder.eval()
+        if mode:
+            freeze_batchnorm_running_stats(self.local_video_encoder)
         return self
 
     def _validate_class_text_embeddings(self, embeddings: torch.Tensor) -> None:
@@ -1028,6 +1165,57 @@ class SkeletonFutureAnticipator(nn.Module):
                 return self.scene_encoder(video)
         return self.scene_encoder(video)
 
+    def _selected_hand_route(
+        self, tracked_pose: torch.Tensor, selection: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pose = tracked_pose[:, -self.config.observation_frames :]
+        valid = (
+            torch.isfinite(pose[..., :2]).all(dim=-1)
+            & torch.isfinite(pose[..., 2])
+            & (pose[..., 2] >= self.config.min_pose_confidence)
+        )
+        routes = []
+        scales = []
+        route_valid = []
+        for wrist, elbow in ((9, 7), (10, 8)):
+            wrist_valid = valid[..., wrist]
+            elbow_valid = valid[..., elbow]
+            support = wrist_valid | elbow_valid
+            centers = torch.where(
+                wrist_valid[..., None], pose[..., wrist, :2], pose[..., elbow, :2]
+            )
+            safe_support = support.clone()
+            empty = ~safe_support.any(dim=1)
+            safe_support[empty, 0] = True
+            centers = centers.clone()
+            centers[empty, 0] = 0
+            centers = interpolate_missing(centers, safe_support)
+            bounded = bounded_interpolation_valid(support, self.config.max_root_gap_frames)
+            centers = torch.where(bounded[..., None], centers, torch.zeros_like(centers))
+            forearm_valid = wrist_valid & elbow_valid
+            forearm = (pose[..., wrist, :2] - pose[..., elbow, :2]).norm(dim=-1)
+            scale = torch.where(
+                forearm_valid,
+                2 * forearm,
+                torch.full_like(forearm, self.config.hand_crop_fraction),
+            ).clamp(self.config.hand_min_crop_fraction, self.config.hand_crop_fraction)
+            routes.append(centers)
+            scales.append(scale)
+            route_valid.append(bounded.any(dim=1))
+        route_stack = torch.stack(routes, dim=1)
+        scale_stack = torch.stack(scales, dim=1)
+        centers = torch.einsum("bh,bhtc->btc", selection, route_stack)
+        selected_scales = torch.einsum("bh,bht->bt", selection, scale_stack)
+        selected_index = selection.argmax(dim=-1)
+        selected_valid = torch.stack(route_valid, dim=1).gather(1, selected_index[:, None])[:, 0]
+        centers = torch.where(selected_valid[:, None, None], centers, torch.zeros_like(centers))
+        selected_scales = torch.where(
+            selected_valid[:, None],
+            selected_scales,
+            torch.full_like(selected_scales, self.config.hand_crop_fraction),
+        )
+        return centers, selected_scales, selected_valid
+
     def forward(
         self,
         exo_video: torch.Tensor,
@@ -1036,6 +1224,30 @@ class SkeletonFutureAnticipator(nn.Module):
         future_ego_video: torch.Tensor | None = None,
         future_ego_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
+        if exo_video.ndim == 6:
+            batch, horizons = exo_video.shape[:2]
+            if horizons != 4 or horizon.shape != (batch, 4):
+                raise ValueError("annotation inputs require shapes [B,4,...] and horizon [B,4]")
+            required = torch.tensor(
+                (0.5, 1.0, 2.0, 4.0), device=horizon.device, dtype=horizon.dtype
+            )
+            if not torch.allclose(horizon, required[None].expand_as(horizon), atol=0, rtol=0):
+                raise ValueError("every annotation item must contain fixed ordered horizons")
+            flat_outputs = self.forward(
+                exo_video.flatten(0, 1),
+                tracked_pose.flatten(0, 1),
+                horizon.flatten(),
+                future_ego_video.flatten(0, 1) if future_ego_video is not None else None,
+                future_ego_valid.flatten(0, 1) if future_ego_valid is not None else None,
+            )
+            return {
+                name: value.reshape(batch, horizons, *value.shape[1:])
+                if isinstance(value, torch.Tensor)
+                and value.ndim > 0
+                and value.shape[0] == batch * horizons
+                else value
+                for name, value in flat_outputs.items()
+            }
         if exo_video.ndim != 5 or exo_video.shape[2] != 3:
             raise ValueError("exo_video must have shape [B, T, 3, H, W]")
         if exo_video.shape[1] < self.config.scout_frames:
@@ -1225,12 +1437,30 @@ class SkeletonFutureAnticipator(nn.Module):
 
         body_tube = self.cropper(exo_video, past_body_centers, body_crop_scales)
         object_tube = self.cropper(exo_video, object_route["centers"], object_crop_scales)
-        tubes = torch.stack((body_tube, object_tube), dim=1)
+        hand_outputs: dict[str, torch.Tensor] = {}
+        if self.config.hand_refinement == "rgb-forecast":
+            horizon_feature = self.horizon_embedding(horizon)
+            hand_indices = torch.tensor(self.hand_part_indices, device=exo_video.device)
+            selector = self.hand_selector(
+                skeleton["intention"],
+                horizon_feature,
+                future_transition["part_activity"].index_select(1, hand_indices),
+                future_transition["expected_phase"].index_select(1, hand_indices),
+            )
+            hand_centers, hand_crop_scales, hand_route_valid = self._selected_hand_route(
+                tracked_pose, selector["hand_selection_st"]
+            )
+            hand_tube = self.hand_cropper(exo_video, hand_centers, hand_crop_scales)
+            tubes = torch.stack((body_tube, object_tube, hand_tube), dim=1)
+        else:
+            tubes = torch.stack((body_tube, object_tube), dim=1)
         batch = exo_video.shape[0]
-        tube_features = self.local_video_encoder(tubes.flatten(0, 1)).reshape(batch, 2, -1)
+        tube_features = self.local_video_encoder(tubes.flatten(0, 1)).reshape(
+            batch, tubes.shape[1], -1
+        )
         if tube_features.shape[-1] != self.config.video_dim:
             raise ValueError("local video encoder output does not match config.video_dim")
-        body_features, object_features = tube_features.unbind(dim=1)
+        body_features, object_features = tube_features[:, :2].unbind(dim=1)
         routed_semantic_embedding = F.normalize(
             self.routed_semantic_projector(torch.cat((body_features, object_features), dim=-1)),
             dim=-1,
@@ -1245,11 +1475,51 @@ class SkeletonFutureAnticipator(nn.Module):
             dim=-1,
         )
         fused_features = self.fusion(fused)
-        semantic_embedding = F.normalize(self.semantic_projector(fused_features), dim=-1)
+        base_semantic_embedding = F.normalize(self.semantic_projector(fused_features), dim=-1)
+        semantic_embedding = base_semantic_embedding
+        if self.config.hand_refinement == "rgb-forecast":
+            hand_features = tube_features[:, 2]
+            wrist_paths = torch.stack((future_pose2d[:, :, 9], future_pose2d[:, :, 10]), dim=1)
+            coarse_selected_wrist = torch.einsum(
+                "bh,bhkc->bkc", selector["hand_selection_st"], wrist_paths
+            )
+            hand_future_feature, wrist_residual = self.hand_forecast(
+                hand_features,
+                object_features,
+                skeleton["intention"],
+                horizon_feature,
+                coarse_selected_wrist,
+            )
+            refined_wrist = coarse_selected_wrist + wrist_residual
+            hoi_feature = self.hoi_refiner(
+                hand_future_feature, object_features, body_features, refined_wrist
+            )
+            gate = torch.sigmoid(self.hand_gate(torch.cat((fused_features, hoi_feature), dim=-1)))
+            gate = gate * hand_route_valid[:, None].to(gate.dtype)
+            refined_fused = fused_features + gate * self.hoi_projection(hoi_feature)
+            semantic_embedding = F.normalize(self.semantic_projector(refined_fused), dim=-1)
+            hand_semantic_embedding = F.normalize(self.hand_semantic_projector(hoi_feature), dim=-1)
+            hand_outputs = {
+                **selector,
+                "hand_route_valid": hand_route_valid,
+                "hand_centers": hand_centers,
+                "hand_crop_scales": hand_crop_scales,
+                "coarse_selected_wrist_path": coarse_selected_wrist,
+                "hand_wrist_residual": wrist_residual,
+                "refined_active_wrist_path": refined_wrist,
+                "hand_future_feature": hand_future_feature,
+                "hoi_feature": hoi_feature,
+                "hand_gate": gate,
+                "base_semantic_embedding": base_semantic_embedding,
+                "hand_refined_semantic_embedding": semantic_embedding,
+                "hand_semantic_logits": hand_semantic_embedding
+                @ self.class_text_embeddings.transpose(0, 1),
+            }
         outputs: dict[str, Any] = {
             "class_text_embeddings": self.class_text_embeddings,
             "logits": semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
             "semantic_embedding": semantic_embedding,
+            "base_semantic_embedding": base_semantic_embedding,
             "routed_logits": routed_semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
             "routed_semantic_embedding": routed_semantic_embedding,
             "skeleton_logits": skeleton["skeleton_semantic_embedding"]
@@ -1287,6 +1557,7 @@ class SkeletonFutureAnticipator(nn.Module):
                 scene["grid_size"], device=exo_video.device, dtype=torch.long
             ),
             "tube_features": tube_features,
+            **hand_outputs,
         }
         if future_ego_video is not None:
             teacher = self._scene_features(safe_future_ego_video)

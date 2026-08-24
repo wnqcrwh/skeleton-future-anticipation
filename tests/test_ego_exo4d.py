@@ -8,9 +8,11 @@ from torch.utils.data import DataLoader
 from skeleton_future_anticipation.ego_exo4d import (
     EgoExo4DAnticipationDataset,
     KeystepSegment,
+    SampledPose,
     TakeStreams,
     audit_egopose_coverage,
     build_action_text_prototypes,
+    build_annotation_groups,
     build_anticipation_windows,
     build_observation_timestamps,
     build_sample_manifest,
@@ -27,6 +29,8 @@ from skeleton_future_anticipation.ego_exo4d import (
     load_label_descriptions,
     load_label_mapping,
     load_take_streams,
+    observation_pose_passes,
+    observation_pose_quality,
     stable_text_detections,
     timestamp_to_frame,
 )
@@ -52,6 +56,47 @@ def test_official_keystep_schema_builds_causal_windows() -> None:
     assert all(window.teacher_search_start == window.segment.start_time - 0.5 for window in windows)
     assert all(window.teacher_end <= window.teacher_requested_end for window in windows)
     assert segments[1].target_id == 12
+
+
+def test_annotation_group_requires_all_four_ordered_horizons() -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="test",
+        start_time=10.0,
+        end_time=11.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    complete = build_anticipation_windows(
+        [segment], observation_seconds=4, horizons=(4.0, 0.5, 2.0, 1.0)
+    )
+    groups = build_annotation_groups(complete)
+    assert len(groups) == 1
+    assert [window.horizon for window in groups[0].windows] == [0.5, 1.0, 2.0, 4.0]
+    assert build_annotation_groups(complete[:-1]) == []
+
+
+def test_part_pose_audit_distinguishes_nose_from_root_and_limbs() -> None:
+    values = torch.zeros(4, 17, 3)
+    nose_only = torch.zeros(4, 17, dtype=torch.bool)
+    nose_only[:, 0] = True
+    pose = SampledPose(values, nose_only, (0, 1, 2, 3))
+    quality = observation_pose_quality(pose)
+    assert quality["frame_any_joint_coverage"] == 1
+    assert quality["root_support_coverage"] == 0
+    assert not observation_pose_passes(
+        pose,
+        mode="part-aware",
+        part_thresholds={"root_support_coverage": 0.5},
+    )
+
+    rooted = nose_only.clone()
+    rooted[:, (11, 12)] = True
+    quality = observation_pose_quality(SampledPose(values, rooted, (0, 1, 2, 3)))
+    assert quality["bilateral_hip_coverage"] == 1
+    assert quality["root_support_coverage"] == 1
 
 
 def test_short_action_keeps_requested_axis_and_censors_unavailable_suffix() -> None:
