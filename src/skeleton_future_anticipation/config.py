@@ -30,7 +30,7 @@ def default_slices() -> tuple[TemporalSlice, ...]:
 
 @dataclass(frozen=True)
 class SkeletonFutureConfig:
-    num_classes: int = 278
+    num_classes: int
     num_joints: int = 17
     pose_channels: int = 3
     fps: int = 15

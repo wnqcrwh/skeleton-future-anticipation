@@ -35,7 +35,7 @@ class KeystepSegment:
     @property
     def target_id(self) -> int:
         if self.label_id is None:
-            raise ValueError("label_id is missing; apply the official label_mapping.csv")
+            raise ValueError("label_id is missing; apply the experiment label mapping")
         return self.label_id
 
 
@@ -194,7 +194,7 @@ def build_sample_manifest(
             continue
         if window.segment.label_id is None:
             raise ValueError(
-                "sample has no label_id; pass the official step_unique_id-to-label_id "
+                "sample has no label_id; pass the experiment step_unique_id-to-label_id "
                 "mapping when loading keystep segments"
             )
         body_pose = body_pose_dir / f"{stream.take_uid}.json"
@@ -555,7 +555,7 @@ def audit_egopose_coverage(
 
 
 def load_label_mapping(path: str | Path) -> dict[int, int]:
-    """Read official benchmark step_unique_id -> contiguous label_id mappings."""
+    """Read a step_unique_id -> contiguous experiment label_id mapping."""
 
     mapping: dict[int, int] = {}
     label_ids: set[int] = set()
@@ -575,7 +575,7 @@ def load_label_mapping(path: str | Path) -> dict[int, int]:
 
 
 def load_label_descriptions(path: str | Path) -> dict[int, tuple[str, ...]]:
-    """Group the official action descriptions by benchmark label id."""
+    """Group action descriptions by experiment label id."""
 
     descriptions: dict[int, list[str]] = {}
     with Path(path).open(encoding="utf-8", newline="") as file:
@@ -925,7 +925,7 @@ def build_anticipation_windows(
     onset_search_pre_seconds: float = 0.5,
     teacher_post_seconds: float = 1.0,
 ) -> list[AnticipationWindow]:
-    """Cut past-only exo windows ending h seconds before each official keystep."""
+    """Cut past-only exo windows ending h seconds before each selected keystep."""
 
     numeric_options = (
         observation_seconds,
@@ -1384,7 +1384,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         for sample in samples:
             mapped = label_mapping.get(sample.window.segment.step_unique_id)
             if mapped is None or mapped != sample.label_id:
-                raise ValueError("sample label does not match the official label mapping")
+                raise ValueError("sample label does not match the experiment label mapping")
         self.samples = tuple(samples)
         self.interaction_targets = interaction_targets
         self.observation_frames = observation_frames

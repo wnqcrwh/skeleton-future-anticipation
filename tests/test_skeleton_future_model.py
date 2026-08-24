@@ -185,7 +185,7 @@ def test_official_x3d_s_adapter_removes_classifier_and_applies_input_contract() 
 )
 def test_config_rejects_invalid_model_contracts(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
-        SkeletonFutureConfig(**kwargs)
+        SkeletonFutureConfig(**{"num_classes": 1, **kwargs})
 
 
 @pytest.mark.parametrize(

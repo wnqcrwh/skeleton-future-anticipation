@@ -10,8 +10,11 @@ from torch.utils.data import DataLoader
 from skeleton_future_anticipation import TakeStreams
 from skeleton_future_anticipation.training import (
     _build_samples,
+    _class_counts,
     _save_checkpoint,
+    _sqrt_inverse_frequency_weights,
     _validate_resume_arguments,
+    _validate_train_class_coverage,
     move_batch_to_device,
     run_epoch,
     select_device,
@@ -79,6 +82,27 @@ def test_training_epoch_updates_parameters_and_reports_metrics() -> None:
     assert 0 <= metrics["top5"] <= 1
 
 
+def test_sqrt_balanced_sampling_reduces_frequency_difference() -> None:
+    labels = [0, 0, 0, 0, 1]
+    assert _class_counts(labels, 3).tolist() == [4, 1, 0]
+    assert _sqrt_inverse_frequency_weights(labels, 3).tolist() == [
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        1.0,
+    ]
+
+
+def test_missing_training_classes_fail_formal_runs_but_warn_for_smoke() -> None:
+    mapping = {10: 0, 20: 1, 30: 2}
+    counts = _class_counts([0, 0, 2], len(mapping))
+    with pytest.raises(ValueError, match=r"1 mapped classes.*20"):
+        _validate_train_class_coverage(mapping, counts, smoke_run=False)
+    with pytest.warns(UserWarning, match="covers 2 of 3"):
+        assert _validate_train_class_coverage(mapping, counts, smoke_run=True) == [20]
+
+
 def test_device_batch_helper_leaves_metadata_untouched() -> None:
     batch = {"tensor": torch.ones(1), "sample_key": ["sample"]}
     moved = move_batch_to_device(batch, select_device("cpu"))
@@ -94,6 +118,7 @@ def test_resume_rejects_changed_training_artifacts_but_not_changed_paths() -> No
         "val_interaction_targets_sha256": None,
         "horizons": [0.5, 1.0],
         "teacher_fps": 10.0,
+        "train_sampling": "sqrt-balanced",
         "dinov2_model": "dinov2_vits14",
         "dinov2_source": "github",
         "data_root": "/new-machine/data",
@@ -102,6 +127,9 @@ def test_resume_rejects_changed_training_artifacts_but_not_changed_paths() -> No
     _validate_resume_arguments({"arguments": previous}, contract)
     changed = dict(contract, prototype_sha256="different")
     with pytest.raises(ValueError, match="prototype_sha256"):
+        _validate_resume_arguments({"arguments": previous}, changed)
+    changed = dict(contract, train_sampling="natural")
+    with pytest.raises(ValueError, match="train_sampling"):
         _validate_resume_arguments({"arguments": previous}, changed)
 
 

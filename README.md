@@ -24,7 +24,7 @@ uses a coarse-to-fine sequence:
 4. compare the resulting future-action embedding with text-derived action prototypes.
 
 This is different from a fixed person crop: the physical region can expand, shrink, or move with
-the predicted interaction. It is also different from a learned 278-way classifier: action scores
+the predicted interaction. It is also different from a learned fixed-vocabulary classifier: action scores
 are cosine similarities in a shared semantic space. The intended paper contribution is the joint
 design of multi-timescale skeleton intention, future-path-conditioned object grounding, and
 semantic action anticipation, rather than any one off-the-shelf backbone.
@@ -51,7 +51,7 @@ Implemented and covered by CPU tests:
 - prototype-only final, skeleton-only, and routed-video semantic objectives;
 - future 2D/3D and future-ego privileged teachers, frame-level censoring, and grounding loss;
 - soft multi-positive prototype contrast for the predicted query and every temporal scale;
-- Ego-Exo4D keystep parsing, official 278-class label mapping, causal-window construction, and
+- Ego-Exo4D keystep parsing, observed-training label mapping, causal-window construction, and
   pose adapters;
 - a Dataset/DataLoader contract that joins RGB, tracked pose, future teachers, labels, and masks;
 - fixed, reproducible action-text prototype generation;
@@ -62,8 +62,7 @@ Implemented and covered by CPU tests:
 
 Still required before a real training run:
 
-- the official `label_mapping.csv`, selected videos/pose annotations, and a generated 278-class
-  prototype artifact;
+- selected videos/pose annotations and a generated prototype artifact;
 - if grounding is enabled, curated class-to-object prompts and manually audited object targets for
   the selected takes;
 - the deployment-time person detector, 2D pose estimator, and identity tracker;
@@ -95,8 +94,8 @@ future paths of all body parts + future-view similarity -> spatially constrained
 past exo RGB -> variable-scale body tube + object tube -> shared local video encoder
              -> fuse routed tube, skeleton-intention, and horizon features
              -> normalized future-action semantic embedding
-             -> cosine similarity with 278 precomputed action-text prototypes
-             -> one of 278 official keystep labels (no learned label classifier)
+             -> cosine similarity with N precomputed action-text prototypes
+             -> one of N training-observed keystep labels (no learned label classifier)
 
 Training only
 actual future 3D skeleton -> part-wise first-onset and censoring targets
@@ -106,7 +105,8 @@ interaction-object masks  -> soft-router grounding target
 ```
 
 This is an Ego-Exo4D-derived anticipation protocol, not the official trimmed-clip recognition
-protocol. It reuses the official 278-label vocabulary and train/validation splits while
+protocol. It builds its vocabulary from labels observed in the public training split and uses the
+published train/validation splits while
 constructing half-open causal windows `[s-h-L, s-h)` that end `h` seconds before the target
 keystep. The teacher onset search starts at `s-0.5`, so the minimum-horizon student and teacher
 never consume the same frame. At sampling rate `fps`, the final observation timestamp is
@@ -236,7 +236,7 @@ negative. Low entropy floors prevent extreme temporal-region or scale-attention 
 model = SkeletonFutureAnticipator(
     scene_encoder=scene,
     local_video_encoder=local_video,
-    class_text_embeddings=class_text_embeddings,  # [278, semantic_dim]
+    class_text_embeddings=class_text_embeddings,  # [num_classes, semantic_dim]
 )
 
 outputs = model(
@@ -249,7 +249,7 @@ outputs = model(
 
 losses = criterion(
     outputs,
-    action_labels,  # contiguous official label_id in [0, 277]
+    action_labels,  # contiguous experiment label_id in [0, num_classes)
     future_pose3d=future_pose3d,  # training-only [B, T_teacher, 17, 3]
     future_pose3d_valid=valid3d,  # optional [B, T_teacher, 17]
     future_pose3d_boundary_index=boundary_index,  # action-start frame in teacher
@@ -301,12 +301,11 @@ the most recent configured observation window is used; `exo_video` must cover th
 interval even when RGB is temporally subsampled. Floating inputs are cast to the model parameter
 dtype after range and finiteness validation.
 
-Raw `step_unique_id` values are not class indices. The official benchmark selects 278 frequent
-keysteps using a count cutoff and assigns them contiguous `label_id` values; it does not merge the
-full raw vocabulary into semantic superclasses. The loader rejects duplicate IDs and
-non-contiguous outputs; when the mapping is supplied, raw steps outside the official 278 are
-filtered. Manifest/Dataset construction fails loudly if a retained sample, mapping, prototype row,
-and model class disagree.
+Raw `step_unique_id` values are not class indices. `prepare.py label-mapping` assigns deterministic
+contiguous IDs to every class observed in the training annotations; validation-only classes are
+filtered because the model cannot learn them. The loader rejects duplicate or non-contiguous IDs.
+Manifest/Dataset construction fails loudly if a retained sample, mapping, prototype row, and model
+class disagree.
 
 For a clipped pose-teacher window, use `build_teacher_timeline(window, fps=pose_fps)`. Load or pad
 2D and 3D pose on its returned fixed timestamp axis, combine `timeline.valid` with per-joint
@@ -359,6 +358,11 @@ conda create -n skeleton-future-anticipation python=3.12 pip -y
 conda activate skeleton-future-anticipation
 
 python -m pip install --upgrade pip
+
+# NVIDIA driver/CUDA 12.8 machines (including the tested RTX 3090 machine)
+python -m pip install torch==2.11.0 torchvision==0.26.0 \
+  --index-url https://download.pytorch.org/whl/cu128
+
 python -m pip install -r requirements.txt
 python -m pip install -e . --no-deps
 ```
@@ -368,17 +372,17 @@ and test tools. PyTorchVideo is pinned to the Git commit tested with this Python
 machines do not silently receive different implementations. Installing the project editable with
 `--no-deps` prevents pip from resolving the same dependencies a second time.
 
-For an NVIDIA machine, install the PyTorch and torchvision builds matching that machine's CUDA
-from the [official PyTorch selector](https://pytorch.org/get-started/locally/) before installing
-the requirements. Pip will keep a compatible installed build. CPU is covered by the repository
-tests. CUDA and Apple MPS use ordinary PyTorch device placement with no hard-coded CUDA path, but
-should still receive a smoke test on the target machine. CPU and MPS are suitable for tests and
+PyTorch and torchvision are fixed to the tested `2.11.0` / `0.26.0` pair in both dependency
+files. The explicit command above selects their CUDA 12.8 wheels instead of letting pip install a
+newer CUDA 13 build that the machine's driver cannot load. On CPU or Apple Silicon, omit that
+command and let `requirements.txt` install the platform wheels. CUDA and Apple MPS use ordinary
+PyTorch device placement with no hard-coded CUDA path. CPU and MPS are suitable for tests and
 small forwards; full X3D-S training will be much slower than CUDA.
 
 Verify the exact environment:
 
 ```bash
-python -c "import sys, torch, torchvision, pytorchvideo, av, transformers, ego4d; print(sys.version); print(torch.__version__, torchvision.__version__, pytorchvideo.__version__, av.__version__, transformers.__version__)"
+python -c "import sys, torch, torchvision, pytorchvideo, av, transformers, ego4d; print(sys.version); print(torch.__version__, torchvision.__version__, torch.version.cuda, torch.cuda.is_available(), pytorchvideo.__version__, av.__version__, transformers.__version__)"
 python -m ruff check src tests
 python -m pytest -q
 ```
@@ -406,11 +410,17 @@ tensors on the output device, so no CUDA-only code path is required.
 
 ### 2. Prepare semantic prototypes
 
-Generate the 278 fixed semantic targets once from the official mapping:
+Build the experiment vocabulary from the public training annotations, then generate one fixed
+semantic target per observed class:
 
 ```bash
+python prepare.py label-mapping \
+  --train-annotations /path/to/annotations/keystep_train.json \
+  --output artifacts/observed_label_mapping.csv \
+  --min-count 10
+
 python prepare.py prototypes \
-  --label-mapping /path/to/keystep_benchmark/label_mapping.csv \
+  --label-mapping artifacts/observed_label_mapping.csv \
   --output artifacts/action_text_prototypes.pt \
   --device cuda
 ```
@@ -420,20 +430,10 @@ The command uses the pinned `sentence-transformers/all-mpnet-base-v2` revision a
 dimension beside the tensor, plus the SHA-256 of the label mapping. Training rejects legacy raw
 tensors, incomplete metadata, or a prototype generated from a different mapping.
 
-If the official benchmark mapping is unavailable, a deterministic 278-class development mapping
-can be derived from the raw train/validation annotations:
-
-```bash
-python prepare.py label-mapping \
-  --annotations /path/to/keystep_train.json /path/to/keystep_val.json \
-  --output artifacts/development_label_mapping.csv \
-  --num-classes 278
-```
-
-This selects the most frequent valid `step_unique_id` values, breaking ties by numeric ID, and
-writes the input hashes and rule to a sidecar metadata file. It is useful for pipeline smoke tests
-and internal training only. Results made with it are **not comparable to the official 278-class
-benchmark**; use the official `keystep_benchmark/label_mapping.csv` for paper numbers.
+The mapping is derived from training data only, ordered by `step_unique_id`, and records the source
+annotation hash and threshold. With the current public V2 annotations, the default minimum of ten
+training instances gives 289 classes and retains 14,689 training segments. Validation-only and
+rarer labels are filtered. Report any threshold change as a vocabulary ablation.
 
 ### 3. Construct the model
 
@@ -529,7 +529,7 @@ dataset = EgoExo4DAnticipationDataset(
     samples,
     label_mapping=label_mapping,
     class_text_embeddings=class_text_embeddings,
-    num_classes=278,
+    num_classes=len(label_mapping),
     interaction_targets=interaction_targets,
     observation_frames=60,
     model_fps=15,
@@ -546,7 +546,7 @@ The essential shapes are:
 | past exo RGB | `[B, T_video, 3, H, W]` | yes |
 | tracked past 2D pose | `[B, T_pose>=60, 17, 3]` | yes |
 | prediction horizon | `[B]` | yes |
-| official contiguous label | `[B]` | training/evaluation |
+| contiguous experiment label | `[B]` | training/evaluation |
 | future 2D pose and validity | `[B, T_teacher, 17, 2]`, `[B, T_teacher, 17]` | training only |
 | future 3D pose and validity | `[B, T_teacher, 17, 3]`, `[B, T_teacher, 17]` | training only |
 | future ego RGB and validity | `[B, T_future, 3, H, W]`, `[B, T_future]` | training only |
@@ -605,9 +605,9 @@ large download:
 python train.py \
   --data-root /path/to/ego_exo4d \
   --takes /path/to/ego_exo4d/takes.json \
-  --label-mapping /path/to/keystep_benchmark/label_mapping.csv \
-  --train-annotations /path/to/keystep_segment_train.json \
-  --val-annotations /path/to/keystep_segment_val.json \
+  --label-mapping artifacts/observed_label_mapping.csv \
+  --train-annotations /path/to/annotations/keystep_train.json \
+  --val-annotations /path/to/annotations/keystep_val.json \
   --train-body-pose-dir /path/to/ego_pose/train/body/annotation \
   --train-camera-pose-dir /path/to/ego_pose/train/camera_pose \
   --val-body-pose-dir /path/to/ego_pose/val/body/annotation \
@@ -618,6 +618,7 @@ python train.py \
   --limit-val-samples 32 \
   --epochs 2 \
   --batch-size 1 \
+  --train-sampling sqrt-balanced \
   --device cuda
 ```
 
@@ -628,6 +629,12 @@ skeleton-driven branch. They can be changed with `--min-observation-frame-covera
 `--min-observation-joint-coverage`, but formal experiments should record any change. The printed
 preflight counters show why candidates were dropped, so the limit selects usable examples rather
 than merely the first file paths in the manifest.
+
+Formal training stops before loading the backbones if video/pose preflight leaves any mapped class
+without a usable causal window. Limited smoke runs warn and report their partial class coverage
+instead. Training uses square-root inverse-frequency sampling by default: a class with four times
+as many usable windows is sampled twice as often, rather than four times as often. Use
+`--train-sampling natural` only for the recorded natural-frequency ablation.
 
 The command uses AdamW with separate main/X3D learning rates, cosine scheduling, gradient clipping,
 Top-1, Top-5, class-mean recall, `latest.pt`, `best.pt`, and `config.json`. Checkpoints also store CPU,
@@ -644,8 +651,8 @@ To train with audited object targets, also add:
 ### 8. Download only the required Ego-Exo4D subset
 
 The guarded downloader performs a dry run unless `RUN_DOWNLOAD=1` is set. Download annotations and
-metadata first, generate the chosen label mapping, then let the repository select takes using the
-same observation-pose preflight as training:
+metadata first, build the training-observed mapping, then let the repository select takes using the same
+observation-pose preflight as training:
 
 ```bash
 bash experiments/ego_exo4d_probe/download_subset.sh
@@ -654,9 +661,14 @@ RUN_DOWNLOAD=1 MODE=metadata \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
 
+python prepare.py label-mapping \
+  --train-annotations /path/to/ego_exo4d/annotations/keystep_train.json \
+  --output artifacts/observed_label_mapping.csv \
+  --min-count 10
+
 python prepare.py select-takes \
   --data-root /path/to/ego_exo4d \
-  --label-mapping artifacts/development_label_mapping.csv \
+  --label-mapping artifacts/observed_label_mapping.csv \
   --output-dir artifacts
 
 RUN_DOWNLOAD=1 MODE=subset \
@@ -689,11 +701,11 @@ tiny-probability grounding gradients, peak-inside-mask routing, invisible-frame 
 query/scale prototype contrast, attention-collapse penalties, prototype-only scoring, unbounded
 future 2D offsets and pose-head
 gradients, scene timestamp sensitivity, causal windows, fixed-joint 3D supervision, joint-level
-EgoPose coverage, the official X3D-S input/feature contract, official 278-class label mapping,
+EgoPose coverage, the official X3D-S input/feature contract, contiguous observed-label mapping,
 prototype aggregation, detector-box patch targets, and Dataset/DataLoader collation.
 It also checks true geometric scale perturbation and inverse box mapping, absolute and per-box soft
 confidence grounding, optional/partial grounding batches, strict prototype compatibility,
-deterministic development mappings, resume-contract validation, and a complete optimizer update
+deterministic training-observed mappings, resume-contract validation, and a complete optimizer update
 through the training loop.
 
 ## Repository layout
@@ -714,6 +726,6 @@ tests/                      CPU-only causality, order, gradient, and routing tes
 ```
 
 The Dataset now maps named joints, video timestamps, camera coordinates, fixed teacher timelines,
-official labels, and offline object targets into the tensor contract above. Remaining external
+experiment labels and offline object targets into the tensor contract above. Remaining external
 work is downloading the selected complete samples, auditing optional pseudo labels, running the
 experiments, and supplying a deployment-time detector/tracker for continuous past 2D pose.

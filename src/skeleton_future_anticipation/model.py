@@ -955,7 +955,11 @@ class SkeletonFutureAnticipator(nn.Module):
         parts: tuple[PartDefinition, ...] | None = None,
     ) -> None:
         super().__init__()
-        self.config = config or SkeletonFutureConfig()
+        if config is None:
+            if class_text_embeddings.ndim != 2:
+                raise ValueError("class_text_embeddings must have shape [classes, semantic_dim]")
+            config = SkeletonFutureConfig(num_classes=class_text_embeddings.shape[0])
+        self.config = config
         self._validate_class_text_embeddings(class_text_embeddings)
         self.register_buffer(
             "class_text_embeddings",

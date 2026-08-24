@@ -50,9 +50,7 @@ def test_grounding_dino_does_not_rescale_unit_range_frames_twice() -> None:
     assert [result.shape for result in detections] == [(1, 5), (0, 5)]
 
 
-def test_development_label_mapping_is_deterministic_and_explicitly_nonbenchmark(
-    tmp_path: Path, capsys
-) -> None:
+def test_label_mapping_uses_every_observed_training_class(tmp_path: Path, capsys) -> None:
     annotations = (
         Path(__file__).parents[1]
         / "experiments/ego_exo4d_probe/sample/keystep_segment_train.json"
@@ -61,17 +59,19 @@ def test_development_label_mapping_is_deterministic_and_explicitly_nonbenchmark(
     main(
         [
             "label-mapping",
-            "--annotations",
+            "--train-annotations",
             str(annotations),
             "--output",
             str(output),
-            "--num-classes",
-            "2",
+            "--min-count",
+            "1",
         ]
     )
-    assert load_label_mapping(output) == {824: 0, 843: 1}
-    assert output.with_suffix(".csv.metadata.json").is_file()
-    assert '"benchmark_comparable": false' in capsys.readouterr().out
+    assert load_label_mapping(output) == {824: 0, 843: 1, 1567: 2}
+    metadata = json.loads(output.with_suffix(".csv.metadata.json").read_text())
+    assert metadata["source"] == "observed_training_labels"
+    assert metadata["num_classes"] == 3
+    assert '"num_classes": 3' in capsys.readouterr().out
 
 
 def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:

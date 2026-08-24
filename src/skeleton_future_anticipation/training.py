@@ -4,12 +4,13 @@ import argparse
 import json
 import random
 import time
+import warnings
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from .config import SkeletonFutureConfig
 from .ego_exo4d import (
@@ -48,6 +49,49 @@ def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[st
         else value
         for key, value in batch.items()
     }
+
+
+def _class_counts(label_ids: list[int], num_classes: int) -> torch.Tensor:
+    labels = torch.tensor(label_ids, dtype=torch.long)
+    if labels.ndim != 1 or num_classes < 1 or (
+        labels.numel() and (int(labels.min()) < 0 or int(labels.max()) >= num_classes)
+    ):
+        raise ValueError("class labels must be one-dimensional and inside the mapping")
+    return torch.bincount(labels, minlength=num_classes)
+
+
+def _sqrt_inverse_frequency_weights(
+    label_ids: list[int], num_classes: int
+) -> torch.Tensor:
+    labels = torch.tensor(label_ids, dtype=torch.long)
+    counts = _class_counts(label_ids, num_classes)
+    if not labels.numel():
+        raise ValueError("balanced sampling requires at least one training sample")
+    return counts.index_select(0, labels).to(torch.float64).rsqrt()
+
+
+def _validate_train_class_coverage(
+    mapping: dict[int, int], class_counts: torch.Tensor, *, smoke_run: bool
+) -> list[int]:
+    missing_label_ids = set(
+        (class_counts == 0).nonzero(as_tuple=False).flatten().tolist()
+    )
+    missing_step_ids = sorted(
+        step_id for step_id, label_id in mapping.items() if label_id in missing_label_ids
+    )
+    if missing_step_ids and not smoke_run:
+        missing = ", ".join(str(step_id) for step_id in missing_step_ids)
+        raise ValueError(
+            f"{len(missing_step_ids)} mapped classes have no usable training windows "
+            f"after video/pose preflight; missing step_unique_id values: {missing}"
+        )
+    if missing_step_ids:
+        warnings.warn(
+            f"smoke run covers {len(mapping) - len(missing_step_ids)} of "
+            f"{len(mapping)} mapped classes",
+            stacklevel=2,
+        )
+    return missing_step_ids
 
 
 def _forward_loss(
@@ -253,6 +297,7 @@ def _validate_resume_arguments(
         "x3d_lr",
         "weight_decay",
         "grounding_weight",
+        "train_sampling",
         "dinov2_model",
         "dinov2_source",
     )
@@ -325,6 +370,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-train-samples", type=int)
     parser.add_argument("--limit-val-samples", type=int)
     parser.add_argument("--max-batches", type=int)
+    parser.add_argument(
+        "--train-sampling",
+        choices=("sqrt-balanced", "natural"),
+        default="sqrt-balanced",
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--dinov2-repo", default="facebookresearch/dinov2")
     parser.add_argument("--dinov2-model", default="dinov2_vits14")
@@ -352,8 +402,8 @@ def main(argv: list[str] | None = None) -> None:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = select_device(args.device)
-    config = SkeletonFutureConfig()
     mapping = load_label_mapping(args.label_mapping)
+    config = SkeletonFutureConfig(num_classes=len(mapping))
     mapping_sha256 = file_sha256(args.label_mapping)
     prototypes = load_action_text_prototypes(
         args.prototypes,
@@ -397,6 +447,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     if not train_samples or not val_samples:
         raise ValueError("no complete train/validation samples match the downloaded takes")
+    train_label_ids = [sample.label_id for sample in train_samples]
+    val_label_ids = [sample.label_id for sample in val_samples]
+    train_class_counts = _class_counts(train_label_ids, config.num_classes)
+    val_class_counts = _class_counts(val_label_ids, config.num_classes)
+    smoke_run = args.limit_train_samples is not None or args.max_batches is not None
+    missing_train_step_ids = _validate_train_class_coverage(
+        mapping, train_class_counts, smoke_run=smoke_run
+    )
 
     train_targets, train_target_metadata = _load_targets(args.train_interaction_targets)
     val_targets, val_target_metadata = _load_targets(args.val_interaction_targets)
@@ -451,7 +509,19 @@ def main(argv: list[str] | None = None) -> None:
         "num_workers": args.workers,
         "pin_memory": device.type == "cuda",
     }
-    train_loader = DataLoader(train_dataset, shuffle=True, **loader_options)
+    train_sampler = None
+    if args.train_sampling == "sqrt-balanced":
+        train_sampler = WeightedRandomSampler(
+            _sqrt_inverse_frequency_weights(train_label_ids, config.num_classes),
+            num_samples=len(train_dataset),
+            replacement=True,
+        )
+    train_loader = DataLoader(
+        train_dataset,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        **loader_options,
+    )
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
 
     dinov2 = torch.hub.load(
@@ -552,6 +622,11 @@ def main(argv: list[str] | None = None) -> None:
                 "device": str(device),
                 "train_samples": len(train_dataset),
                 "val_samples": len(val_dataset),
+                "mapped_classes": config.num_classes,
+                "train_classes_present": int((train_class_counts > 0).sum()),
+                "val_classes_present": int((val_class_counts > 0).sum()),
+                "missing_train_step_unique_ids": missing_train_step_ids,
+                "train_sampling": args.train_sampling,
                 "train_preflight_rejected": train_rejected,
                 "val_preflight_rejected": val_rejected,
                 "grounding": train_targets is not None and args.grounding_weight > 0,

@@ -356,7 +356,7 @@ def test_raw_annotations_require_official_label_mapping(tmp_path: Path) -> None:
     )
 
     unmapped = load_keystep_segments(annotation_path)
-    with pytest.raises(ValueError, match="label_mapping"):
+    with pytest.raises(ValueError, match="label mapping"):
         _ = unmapped[0].target_id
 
     stream = TakeStreams(

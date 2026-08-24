@@ -163,24 +163,17 @@ def _prototype_command(args: argparse.Namespace) -> None:
 
 
 def _label_mapping_command(args: argparse.Namespace) -> None:
-    """Build a deterministic development mapping when benchmark files are unavailable."""
-
     counts: Counter[int] = Counter()
     names: defaultdict[int, Counter[str]] = defaultdict(Counter)
     scenarios: defaultdict[int, Counter[str]] = defaultdict(Counter)
-    for annotation_path in args.annotations:
-        for segment in load_keystep_segments(annotation_path, skip_invalid=True):
-            counts[segment.step_unique_id] += 1
-            names[segment.step_unique_id][segment.step_name] += 1
-            scenarios[segment.step_unique_id][segment.scenario] += 1
-    if len(counts) < args.num_classes:
-        raise ValueError(
-            f"only {len(counts)} distinct valid keysteps are available; "
-            f"cannot build {args.num_classes} classes"
-        )
-    selected = sorted(counts, key=lambda step_id: (-counts[step_id], step_id))[
-        : args.num_classes
-    ]
+    for segment in load_keystep_segments(args.train_annotations, skip_invalid=True):
+        counts[segment.step_unique_id] += 1
+        names[segment.step_unique_id][segment.step_name] += 1
+        scenarios[segment.step_unique_id][segment.scenario] += 1
+
+    selected = sorted(step_id for step_id, count in counts.items() if count >= args.min_count)
+    if not selected:
+        raise ValueError("no training labels meet min_count")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(
@@ -198,42 +191,26 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
                     "count": counts[step_id],
                 }
             )
-    metadata_path = args.output.with_suffix(args.output.suffix + ".metadata.json")
-    metadata_path.write_text(
-        json.dumps(
-            {
-                "source": "derived_nonbenchmark_train_val_frequency",
-                "selection_rule": "top frequency, then ascending step_unique_id",
-                "num_classes": args.num_classes,
-                "annotations": [
-                    {"path": str(path), "sha256": file_sha256(path)}
-                    for path in args.annotations
-                ],
-                "mapping_sha256": file_sha256(args.output),
-                "minimum_selected_count": min(counts[step_id] for step_id in selected),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    metadata = {
+        "source": "observed_training_labels",
+        "train_annotations": str(args.train_annotations),
+        "train_annotations_sha256": file_sha256(args.train_annotations),
+        "mapping_sha256": file_sha256(args.output),
+        "min_count": args.min_count,
+        "num_classes": len(selected),
+        "label_order": "ascending step_unique_id",
+    }
+    args.output.with_suffix(args.output.suffix + ".metadata.json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    print(
-        json.dumps(
-            {
-                "output": str(args.output),
-                "classes": len(selected),
-                "minimum_count": min(counts[step_id] for step_id in selected),
-                "benchmark_comparable": False,
-            }
-        )
-    )
+    print(json.dumps({"output": str(args.output), "num_classes": len(selected)}))
 
 
 def _select_takes_command(args: argparse.Namespace) -> None:
     """Select take UIDs whose causal skeleton input passes the training preflight."""
 
-    config = SkeletonFutureConfig()
     mapping = load_label_mapping(args.label_mapping)
+    config = SkeletonFutureConfig(num_classes=len(mapping))
     streams = load_take_streams(args.data_root / "takes.json")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
@@ -490,12 +467,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     prototypes.set_defaults(handler=_prototype_command)
 
     mapping = subparsers.add_parser(
-        "label-mapping",
-        help="derive a deterministic development mapping (not benchmark-comparable)",
+        "label-mapping", help="map every observed training label to a contiguous class id"
     )
-    mapping.add_argument("--annotations", type=Path, nargs="+", required=True)
+    mapping.add_argument("--train-annotations", type=Path, required=True)
     mapping.add_argument("--output", type=Path, required=True)
-    mapping.add_argument("--num-classes", type=int, default=278)
+    mapping.add_argument("--min-count", type=int, default=10)
     mapping.set_defaults(handler=_label_mapping_command)
 
     selection = subparsers.add_parser(
@@ -543,10 +519,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if getattr(args, "batch_size", 1) < 1 or getattr(args, "save_every", 1) < 1:
         raise ValueError("batch size and save interval must be positive")
-    if getattr(args, "num_classes", 1) < 1 or (
+    if getattr(args, "min_count", 1) < 1 or (
         getattr(args, "max_samples", None) is not None and args.max_samples < 1
     ):
-        raise ValueError("class and sample limits must be positive")
+        raise ValueError("count and sample limits must be positive")
     if any(
         not 0 <= value <= 1
         for value in (
