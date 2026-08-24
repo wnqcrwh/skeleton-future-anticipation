@@ -1176,7 +1176,7 @@ class SkeletonFutureAnticipator(nn.Module):
         )
         routes = []
         scales = []
-        route_valid = []
+        route_support = []
         for wrist, elbow in ((9, 7), (10, 8)):
             wrist_valid = valid[..., wrist]
             elbow_valid = valid[..., elbow]
@@ -1201,20 +1201,20 @@ class SkeletonFutureAnticipator(nn.Module):
             ).clamp(self.config.hand_min_crop_fraction, self.config.hand_crop_fraction)
             routes.append(centers)
             scales.append(scale)
-            route_valid.append(bounded.any(dim=1))
+            route_support.append(bounded.float().mean(dim=1))
         route_stack = torch.stack(routes, dim=1)
         scale_stack = torch.stack(scales, dim=1)
         centers = torch.einsum("bh,bhtc->btc", selection, route_stack)
         selected_scales = torch.einsum("bh,bht->bt", selection, scale_stack)
-        selected_index = selection.argmax(dim=-1)
-        selected_valid = torch.stack(route_valid, dim=1).gather(1, selected_index[:, None])[:, 0]
+        selected_support = torch.einsum("bh,bh->b", selection, torch.stack(route_support, dim=1))
+        selected_valid = selected_support > 0
         centers = torch.where(selected_valid[:, None, None], centers, torch.zeros_like(centers))
         selected_scales = torch.where(
             selected_valid[:, None],
             selected_scales,
             torch.full_like(selected_scales, self.config.hand_crop_fraction),
         )
-        return centers, selected_scales, selected_valid
+        return centers, selected_scales, selected_support
 
     def forward(
         self,
@@ -1447,7 +1447,7 @@ class SkeletonFutureAnticipator(nn.Module):
                 future_transition["part_activity"].index_select(1, hand_indices),
                 future_transition["expected_phase"].index_select(1, hand_indices),
             )
-            hand_centers, hand_crop_scales, hand_route_valid = self._selected_hand_route(
+            hand_centers, hand_crop_scales, hand_route_support = self._selected_hand_route(
                 tracked_pose, selector["hand_selection_st"]
             )
             hand_tube = self.hand_cropper(exo_video, hand_centers, hand_crop_scales)
@@ -1495,13 +1495,14 @@ class SkeletonFutureAnticipator(nn.Module):
                 hand_future_feature, object_features, body_features, refined_wrist
             )
             gate = torch.sigmoid(self.hand_gate(torch.cat((fused_features, hoi_feature), dim=-1)))
-            gate = gate * hand_route_valid[:, None].to(gate.dtype)
+            gate = gate * hand_route_support[:, None].to(gate.dtype)
             refined_fused = fused_features + gate * self.hoi_projection(hoi_feature)
             semantic_embedding = F.normalize(self.semantic_projector(refined_fused), dim=-1)
             hand_semantic_embedding = F.normalize(self.hand_semantic_projector(hoi_feature), dim=-1)
             hand_outputs = {
                 **selector,
-                "hand_route_valid": hand_route_valid,
+                "hand_route_valid": hand_route_support > 0,
+                "hand_route_support_fraction": hand_route_support,
                 "hand_centers": hand_centers,
                 "hand_crop_scales": hand_crop_scales,
                 "coarse_selected_wrist_path": coarse_selected_wrist,

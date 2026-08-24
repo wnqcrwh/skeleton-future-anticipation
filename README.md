@@ -423,6 +423,7 @@ python prepare.py prototype-audit \
   --label-mapping artifacts/final_label_mapping.csv \
   --prototypes artifacts/action_text_prototypes.pt \
   --train-annotations /path/to/annotations/keystep_train.json \
+  --train-usable-manifest artifacts/final_train_usable_annotations.json \
   --output artifacts/prototype_collision_audit.json
 ```
 
@@ -486,9 +487,9 @@ python prepare.py interaction-targets \
   --data-root /path/to/ego_exo4d \
   --takes /path/to/ego_exo4d/takes.json \
   --annotations /path/to/keystep_segment_train.json \
-  --body-pose-dir /path/to/ego_pose/train/body/annotation \
-  --camera-pose-dir /path/to/ego_pose/train/camera_pose \
   --label-mapping artifacts/final_label_mapping.csv \
+  --usable-manifest artifacts/final_train_usable_annotations.json \
+  --split train \
   --object-prompts artifacts/object_prompts.json \
   --output artifacts/train_interaction_targets.pt \
   --preview-dir artifacts/interaction_preview \
@@ -609,9 +610,11 @@ large download:
 python train.py \
   --data-root /path/to/ego_exo4d \
   --takes /path/to/ego_exo4d/takes.json \
-  --label-mapping artifacts/observed_label_mapping.csv \
+  --label-mapping artifacts/final_label_mapping.csv \
   --train-annotations /path/to/annotations/keystep_train.json \
   --val-annotations /path/to/annotations/keystep_val.json \
+  --train-usable-manifest artifacts/final_train_usable_annotations.json \
+  --val-usable-manifest artifacts/final_val_usable_annotations.json \
   --train-body-pose-dir /path/to/ego_pose/train/body/annotation \
   --train-camera-pose-dir /path/to/ego_pose/train/camera_pose \
   --val-body-pose-dir /path/to/ego_pose/val/body/annotation \
@@ -629,18 +632,14 @@ python train.py \
 ```
 
 Each Dataset item is one keystep annotation containing the fixed ordered horizons
-`[0.5, 1.0, 2.0, 4.0]`. Before applying `--limit-*-samples`, the command rejects the whole annotation
-if any horizon has missing/undecodable causal exo RGB, invalid
-pose/camera JSON, less than 75% observation-frame pose coverage, or less than 50% joint coverage.
-These defaults prevent a nominally present but nearly empty skeleton from bypassing the paper's
-skeleton-driven branch. They can be changed with `--min-observation-frame-coverage` and
-`--min-observation-joint-coverage`, but formal experiments should record any change. The printed
-preflight counters show why candidates were dropped, so the limit selects usable examples rather
-than merely the first file paths in the manifest.
+`[0.5, 1.0, 2.0, 4.0]`. Formal training consumes the frozen train and validation manifests; it does
+not rerun preflight or silently change sample identity. It verifies the manifest source hashes and
+the complete pose/RGB preflight contract against the final mapping, then fails if any frozen entry
+can no longer be materialized. `--limit-*-samples` is a smoke-only truncation after that check.
 
-Formal training stops before loading the backbones if video/pose preflight leaves any mapped class
-without a usable causal window. Limited smoke runs warn and report their partial class coverage
-instead. Training uses square-root inverse-frequency sampling by default: a class with four times
+Formal training stops before loading the backbones unless every mapped class still has at least the
+minimum frozen annotation count recorded by final mapping. Limited smoke runs warn and report their
+partial class coverage instead. Training uses square-root inverse-frequency sampling by default: a class with four times
 as many usable annotations is sampled twice as often, rather than four times as often. Use
 `--train-sampling natural` only for the recorded natural-frequency ablation.
 
@@ -656,10 +655,13 @@ To train with audited object targets, also add:
 --grounding-weight 0.2
 ```
 
-Distributed training uses annotation-level independent replacement sampling with fixed per-rank
-steps. Launch it with `torchrun --standalone --nproc_per_node=4 train.py ...`; model initialization
-uses the same seed on every rank, sampler/model RNG domains are separate, validation is strided
-without duplicate padding, metrics are reduced from global counts, and only rank 0 writes files.
+`--ddp auto` is the default: two or more visible CUDA devices are launched locally, one CUDA device
+runs singly, and CPU/MPS stay single-process. `--ddp on` requires at least two visible CUDA devices;
+`--ddp off` forces a single process and is rejected inside `torchrun`. External `torchrun` launches
+remain supported. Square-root balancing uses replacement; `natural` uses one deterministic global
+no-replacement permutation, truncates to complete global batches, and gives ranks disjoint shards.
+Model initialization uses the same seed on every rank, validation is strided without duplicate
+padding, masked losses use global valid counts, and only rank 0 writes files.
 
 ### 8. Download only the required Ego-Exo4D subset
 
@@ -702,15 +704,25 @@ python prepare.py final-mapping \
   --train-body-pose-dir /path/to/ego_pose/train/body/annotation \
   --train-camera-pose-dir /path/to/ego_pose/train/camera_pose \
   --output artifacts/final_label_mapping.csv
+
+python prepare.py validation-manifest \
+  --data-root /path/to/ego_exo4d \
+  --takes /path/to/ego_exo4d/takes.json \
+  --label-mapping artifacts/final_label_mapping.csv \
+  --val-annotations /path/to/ego_exo4d/annotations/keystep_val.json \
+  --val-body-pose-dir /path/to/ego_pose/val/body/annotation \
+  --val-camera-pose-dir /path/to/ego_pose/val/camera_pose \
+  --output artifacts/final_val_usable_annotations.json
 ```
 
 `select-takes` needs only `takes.json`, keystep annotations, body-pose JSON, and camera-pose JSON;
 it runs before video download. It writes `candidate_take_uids.txt`, pose quality audit/summary files,
 and pose-qualified class statistics. `final-mapping` then decodes every exact causal RGB timestamp
-for all four horizons and creates the only mapping accepted by training. Validation is filtered by
-that train-only mapping and cannot add or remove classes.
-The defaults require 75% observation-frame coverage and 50% joint coverage, exactly matching the
-training preflight. Do not download the full multi-terabyte release for initial development. See
+for all four horizons, creates the only mapping accepted by training, and writes
+`final_train_usable_annotations.json`. `validation-manifest` applies that exact train-owned contract
+and mapping to validation without changing the class vocabulary. The defaults require 75%
+observation-frame coverage and 50% joint coverage; part-aware mode uses only its explicit audited
+part thresholds. Do not download the full multi-terabyte release for initial development. See
 [`experiments/ego_exo4d_probe/README.md`](experiments/ego_exo4d_probe/README.md) for the metadata and
 pose-coverage audit command.
 

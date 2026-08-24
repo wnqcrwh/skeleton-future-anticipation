@@ -15,6 +15,7 @@ from skeleton_future_anticipation import (
     freeze_batchnorm_running_stats,
     future_3d_onset_target,
 )
+from skeleton_future_anticipation.losses import _future_2d_pose_target, active_hand_teacher
 from skeleton_future_anticipation.parts import part_membership_matrix
 
 
@@ -143,6 +144,79 @@ def test_forecast_driven_hand_refinement_uses_three_tubes_and_zero_residual() ->
     assert torch.equal(outputs["refined_active_wrist_path"], outputs["coarse_selected_wrist_path"])
     assert outputs["hand_gate"].shape == (2, 1)
     assert outputs["hand_semantic_logits"].shape == (2, model.config.num_classes)
+    assert ((0 <= outputs["hand_route_support_fraction"]) & (
+        outputs["hand_route_support_fraction"] <= 1
+    )).all()
+
+
+def test_active_hand_teacher_is_root_relative_and_scale_invariant() -> None:
+    pose = torch.zeros(1, 6, 17, 2)
+    pose[..., 11, 0] = -1
+    pose[..., 12, 0] = 1
+    pose[..., 5, 0] = -0.5
+    pose[..., 6, 0] = 0.5
+    pose[..., 9, 0] = 0.25
+    pose[..., 10, 0] = torch.arange(6)
+    valid = torch.ones(1, 6, 17, dtype=torch.bool)
+    teacher, teacher_valid = active_hand_teacher(
+        pose, valid, torch.tensor([1]), temperature=0.2
+    )
+    transformed, transformed_valid = active_hand_teacher(
+        pose * 3 + 7, valid, torch.tensor([1]), temperature=0.2
+    )
+    assert teacher_valid.item() and transformed_valid.item()
+    assert teacher.argmax(dim=-1).item() == 1
+    assert torch.allclose(teacher, transformed, atol=1e-6)
+
+
+def test_hand_route_support_fraction_tracks_zero_partial_and_full_coverage() -> None:
+    model = small_hand_model().eval()
+    frames = model.config.observation_frames
+    pose = torch.zeros(3, frames, 17, 3)
+    pose[..., 2] = 0
+    for sample, supported in ((1, frames // 2), (2, frames)):
+        pose[sample, :supported, (7, 9), :2] = 0.25
+        pose[sample, :supported, (7, 9), 2] = 1
+    selection = torch.tensor([[1.0, 0.0]]).expand(3, -1)
+    _, _, support = model._selected_hand_route(pose, selection)
+    assert torch.allclose(support, torch.tensor([0.0, 0.5, 1.0]))
+
+
+def test_wrist_regression_follows_detached_student_hand_not_teacher_argmax() -> None:
+    model = small_hand_model().eval()
+    exo, pose, horizon, _ = past_inputs(model)
+    outputs = model(exo, pose, horizon)
+    teacher_pose = torch.zeros(2, 8, 17, 2)
+    teacher_pose[..., 11, 0] = -1
+    teacher_pose[..., 12, 0] = 1
+    teacher_pose[..., 5, 0] = -0.5
+    teacher_pose[..., 6, 0] = 0.5
+    teacher_pose[..., 9, 0] = 0.25
+    teacher_pose[..., 10, 0] = torch.arange(8)
+    teacher_valid = torch.ones(2, 8, 17, dtype=torch.bool)
+    search_start = torch.ones(2, dtype=torch.long)
+    target, _ = _future_2d_pose_target(
+        teacher_pose,
+        teacher_valid,
+        num_steps=outputs["future_pose2d"].shape[1],
+        search_start_index=search_start,
+    )
+    outputs["hand_selection_st"] = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    outputs["refined_active_wrist_path"] = target[:, :, 9].clone()
+    outputs["coarse_selected_wrist_path"] = target[:, :, 9].clone()
+    outputs["hand_route_support_fraction"] = torch.ones(2)
+    losses = SkeletonFutureLoss(
+        grounding_weight=0,
+        transition_weight=0,
+        view_weight=0,
+    )(
+        outputs,
+        torch.tensor([0, 1]),
+        future_pose2d=teacher_pose,
+        future_pose2d_valid=teacher_valid,
+        future_pose2d_search_start_index=search_start,
+    )
+    assert losses["hand_wrist"] == pytest.approx(0)
 
 
 def test_hand_teacher_losses_are_masked_and_forecast_gradient_is_finite() -> None:
@@ -959,7 +1033,7 @@ def test_training_forward_loss_and_backward() -> None:
     pose2d_teacher = pose3d[..., :2].tanh()
     interaction_object_mask = empty_object_mask(outputs)
     interaction_object_mask[..., 0, 0] = 1
-    losses = SkeletonFutureLoss()(
+    losses = SkeletonFutureLoss(grounding_weight=0.2)(
         outputs,
         torch.tensor([1, 4]),
         future_pose3d=pose3d,

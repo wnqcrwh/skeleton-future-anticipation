@@ -54,6 +54,108 @@ class AnticipationWindow:
 REQUIRED_HORIZONS = (0.5, 1.0, 2.0, 4.0)
 
 
+@dataclass(frozen=True)
+class CorePreflightContract:
+    """Canonical, serializable definition of the frozen sample universe."""
+
+    required_horizons: tuple[float, ...]
+    observation_frames: int
+    model_fps: float
+    source_pose_fps: float
+    pose_filter_mode: str
+    min_observation_frame_coverage: float
+    min_observation_joint_coverage: float
+    part_thresholds: dict[str, float] | None
+    min_usable_annotation_count: int
+
+    def __post_init__(self) -> None:
+        if tuple(self.required_horizons) != REQUIRED_HORIZONS:
+            raise ValueError(f"required_horizons must be exactly {REQUIRED_HORIZONS}")
+        if self.observation_frames < 1:
+            raise ValueError("observation_frames must be positive")
+        if self.model_fps <= 0 or self.source_pose_fps <= 0:
+            raise ValueError("model_fps and source_pose_fps must be positive")
+        if self.pose_filter_mode not in {"legacy", "part-aware"}:
+            raise ValueError("pose_filter_mode must be 'legacy' or 'part-aware'")
+        for name, value in (
+            ("min_observation_frame_coverage", self.min_observation_frame_coverage),
+            ("min_observation_joint_coverage", self.min_observation_joint_coverage),
+        ):
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0,1]")
+        if self.min_usable_annotation_count < 1:
+            raise ValueError("min_usable_annotation_count must be positive")
+        thresholds = self.part_thresholds
+        if self.pose_filter_mode == "part-aware" and not thresholds:
+            raise ValueError("part-aware filtering requires part_thresholds")
+        if thresholds is not None:
+            normalized = {str(key): float(value) for key, value in sorted(thresholds.items())}
+            if any(not 0 <= value <= 1 for value in normalized.values()):
+                raise ValueError("part_thresholds values must be in [0,1]")
+            object.__setattr__(self, "part_thresholds", normalized)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "required_horizons": list(self.required_horizons),
+            "observation_frames": self.observation_frames,
+            "model_fps": self.model_fps,
+            "source_pose_fps": self.source_pose_fps,
+            "pose_filter_mode": self.pose_filter_mode,
+            "min_observation_frame_coverage": self.min_observation_frame_coverage,
+            "min_observation_joint_coverage": self.min_observation_joint_coverage,
+            "part_thresholds": self.part_thresholds,
+            "min_usable_annotation_count": self.min_usable_annotation_count,
+        }
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> CorePreflightContract:
+        required = {
+            "required_horizons",
+            "observation_frames",
+            "model_fps",
+            "source_pose_fps",
+            "pose_filter_mode",
+            "min_observation_frame_coverage",
+            "min_observation_joint_coverage",
+            "part_thresholds",
+            "min_usable_annotation_count",
+        }
+        missing = required - value.keys()
+        if missing:
+            raise ValueError(f"preflight contract is missing fields: {sorted(missing)}")
+        return cls(
+            required_horizons=tuple(float(item) for item in value["required_horizons"]),
+            observation_frames=int(value["observation_frames"]),
+            model_fps=float(value["model_fps"]),
+            source_pose_fps=float(value["source_pose_fps"]),
+            pose_filter_mode=str(value["pose_filter_mode"]),
+            min_observation_frame_coverage=float(value["min_observation_frame_coverage"]),
+            min_observation_joint_coverage=float(value["min_observation_joint_coverage"]),
+            part_thresholds=(
+                None
+                if value["part_thresholds"] is None
+                else {str(key): float(item) for key, item in value["part_thresholds"].items()}
+            ),
+            min_usable_annotation_count=int(value["min_usable_annotation_count"]),
+        )
+
+
+@dataclass(frozen=True)
+class UsableAnnotationEntry:
+    annotation_key: str
+    take_uid: str
+    step_unique_id: int
+    label_id: int
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "annotation_key": self.annotation_key,
+            "take_uid": self.take_uid,
+            "step_unique_id": self.step_unique_id,
+            "label_id": self.label_id,
+        }
+
+
 def annotation_key(segment: KeystepSegment) -> str:
     """Stable identity for one keystep annotation across all horizons."""
 
@@ -156,6 +258,7 @@ EGOPOSE_PART_JOINTS = {
 
 PROTOTYPE_FORMAT_VERSION = 2
 INTERACTION_TARGET_FORMAT_VERSION = 2
+USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 1
 
 
 def file_sha256(path: str | Path) -> str:
@@ -164,6 +267,74 @@ def file_sha256(path: str | Path) -> str:
         for block in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def load_usable_annotation_manifest(
+    path: str | Path,
+    *,
+    expected_split: str | None = None,
+    expected_mapping_sha256: str | None = None,
+    expected_annotations_sha256: str | None = None,
+    expected_takes_sha256: str | None = None,
+    expected_contract: CorePreflightContract | None = None,
+) -> tuple[dict[str, Any], tuple[UsableAnnotationEntry, ...]]:
+    """Load a frozen annotation manifest and reject provenance drift."""
+
+    with Path(path).open(encoding="utf-8") as file:
+        artifact = json.load(file)
+    if not isinstance(artifact, dict) or set(artifact) != {"metadata", "entries"}:
+        raise ValueError("usable annotation manifest must contain metadata and entries")
+    metadata = artifact["metadata"]
+    raw_entries = artifact["entries"]
+    required_metadata = {
+        "format_version",
+        "stage",
+        "split",
+        "mapping_sha256",
+        "annotations_sha256",
+        "takes_sha256",
+        "preflight_contract",
+        "num_annotations",
+    }
+    if not isinstance(metadata, dict) or not required_metadata <= metadata.keys():
+        raise ValueError("usable annotation manifest metadata is incomplete")
+    if metadata["format_version"] != USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION:
+        raise ValueError("unsupported usable annotation manifest format")
+    if metadata["stage"] != "fixed_usable_annotation_manifest":
+        raise ValueError("usable annotation manifest has the wrong artifact stage")
+    checks = (
+        ("split", expected_split),
+        ("mapping_sha256", expected_mapping_sha256),
+        ("annotations_sha256", expected_annotations_sha256),
+        ("takes_sha256", expected_takes_sha256),
+    )
+    for name, expected in checks:
+        if expected is not None and metadata[name] != expected:
+            raise ValueError(f"usable annotation manifest {name} does not match current inputs")
+    contract = CorePreflightContract.from_mapping(metadata["preflight_contract"])
+    if expected_contract is not None and contract != expected_contract:
+        raise ValueError("usable annotation manifest preflight contract does not match")
+    if not isinstance(raw_entries, list):
+        raise TypeError("usable annotation manifest entries must be a list")
+    entries: list[UsableAnnotationEntry] = []
+    seen: set[str] = set()
+    required_entry = {"annotation_key", "take_uid", "step_unique_id", "label_id"}
+    for raw in raw_entries:
+        if not isinstance(raw, dict) or set(raw) != required_entry:
+            raise ValueError("usable annotation manifest entry fields are invalid")
+        entry = UsableAnnotationEntry(
+            annotation_key=str(raw["annotation_key"]),
+            take_uid=str(raw["take_uid"]),
+            step_unique_id=int(raw["step_unique_id"]),
+            label_id=int(raw["label_id"]),
+        )
+        if entry.annotation_key in seen:
+            raise ValueError("usable annotation manifest contains duplicate annotation keys")
+        seen.add(entry.annotation_key)
+        entries.append(entry)
+    if metadata["num_annotations"] != len(entries):
+        raise ValueError("usable annotation manifest count does not match its entries")
+    return metadata, tuple(entries)
 
 
 def timestamp_to_frame(timestamp: float, fps: float) -> int:

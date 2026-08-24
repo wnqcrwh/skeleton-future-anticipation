@@ -10,6 +10,8 @@ from torch.utils.data import DataLoader
 from skeleton_future_anticipation import TakeStreams
 from skeleton_future_anticipation.training import (
     EpochWeightedAnnotationSampler,
+    NaturalDistributedAnnotationSampler,
+    StridedDistributedSampler,
     _build_samples,
     _class_counts,
     _save_checkpoint,
@@ -18,6 +20,7 @@ from skeleton_future_anticipation.training import (
     _validate_train_class_coverage,
     deterministic_seed,
     move_batch_to_device,
+    resolve_execution_mode,
     run_epoch,
     select_device,
 )
@@ -34,6 +37,72 @@ def test_annotation_sampler_is_epoch_and_rank_deterministic() -> None:
     assert list(first) != list(same)
     assert len(first) == 20
     assert deterministic_seed(7, 1, 0, "sampler") != deterministic_seed(7, 1, 0, "model_rng")
+
+
+def test_natural_sampler_uses_one_disjoint_truncated_global_permutation() -> None:
+    rank0 = NaturalDistributedAnnotationSampler(11, 2, 7, 0, 2)
+    rank1 = NaturalDistributedAnnotationSampler(11, 2, 7, 1, 2)
+    first = list(rank0)
+    second = list(rank1)
+    assert len(first) == len(second) == 4
+    assert set(first).isdisjoint(second)
+    assert len(set(first + second)) == 8
+    assert first == list(NaturalDistributedAnnotationSampler(11, 2, 7, 0, 2))
+    rank0.set_epoch(1)
+    assert list(rank0) != first
+
+
+def test_uneven_validation_partition_has_no_padding_or_duplicates() -> None:
+    rank0 = list(StridedDistributedSampler(5, 0, 2))
+    rank1 = list(StridedDistributedSampler(5, 1, 2))
+    assert rank0 == [0, 2, 4]
+    assert rank1 == [1, 3]
+    assert sorted(rank0 + rank1) == list(range(5))
+
+
+@pytest.mark.parametrize(
+    ("ddp", "device", "cuda_count", "environment", "expected"),
+    [
+        ("auto", "auto", 0, {}, ("single", 1)),
+        ("auto", "auto", 1, {}, ("single", 1)),
+        ("auto", "auto", 3, {}, ("local", 3)),
+        ("auto", "cuda:2", 3, {}, ("single", 1)),
+        ("on", "auto", 3, {}, ("local", 3)),
+        ("auto", "auto", 0, {"WORLD_SIZE": "4"}, ("external", 4)),
+    ],
+)
+def test_ddp_execution_mode_resolution(
+    ddp: str,
+    device: str,
+    cuda_count: int,
+    environment: dict[str, str],
+    expected: tuple[str, int],
+) -> None:
+    mode = resolve_execution_mode(
+        SimpleNamespace(ddp=ddp, device=device),
+        cuda_count=cuda_count,
+        environment=environment,
+    )
+    assert (mode.kind, mode.world_size) == expected
+
+
+def test_ddp_on_and_external_off_reject_invalid_modes() -> None:
+    with pytest.raises(ValueError, match="at least two"):
+        resolve_execution_mode(
+            SimpleNamespace(ddp="on", device="auto"), cuda_count=1, environment={}
+        )
+    with pytest.raises(ValueError, match="external"):
+        resolve_execution_mode(
+            SimpleNamespace(ddp="off", device="auto"),
+            cuda_count=2,
+            environment={"WORLD_SIZE": "2"},
+        )
+    with pytest.raises(ValueError, match="explicit CUDA"):
+        resolve_execution_mode(
+            SimpleNamespace(ddp="on", device="cuda:2"),
+            cuda_count=3,
+            environment={"WORLD_SIZE": "3"},
+        )
 
 
 class TinyExperimentModel(nn.Module):
@@ -108,6 +177,14 @@ def test_sqrt_balanced_sampling_reduces_frequency_difference() -> None:
         1.0,
     ]
 
+    imbalanced = [0] * 100 + [1] * 25
+    sampler = EpochWeightedAnnotationSampler(
+        _sqrt_inverse_frequency_weights(imbalanced, 2), 20_000, 7, 0, 1
+    )
+    sampled = torch.tensor([imbalanced[index] for index in sampler])
+    counts = torch.bincount(sampled, minlength=2)
+    assert 1.8 < counts[0] / counts[1] < 2.2
+
 
 def test_missing_training_classes_fail_formal_runs_but_warn_for_smoke() -> None:
     mapping = {10: 0, 20: 1, 30: 2}
@@ -116,6 +193,9 @@ def test_missing_training_classes_fail_formal_runs_but_warn_for_smoke() -> None:
         _validate_train_class_coverage(mapping, counts, smoke_run=False)
     with pytest.warns(UserWarning, match="covers 2 of 3"):
         assert _validate_train_class_coverage(mapping, counts, smoke_run=True) == [20]
+
+    with pytest.raises(ValueError, match=r"2 mapped classes.*20, 30"):
+        _validate_train_class_coverage(mapping, counts, min_count=2, smoke_run=False)
 
 
 def test_device_batch_helper_leaves_metadata_untouched() -> None:
@@ -331,3 +411,23 @@ def test_pose_preflight_rejects_dense_but_nearly_empty_skeletons(tmp_path: Path)
     )
     assert samples == []
     assert rejected == {"insufficient_observation_joints": 1}
+
+    part_aware_samples, part_aware_rejected = _build_samples(
+        annotations,
+        {10: 0},
+        streams,
+        data_root=tmp_path,
+        body_pose_dir=body_dir,
+        camera_pose_dir=camera_dir,
+        horizons=(0.5,),
+        observation_frames=60,
+        model_fps=15,
+        source_pose_fps=15,
+        min_observation_frame_coverage=0.75,
+        min_observation_joint_coverage=0.5,
+        limit=None,
+        pose_filter_mode="part-aware",
+        part_thresholds={"frame_any_joint_coverage": 1.0},
+    )
+    assert len(part_aware_samples) == 1
+    assert part_aware_rejected == {}

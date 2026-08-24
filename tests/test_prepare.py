@@ -2,11 +2,20 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from skeleton_future_anticipation.ego_exo4d import load_label_mapping
+from skeleton_future_anticipation.ego_exo4d import (
+    file_sha256,
+    load_label_mapping,
+)
 from skeleton_future_anticipation.parts import COCO17_JOINT_NAMES
-from skeleton_future_anticipation.prepare import GroundingDinoDetector, main
+from skeleton_future_anticipation.prepare import (
+    GroundingDinoDetector,
+    _validate_candidate_mapping,
+    _validate_final_mapping,
+    main,
+)
 
 
 class FakeInputs(dict):
@@ -72,6 +81,30 @@ def test_label_mapping_uses_every_observed_training_class(tmp_path: Path, capsys
     assert metadata["source"] == "observed_training_labels"
     assert metadata["num_classes"] == 3
     assert '"num_classes": 3' in capsys.readouterr().out
+
+
+def test_mapping_stage_and_hash_guards_reject_wrong_artifacts(tmp_path: Path) -> None:
+    mapping = tmp_path / "mapping.csv"
+    mapping.write_text("label_id,step_unique_id\n0,10\n", encoding="utf-8")
+    metadata_path = mapping.with_suffix(".csv.metadata.json")
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "stage": "raw_candidate_pruning",
+                "source_split": "train",
+                "mapping_sha256": file_sha256(mapping),
+            }
+        ),
+        encoding="utf-8",
+    )
+    _validate_candidate_mapping(mapping)
+    with pytest.raises(ValueError, match="final_usable_vocabulary"):
+        _validate_final_mapping(mapping)
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["mapping_sha256"] = "wrong"
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="raw_candidate_pruning"):
+        _validate_candidate_mapping(mapping)
 
 
 def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:
@@ -143,6 +176,19 @@ def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:
     mapping = tmp_path / "mapping.csv"
     mapping.write_text(
         "label_id,step_unique_id,step_name\n0,10,stir mixture\n", encoding="utf-8"
+    )
+    mapping.with_suffix(".csv.metadata.json").write_text(
+        json.dumps(
+            {
+                "stage": "raw_candidate_pruning",
+                "source_split": "train",
+                "mapping_sha256": file_sha256(mapping),
+                "train_annotations_sha256": file_sha256(
+                    annotations / "keystep_train.json"
+                ),
+            }
+        ),
+        encoding="utf-8",
     )
     output = tmp_path / "artifacts"
 

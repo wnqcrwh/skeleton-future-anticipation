@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import socket
 import time
 import warnings
 from collections import Counter, defaultdict
@@ -14,13 +15,16 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Sampler
 
 from .config import SkeletonFutureConfig
 from .ego_exo4d import (
     REQUIRED_HORIZONS,
+    CorePreflightContract,
     EgoExo4DAnticipationDataset,
+    annotation_key,
     build_annotation_groups,
     build_annotation_sample_manifest,
     build_anticipation_windows,
@@ -35,6 +39,7 @@ from .ego_exo4d import (
     load_observation_pose,
     load_prototype_metadata,
     load_take_streams,
+    load_usable_annotation_manifest,
     observation_pose_coverage,
     observation_pose_passes,
     read_video_frames,
@@ -113,6 +118,53 @@ class EpochWeightedAnnotationSampler(Sampler[int]):
             replacement=True,
             generator=generator,
         ).tolist()
+        return iter(self.last_indices)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+class NaturalDistributedAnnotationSampler(Sampler[int]):
+    """One deterministic global permutation, truncated to complete global batches."""
+
+    def __init__(
+        self,
+        length: int,
+        annotations_per_gpu: int,
+        base_seed: int,
+        global_rank: int,
+        world_size: int,
+    ) -> None:
+        if (
+            length < 0
+            or annotations_per_gpu < 1
+            or base_seed < 0
+            or global_rank < 0
+            or world_size < 1
+            or global_rank >= world_size
+        ):
+            raise ValueError("natural sampler arguments are invalid")
+        global_batch = annotations_per_gpu * world_size
+        self.usable_length = length - length % global_batch
+        self.num_samples = self.usable_length // world_size
+        self.length = length
+        self.base_seed = base_seed
+        self.rank = global_rank
+        self.world_size = world_size
+        self.epoch = 0
+        self.last_indices: list[int] = []
+
+    def set_epoch(self, epoch: int) -> None:
+        if epoch < 0:
+            raise ValueError("epoch must be non-negative")
+        self.epoch = epoch
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(
+            deterministic_seed(self.base_seed, self.epoch, 0, "sampler")
+        )
+        permutation = torch.randperm(self.length, generator=generator)[: self.usable_length]
+        self.last_indices = permutation[self.rank :: self.world_size].tolist()
         return iter(self.last_indices)
 
     def __len__(self) -> int:
@@ -206,17 +258,23 @@ def _sqrt_inverse_frequency_weights(label_ids: list[int], num_classes: int) -> t
 
 
 def _validate_train_class_coverage(
-    mapping: dict[int, int], class_counts: torch.Tensor, *, smoke_run: bool
+    mapping: dict[int, int],
+    class_counts: torch.Tensor,
+    *,
+    min_count: int = 1,
+    smoke_run: bool,
 ) -> list[int]:
-    missing_label_ids = set((class_counts == 0).nonzero(as_tuple=False).flatten().tolist())
+    if min_count < 1:
+        raise ValueError("minimum class count must be positive")
+    missing_label_ids = set((class_counts < min_count).nonzero(as_tuple=False).flatten().tolist())
     missing_step_ids = sorted(
         step_id for step_id, label_id in mapping.items() if label_id in missing_label_ids
     )
     if missing_step_ids and not smoke_run:
         missing = ", ".join(str(step_id) for step_id in missing_step_ids)
         raise ValueError(
-            f"{len(missing_step_ids)} mapped classes have no usable training windows "
-            f"after video/pose preflight; missing step_unique_id values: {missing}"
+            f"{len(missing_step_ids)} mapped classes have fewer than {min_count} frozen "
+            f"training annotations; step_unique_id values: {missing}"
         )
     if missing_step_ids:
         warnings.warn(
@@ -346,7 +404,8 @@ def run_epoch(
                 )
         for name, value in losses.items():
             if value.ndim == 0:
-                loss_sums[name] += float(value.detach()) * batch_size
+                scale = 1 if name.endswith(("_sum", "_count")) else batch_size
+                loss_sums[name] += float(value.detach()) * scale
         if hand_gradient_norm is not None:
             loss_sums["hand_gradient_norm"] += float(hand_gradient_norm) * batch_size
 
@@ -371,7 +430,17 @@ def run_epoch(
         values = torch.tensor([loss_sums.get(name, 0.0) for name in names], device=device)
         dist.all_reduce(values)
         loss_sums = defaultdict(float, dict(zip(names, values.tolist(), strict=True)))
-    metrics = {name: value / annotations for name, value in loss_sums.items()}
+    metrics = {
+        name: value if name.endswith(("_sum", "_count")) else value / annotations
+        for name, value in loss_sums.items()
+    }
+    raw_prefixes = {
+        name[: -len("_sum")] for name in loss_sums if name.endswith("_sum")
+    } & {name[: -len("_count")] for name in loss_sums if name.endswith("_count")}
+    for prefix in raw_prefixes:
+        metrics[prefix] = loss_sums[f"{prefix}_sum"] / max(
+            loss_sums[f"{prefix}_count"], 1
+        )
     metrics.update(
         {
             "top1": top1 / examples,
@@ -458,15 +527,6 @@ def _build_samples(
                 reason = "invalid_pose_or_camera"
                 passed.append(False)
                 continue
-            frame_coverage, joint_coverage = observation_pose_coverage(pose)
-            if frame_coverage < min_observation_frame_coverage:
-                reason = "insufficient_observation_frames"
-                passed.append(False)
-                continue
-            if joint_coverage < min_observation_joint_coverage:
-                reason = "insufficient_observation_joints"
-                passed.append(False)
-                continue
             if not observation_pose_passes(
                 pose,
                 mode=pose_filter_mode,
@@ -474,7 +534,17 @@ def _build_samples(
                 min_joint_coverage=min_observation_joint_coverage,
                 part_thresholds=part_thresholds,
             ):
-                reason = "part_aware_pose_filter"
+                if pose_filter_mode == "legacy":
+                    frame_coverage, joint_coverage = observation_pose_coverage(pose)
+                    reason = (
+                        "insufficient_observation_frames"
+                        if frame_coverage < min_observation_frame_coverage
+                        else "insufficient_observation_joints"
+                        if joint_coverage < min_observation_joint_coverage
+                        else "legacy_pose_filter"
+                    )
+                else:
+                    reason = "part_aware_pose_filter"
                 passed.append(False)
                 continue
             if production_groups:
@@ -499,6 +569,71 @@ def _build_samples(
     return usable, dict(rejected)
 
 
+def _build_samples_from_manifest(
+    manifest_path: Path,
+    annotations: Path,
+    mapping_path: Path,
+    mapping: dict[int, int],
+    takes_path: Path,
+    streams: dict,
+    *,
+    split: str,
+    contract: CorePreflightContract,
+    data_root: Path,
+    body_pose_dir: Path,
+    camera_pose_dir: Path,
+    limit: int | None,
+) -> list:
+    """Materialize exactly the frozen identities; never silently reselect samples."""
+
+    _, entries = load_usable_annotation_manifest(
+        manifest_path,
+        expected_split=split,
+        expected_mapping_sha256=file_sha256(mapping_path),
+        expected_annotations_sha256=file_sha256(annotations),
+        expected_takes_sha256=file_sha256(takes_path),
+        expected_contract=contract,
+    )
+    segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
+    groups = build_annotation_groups(
+        build_anticipation_windows(
+            segments,
+            observation_seconds=contract.observation_frames / contract.model_fps,
+            horizons=contract.required_horizons,
+        )
+    )
+    materialized = build_annotation_sample_manifest(
+        groups,
+        streams,
+        data_root=data_root,
+        body_pose_dir=body_pose_dir,
+        camera_pose_dir=camera_pose_dir,
+        require_pose=True,
+    )
+    by_key = {annotation_key(item.group.segment): item for item in materialized}
+    selected = []
+    for entry in entries:
+        item = by_key.get(entry.annotation_key)
+        if item is None:
+            raise ValueError(f"{split} manifest annotation cannot materialize: {entry.annotation_key}")
+        segment = item.group.segment
+        if (
+            segment.take_uid != entry.take_uid
+            or segment.step_unique_id != entry.step_unique_id
+            or segment.target_id != entry.label_id
+        ):
+            raise ValueError(f"{split} manifest entry does not match the source annotation")
+        missing_video = next(
+            (sample.exo_video for sample in item.horizons if not sample.exo_video.is_file()), None
+        )
+        if missing_video is not None:
+            raise ValueError(f"{split} manifest video is unavailable: {missing_video}")
+        selected.append(item)
+    if limit is not None:
+        selected = selected[:limit]
+    return selected
+
+
 def _load_targets(path: Path | None) -> tuple[dict | None, dict[str, Any] | None]:
     if path is None:
         return None, None
@@ -511,6 +646,8 @@ def _validate_target_metadata(
     mapping_sha256: str,
     annotations_sha256: str,
     takes_sha256: str,
+    usable_manifest_sha256: str,
+    contract: CorePreflightContract,
     config: SkeletonFutureConfig,
     horizons: tuple[float, ...],
     name: str,
@@ -521,6 +658,9 @@ def _validate_target_metadata(
         "mapping_sha256": mapping_sha256,
         "annotations_sha256": annotations_sha256,
         "takes_sha256": takes_sha256,
+        "usable_manifest_sha256": usable_manifest_sha256,
+        "preflight_contract": contract.to_dict(),
+        "split": name,
         "observation_frames": config.observation_frames,
         "model_fps": float(config.fps),
         "scout_frames": config.scout_frames,
@@ -556,10 +696,21 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "dinov2_source",
         "world_size",
         "annotations_per_gpu",
+        "optimizer_updates_per_epoch",
         "sampling_unit",
         "base_seed",
         "required_horizons",
         "hand_refinement",
+        "ddp",
+        "execution_mode",
+        "train_usable_manifest_sha256",
+        "val_usable_manifest_sha256",
+        "preflight_contract",
+        "seed",
+        "hand_select_weight",
+        "hand_wrist_weight",
+        "hand_semantic_weight",
+        "hand_pose_teacher_weight",
     )
     mismatched = [key for key in invariant_keys if previous.get(key) != current.get(key)]
     if mismatched:
@@ -604,6 +755,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--label-mapping", type=Path, required=True)
     parser.add_argument("--train-annotations", type=Path, required=True)
     parser.add_argument("--val-annotations", type=Path, required=True)
+    parser.add_argument("--train-usable-manifest", type=Path, required=True)
+    parser.add_argument("--val-usable-manifest", type=Path, required=True)
     parser.add_argument("--train-body-pose-dir", type=Path, required=True)
     parser.add_argument("--train-camera-pose-dir", type=Path, required=True)
     parser.add_argument("--val-body-pose-dir", type=Path, required=True)
@@ -614,6 +767,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("runs/default"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--annotations-per-gpu", type=int, default=1)
     parser.add_argument("--batch-size", type=int, dest="legacy_batch_size")
@@ -622,7 +776,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--x3d-lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--grounding-weight", type=float, default=0.2)
+    parser.add_argument("--grounding-weight", type=float, default=0.0)
     parser.add_argument("--hand-refinement", choices=("none", "rgb-forecast"), default="none")
     parser.add_argument("--hand-select-weight", type=float, default=0.1)
     parser.add_argument("--hand-wrist-weight", type=float, default=0.2)
@@ -652,8 +806,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
+def _train_worker(args: argparse.Namespace) -> None:
     if args.legacy_batch_size is not None:
         if args.annotations_per_gpu != 1:
             raise ValueError("use only --annotations-per-gpu")
@@ -677,6 +830,10 @@ def main(argv: list[str] | None = None) -> None:
         < 0
     ):
         raise ValueError("hand loss weights must be non-negative")
+    if args.train_hand_pose_dir is not None or args.val_hand_pose_dir is not None:
+        raise ValueError(
+            "hand pose directories were supplied, but the optional HandPose loader is not implemented"
+        )
     if args.hand_pose_teacher_weight:
         raise ValueError(
             "the optional 42-point HandPose API is reserved but its teacher encoder is not enabled"
@@ -711,8 +868,33 @@ def main(argv: list[str] | None = None) -> None:
         mapping_metadata.get("stage") != "final_usable_vocabulary"
         or mapping_metadata.get("source_split") != "train"
         or mapping_metadata.get("mapping_sha256") != mapping_sha256
+        or mapping_metadata.get("train_annotations_sha256")
+        != file_sha256(args.train_annotations)
+        or mapping_metadata.get("takes_sha256") != file_sha256(args.takes)
+        or mapping_metadata.get("num_classes") != len(mapping)
     ):
         raise ValueError("training label mapping is not the train-only final usable vocabulary")
+    mapping_contract = CorePreflightContract.from_mapping(
+        mapping_metadata.get("preflight_contract", {})
+    )
+    if any(
+        mapping_metadata.get(name) != value
+        for name, value in mapping_contract.to_dict().items()
+    ):
+        raise ValueError("final mapping contains inconsistent preflight contract metadata")
+    current_contract = CorePreflightContract(
+        required_horizons=horizons,
+        observation_frames=config.observation_frames,
+        model_fps=float(config.fps),
+        source_pose_fps=float(args.source_pose_fps),
+        pose_filter_mode=args.pose_filter_mode,
+        min_observation_frame_coverage=float(args.min_observation_frame_coverage),
+        min_observation_joint_coverage=float(args.min_observation_joint_coverage),
+        part_thresholds=part_thresholds,
+        min_usable_annotation_count=mapping_contract.min_usable_annotation_count,
+    )
+    if current_contract != mapping_contract:
+        raise ValueError("training preflight settings differ from the final mapping contract")
     prototypes = load_action_text_prototypes(
         args.prototypes,
         num_classes=config.num_classes,
@@ -722,39 +904,33 @@ def main(argv: list[str] | None = None) -> None:
     if prototype_metadata.get("mapping_sha256") != mapping_sha256:
         raise ValueError("prototype artifact was generated from a different label mapping")
     streams = load_take_streams(args.takes)
-    train_samples, train_rejected = _build_samples(
+    train_samples = _build_samples_from_manifest(
+        args.train_usable_manifest,
         args.train_annotations,
+        args.label_mapping,
         mapping,
+        args.takes,
         streams,
+        split="train",
+        contract=current_contract,
         data_root=args.data_root,
         body_pose_dir=args.train_body_pose_dir,
         camera_pose_dir=args.train_camera_pose_dir,
-        horizons=horizons,
-        observation_frames=config.observation_frames,
-        model_fps=config.fps,
-        source_pose_fps=args.source_pose_fps,
-        min_observation_frame_coverage=args.min_observation_frame_coverage,
-        min_observation_joint_coverage=args.min_observation_joint_coverage,
         limit=args.limit_train_samples,
-        pose_filter_mode=args.pose_filter_mode,
-        part_thresholds=part_thresholds,
     )
-    val_samples, val_rejected = _build_samples(
+    val_samples = _build_samples_from_manifest(
+        args.val_usable_manifest,
         args.val_annotations,
+        args.label_mapping,
         mapping,
+        args.takes,
         streams,
+        split="val",
+        contract=current_contract,
         data_root=args.data_root,
         body_pose_dir=args.val_body_pose_dir,
         camera_pose_dir=args.val_camera_pose_dir,
-        horizons=horizons,
-        observation_frames=config.observation_frames,
-        model_fps=config.fps,
-        source_pose_fps=args.source_pose_fps,
-        min_observation_frame_coverage=args.min_observation_frame_coverage,
-        min_observation_joint_coverage=args.min_observation_joint_coverage,
         limit=args.limit_val_samples,
-        pose_filter_mode=args.pose_filter_mode,
-        part_thresholds=part_thresholds,
     )
     if not train_samples or not val_samples:
         raise ValueError("no complete train/validation samples match the downloaded takes")
@@ -764,7 +940,10 @@ def main(argv: list[str] | None = None) -> None:
     val_class_counts = _class_counts(val_label_ids, config.num_classes)
     smoke_run = args.limit_train_samples is not None or args.max_batches is not None
     missing_train_step_ids = _validate_train_class_coverage(
-        mapping, train_class_counts, smoke_run=smoke_run
+        mapping,
+        train_class_counts,
+        min_count=current_contract.min_usable_annotation_count,
+        smoke_run=smoke_run,
     )
 
     train_targets, train_target_metadata = _load_targets(args.train_interaction_targets)
@@ -774,6 +953,8 @@ def main(argv: list[str] | None = None) -> None:
         mapping_sha256=mapping_sha256,
         annotations_sha256=file_sha256(args.train_annotations),
         takes_sha256=file_sha256(args.takes),
+        usable_manifest_sha256=file_sha256(args.train_usable_manifest),
+        contract=current_contract,
         config=config,
         horizons=horizons,
         name="train",
@@ -783,6 +964,8 @@ def main(argv: list[str] | None = None) -> None:
         mapping_sha256=mapping_sha256,
         annotations_sha256=file_sha256(args.val_annotations),
         takes_sha256=file_sha256(args.takes),
+        usable_manifest_sha256=file_sha256(args.val_usable_manifest),
+        contract=current_contract,
         config=config,
         horizons=horizons,
         name="validation",
@@ -822,21 +1005,35 @@ def main(argv: list[str] | None = None) -> None:
         "num_workers": args.workers,
         "pin_memory": device.type == "cuda",
     }
-    steps_per_epoch = math.ceil(
-        len(train_dataset) / (distributed.world_size * args.annotations_per_gpu)
-    )
-    samples_per_rank = steps_per_epoch * args.annotations_per_gpu
-    weights = (
-        _sqrt_inverse_frequency_weights(train_label_ids, config.num_classes)
-        if args.train_sampling == "sqrt-balanced"
-        else torch.ones(len(train_dataset), dtype=torch.float64)
-    )
-    train_sampler = EpochWeightedAnnotationSampler(
-        weights,
-        samples_per_rank,
-        args.seed,
-        distributed.rank,
-        distributed.world_size,
+    global_batch_size = distributed.world_size * args.annotations_per_gpu
+    if args.train_sampling == "sqrt-balanced":
+        steps_per_epoch = math.ceil(len(train_dataset) / global_batch_size)
+        samples_per_rank = steps_per_epoch * args.annotations_per_gpu
+        train_sampler: EpochWeightedAnnotationSampler | NaturalDistributedAnnotationSampler = (
+            EpochWeightedAnnotationSampler(
+                _sqrt_inverse_frequency_weights(train_label_ids, config.num_classes),
+                samples_per_rank,
+                args.seed,
+                distributed.rank,
+                distributed.world_size,
+            )
+        )
+    else:
+        steps_per_epoch = len(train_dataset) // global_batch_size
+        train_sampler = NaturalDistributedAnnotationSampler(
+            len(train_dataset),
+            args.annotations_per_gpu,
+            args.seed,
+            distributed.rank,
+            distributed.world_size,
+        )
+        samples_per_rank = len(train_sampler)
+    if steps_per_epoch < 1:
+        raise ValueError("training set is smaller than one complete global annotation batch")
+    optimizer_updates_per_epoch = (
+        steps_per_epoch
+        if args.max_batches is None
+        else min(steps_per_epoch, args.max_batches)
     )
     train_loader = DataLoader(
         train_dataset,
@@ -851,18 +1048,29 @@ def main(argv: list[str] | None = None) -> None:
         **loader_options,
     )
 
-    dinov2 = torch.hub.load(
-        args.dinov2_repo,
-        args.dinov2_model,
-        source=args.dinov2_source,
-        trust_repo=True,
-    )
+    def load_pretrained_backbones():
+        dinov2_model = torch.hub.load(
+            args.dinov2_repo,
+            args.dinov2_model,
+            source=args.dinov2_source,
+            trust_repo=True,
+        )
+        x3d_model = X3DFeatureEncoder.load_pretrained_x3d_s(
+            output_dim=config.video_dim, input_fps=config.fps
+        )
+        return dinov2_model, x3d_model
+
+    if distributed.is_rank0:
+        dinov2, x3d = load_pretrained_backbones()
+        if dist.is_initialized():
+            dist.barrier()
+    else:
+        dist.barrier()
+        dinov2, x3d = load_pretrained_backbones()
     model = SkeletonFutureAnticipator(
         config,
         scene_encoder=DINOv2Encoder(dinov2),
-        local_video_encoder=X3DFeatureEncoder.load_pretrained_x3d_s(
-            output_dim=config.video_dim, input_fps=config.fps
-        ),
+        local_video_encoder=x3d,
         class_text_embeddings=prototypes,
     ).to(device)
     train_criterion = SkeletonFutureLoss(
@@ -878,6 +1086,7 @@ def main(argv: list[str] | None = None) -> None:
         hand_select_weight=args.hand_select_weight,
         hand_wrist_weight=args.hand_wrist_weight,
         hand_semantic_weight=args.hand_semantic_weight,
+        distributed_backward=False,
     ).to(device)
 
     x3d_parameters = [
@@ -924,6 +1133,10 @@ def main(argv: list[str] | None = None) -> None:
             "base_seed": args.seed,
             "required_horizons": list(REQUIRED_HORIZONS),
             "final_mapping_sha256": mapping_sha256,
+            "train_usable_manifest_sha256": file_sha256(args.train_usable_manifest),
+            "val_usable_manifest_sha256": file_sha256(args.val_usable_manifest),
+            "preflight_contract": current_contract.to_dict(),
+            "optimizer_updates_per_epoch": optimizer_updates_per_epoch,
         }
     )
     start_epoch = 0
@@ -978,6 +1191,8 @@ def main(argv: list[str] | None = None) -> None:
                     * args.annotations_per_gpu
                     * 4,
                     "steps_per_epoch": steps_per_epoch,
+                    "optimizer_updates_per_epoch": optimizer_updates_per_epoch,
+                    "batches_per_rank": len(train_loader),
                     "global_annotation_draws_per_epoch": samples_per_rank * distributed.world_size,
                     "train_samples": len(train_dataset),
                     "val_samples": len(val_dataset),
@@ -986,8 +1201,8 @@ def main(argv: list[str] | None = None) -> None:
                     "val_classes_present": int((val_class_counts > 0).sum()),
                     "missing_train_step_unique_ids": missing_train_step_ids,
                     "train_sampling": args.train_sampling,
-                    "train_preflight_rejected": train_rejected,
-                    "val_preflight_rejected": val_rejected,
+                    "train_usable_manifest": str(args.train_usable_manifest),
+                    "val_usable_manifest": str(args.val_usable_manifest),
                     "grounding": train_targets is not None and args.grounding_weight > 0,
                     "train_grounding_samples": sum(
                         any(
@@ -1071,6 +1286,79 @@ def main(argv: list[str] | None = None) -> None:
             )
     if distributed.initialized_here:
         dist.destroy_process_group()
+
+
+@dataclass(frozen=True)
+class ExecutionMode:
+    kind: str
+    world_size: int
+
+
+def resolve_execution_mode(
+    args: argparse.Namespace,
+    *,
+    cuda_count: int | None = None,
+    environment: dict[str, str] | None = None,
+) -> ExecutionMode:
+    """Resolve single, external torchrun, or local CUDA spawn execution."""
+
+    env = os.environ if environment is None else environment
+    explicit_cuda_index = args.device.startswith("cuda:")
+    if args.ddp == "on" and explicit_cuda_index:
+        raise ValueError("--ddp on cannot be combined with an explicit CUDA device index")
+    external_world_size = int(env.get("WORLD_SIZE", "1"))
+    if external_world_size > 1:
+        if args.ddp == "off":
+            raise ValueError("--ddp off cannot be used inside an external distributed launch")
+        return ExecutionMode("external", external_world_size)
+    count = torch.cuda.device_count() if cuda_count is None else cuda_count
+    cuda_eligible = args.device in {"auto", "cuda"}
+    if args.ddp == "off":
+        return ExecutionMode("single", 1)
+    if args.ddp == "on":
+        if not cuda_eligible or count < 2:
+            raise ValueError("--ddp on requires at least two visible CUDA devices")
+        return ExecutionMode("local", count)
+    if explicit_cuda_index:
+        return ExecutionMode("single", 1)
+    if cuda_eligible and count >= 2:
+        return ExecutionMode("local", count)
+    return ExecutionMode("single", 1)
+
+
+def _local_spawn_worker(
+    local_rank: int,
+    world_size: int,
+    args: argparse.Namespace,
+    master_port: int,
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(master_port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(local_rank)
+    os.environ["LOCAL_RANK"] = str(local_rank)
+    _train_worker(args)
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    mode = resolve_execution_mode(args)
+    args.execution_mode = mode.kind
+    if mode.kind == "local":
+        mp.spawn(
+            _local_spawn_worker,
+            args=(mode.world_size, args, _free_local_port()),
+            nprocs=mode.world_size,
+            join=True,
+        )
+    else:
+        _train_worker(args)
 
 
 if __name__ == "__main__":

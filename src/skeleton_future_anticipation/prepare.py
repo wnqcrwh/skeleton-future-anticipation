@@ -18,6 +18,8 @@ from .ego_exo4d import (
     INTERACTION_TARGET_FORMAT_VERSION,
     PROTOTYPE_FORMAT_VERSION,
     REQUIRED_HORIZONS,
+    USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION,
+    CorePreflightContract,
     EgoExo4DAnnotationSample,
     annotation_key,
     build_action_text_prototypes,
@@ -35,6 +37,7 @@ from .ego_exo4d import (
     load_label_mapping,
     load_observation_pose,
     load_take_streams,
+    load_usable_annotation_manifest,
     observation_pose_passes,
     observation_pose_quality,
     read_video_frames,
@@ -56,18 +59,99 @@ def _atomic_torch_save(value: Any, path: Path) -> None:
     temporary.replace(path)
 
 
-def _validate_final_mapping(path: Path) -> dict[str, Any]:
+def _validate_mapping_stage(path: Path, *, expected_stage: str) -> dict[str, Any]:
     metadata_path = path.with_suffix(path.suffix + ".metadata.json")
     if not metadata_path.is_file():
-        raise ValueError("artifact generation requires final mapping metadata")
+        raise ValueError("mapping metadata is required")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if (
-        metadata.get("stage") != "final_usable_vocabulary"
+        metadata.get("stage") != expected_stage
         or metadata.get("source_split") != "train"
         or metadata.get("mapping_sha256") != file_sha256(path)
     ):
-        raise ValueError("mapping is not the train-only final usable vocabulary")
+        raise ValueError(f"mapping is not a valid {expected_stage} artifact")
     return metadata
+
+
+def _validate_candidate_mapping(
+    path: Path, *, train_annotations: Path | None = None
+) -> dict[str, Any]:
+    metadata = _validate_mapping_stage(path, expected_stage="raw_candidate_pruning")
+    if train_annotations is not None and metadata.get("train_annotations_sha256") != file_sha256(
+        train_annotations
+    ):
+        raise ValueError("candidate mapping was generated from different train annotations")
+    return metadata
+
+
+def _validate_final_mapping(path: Path) -> dict[str, Any]:
+    metadata = _validate_mapping_stage(path, expected_stage="final_usable_vocabulary")
+    contract = CorePreflightContract.from_mapping(metadata.get("preflight_contract", {}))
+    if metadata.get("num_classes") != len(load_label_mapping(path)):
+        raise ValueError("final mapping class count does not match its metadata")
+    contract_dict = contract.to_dict()
+    if metadata.get("preflight_contract") != contract_dict or any(
+        metadata.get(name) != value for name, value in contract_dict.items()
+    ):
+        raise ValueError("final mapping preflight contract is not canonical")
+    return metadata
+
+
+def _preflight_contract(
+    args: argparse.Namespace, config: SkeletonFutureConfig
+) -> CorePreflightContract:
+    return CorePreflightContract(
+        required_horizons=REQUIRED_HORIZONS,
+        observation_frames=config.observation_frames,
+        model_fps=float(config.fps),
+        source_pose_fps=float(args.source_pose_fps),
+        pose_filter_mode=args.pose_filter_mode,
+        min_observation_frame_coverage=float(args.min_observation_frame_coverage),
+        min_observation_joint_coverage=float(args.min_observation_joint_coverage),
+        part_thresholds=_parse_part_thresholds(args.part_threshold),
+        min_usable_annotation_count=args.min_count,
+    )
+
+
+def _write_usable_manifest(
+    path: Path,
+    *,
+    split: str,
+    mapping_path: Path,
+    annotations_path: Path,
+    takes_path: Path,
+    contract: CorePreflightContract,
+    samples: Sequence[EgoExo4DAnnotationSample],
+    step_to_label: dict[int, int] | None = None,
+) -> None:
+    entries = [
+        {
+            "annotation_key": annotation_key(item.group.segment),
+            "take_uid": item.group.segment.take_uid,
+            "step_unique_id": item.group.segment.step_unique_id,
+            "label_id": (
+                item.group.segment.target_id
+                if step_to_label is None
+                else step_to_label[item.group.segment.step_unique_id]
+            ),
+        }
+        for item in sorted(samples, key=lambda item: annotation_key(item.group.segment))
+    ]
+    artifact = {
+        "metadata": {
+            "format_version": USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION,
+            "stage": "fixed_usable_annotation_manifest",
+            "split": split,
+            "mapping_sha256": file_sha256(mapping_path),
+            "annotations_sha256": file_sha256(annotations_path),
+            "takes_sha256": file_sha256(takes_path),
+            "preflight_contract": contract.to_dict(),
+            "num_annotations": len(entries),
+        },
+        "entries": entries,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def _encode_text(
@@ -188,8 +272,18 @@ def _prototype_command(args: argparse.Namespace) -> None:
 def _prototype_audit_command(args: argparse.Namespace) -> None:
     """Audit final train prototypes before considering a context prototype bank."""
 
-    _validate_final_mapping(args.label_mapping)
+    mapping_metadata = _validate_final_mapping(args.label_mapping)
     mapping = load_label_mapping(args.label_mapping)
+    _, usable_entries = load_usable_annotation_manifest(
+        args.train_usable_manifest,
+        expected_split="train",
+        expected_mapping_sha256=file_sha256(args.label_mapping),
+        expected_annotations_sha256=file_sha256(args.train_annotations),
+        expected_contract=CorePreflightContract.from_mapping(
+            mapping_metadata["preflight_contract"]
+        ),
+    )
+    usable_by_key = {entry.annotation_key: entry for entry in usable_entries}
     descriptions = load_label_descriptions(args.label_mapping)
     artifact = torch.load(args.prototypes, map_location="cpu", weights_only=True)
     prototypes = artifact.get("prototypes") if isinstance(artifact, dict) else None
@@ -204,9 +298,25 @@ def _prototype_audit_command(args: argparse.Namespace) -> None:
     )
     scenario_counts: defaultdict[int, Counter[str]] = defaultdict(Counter)
     names_to_steps: defaultdict[str, set[int]] = defaultdict(set)
+    materialized_keys: set[str] = set()
     for segment in segments:
+        key = annotation_key(segment)
+        entry = usable_by_key.get(key)
+        if entry is None:
+            continue
+        if (
+            entry.step_unique_id != segment.step_unique_id
+            or entry.label_id != segment.target_id
+            or entry.take_uid != segment.take_uid
+        ):
+            raise ValueError("train usable manifest entry does not match raw annotation")
+        if key in materialized_keys:
+            continue
+        materialized_keys.add(key)
         scenario_counts[segment.step_unique_id][segment.scenario] += 1
         names_to_steps[segment.step_name.strip().casefold()].add(segment.step_unique_id)
+    if materialized_keys != set(usable_by_key):
+        raise ValueError("not every train usable manifest entry materialized for prototype audit")
     inverse_mapping = {label_id: step_id for step_id, label_id in mapping.items()}
 
     def collision_pairs(threshold: float) -> list[dict[str, Any]]:
@@ -224,6 +334,7 @@ def _prototype_audit_command(args: argparse.Namespace) -> None:
 
     report = {
         "mapping_sha256": file_sha256(args.label_mapping),
+        "train_usable_manifest_sha256": file_sha256(args.train_usable_manifest),
         "prototype_mapping_sha256": artifact.get("metadata", {}).get("mapping_sha256"),
         "exact_duplicate_step_name_groups": [
             {"step_name": name, "step_unique_ids": sorted(step_ids)}
@@ -416,6 +527,10 @@ def _parse_part_thresholds(values: Sequence[str]) -> dict[str, float] | None:
 def _select_takes_command(args: argparse.Namespace) -> None:
     """Run pose-only 4/4 preflight and emit audit-driven candidate takes."""
 
+    _validate_candidate_mapping(
+        args.label_mapping,
+        train_annotations=args.data_root / "annotations/keystep_train.json",
+    )
     mapping = load_label_mapping(args.label_mapping)
     config = SkeletonFutureConfig(num_classes=len(mapping))
     streams = load_take_streams(args.data_root / "takes.json")
@@ -589,11 +704,12 @@ def _select_takes_command(args: argparse.Namespace) -> None:
 def _final_mapping_command(args: argparse.Namespace) -> None:
     """Build the train-only vocabulary from exact 4/4 RGB+pose usable annotations."""
 
+    _validate_candidate_mapping(
+        args.candidate_label_mapping, train_annotations=args.train_annotations
+    )
     candidate_mapping = load_label_mapping(args.candidate_label_mapping)
-    part_thresholds = _parse_part_thresholds(args.part_threshold)
-    if args.pose_filter_mode == "part-aware" and not part_thresholds:
-        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
     config = SkeletonFutureConfig(num_classes=len(candidate_mapping))
+    contract = _preflight_contract(args, config)
     streams = load_take_streams(args.takes)
     segments = load_keystep_segments(
         args.train_annotations, label_mapping=candidate_mapping, skip_invalid=True
@@ -617,13 +733,13 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
     )
     pose_qualified, _, rejected = _pose_preflight(
         samples,
-        observation_frames=config.observation_frames,
-        model_fps=config.fps,
-        source_pose_fps=args.source_pose_fps,
-        filter_mode=args.pose_filter_mode,
-        min_frame_coverage=args.min_observation_frame_coverage,
-        min_joint_coverage=args.min_observation_joint_coverage,
-        part_thresholds=part_thresholds,
+        observation_frames=contract.observation_frames,
+        model_fps=contract.model_fps,
+        source_pose_fps=contract.source_pose_fps,
+        filter_mode=contract.pose_filter_mode,
+        min_frame_coverage=contract.min_observation_frame_coverage,
+        min_joint_coverage=contract.min_observation_joint_coverage,
+        part_thresholds=contract.part_thresholds,
     )
     pose_counts = Counter(item.group.segment.step_unique_id for item in pose_qualified)
     usable: list[EgoExo4DAnnotationSample] = []
@@ -647,7 +763,9 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
 
     usable_counts = Counter(item.group.segment.step_unique_id for item in usable)
     selected = sorted(
-        step_id for step_id, count in usable_counts.items() if count >= args.min_count
+        step_id
+        for step_id, count in usable_counts.items()
+        if count >= contract.min_usable_annotation_count
     )
     if not selected:
         raise ValueError("no class has enough 4/4 RGB+pose usable train annotations")
@@ -673,13 +791,19 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         for label_id, step_id in enumerate(selected)
     ]
     _write_csv(args.output, rows, tuple(rows[0]))
+    selected_set = set(selected)
+    final_usable = [
+        item for item in usable if item.group.segment.step_unique_id in selected_set
+    ]
+    final_step_to_label = {step_id: label_id for label_id, step_id in enumerate(selected)}
     metadata = {
         "stage": "final_usable_vocabulary",
         "source_split": "train",
-        "min_usable_annotation_count": args.min_count,
-        "required_horizons": list(REQUIRED_HORIZONS),
         "candidate_mapping_sha256": file_sha256(args.candidate_label_mapping),
         "train_annotations_sha256": file_sha256(args.train_annotations),
+        "takes_sha256": file_sha256(args.takes),
+        "preflight_contract": contract.to_dict(),
+        **contract.to_dict(),
         "mapping_sha256": file_sha256(args.output),
         "num_classes": len(rows),
         "rejected": dict(rejected),
@@ -689,7 +813,109 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
     )
     stats_path = args.output.parent / "final_train_annotation_stats.csv"
     _write_csv(stats_path, rows, tuple(rows[0]))
-    print(json.dumps({"output": str(args.output), "num_classes": len(rows)}))
+    manifest_path = args.train_usable_manifest_output or (
+        args.output.parent / "final_train_usable_annotations.json"
+    )
+    _write_usable_manifest(
+        manifest_path,
+        split="train",
+        mapping_path=args.output,
+        annotations_path=args.train_annotations,
+        takes_path=args.takes,
+        contract=contract,
+        samples=final_usable,
+        step_to_label=final_step_to_label,
+    )
+    print(
+        json.dumps(
+            {
+                "output": str(args.output),
+                "train_usable_manifest": str(manifest_path),
+                "num_classes": len(rows),
+                "usable_annotations": len(final_usable),
+            }
+        )
+    )
+
+
+def _validation_manifest_command(args: argparse.Namespace) -> None:
+    """Freeze validation annotations under the final train preflight contract."""
+
+    mapping_metadata = _validate_final_mapping(args.label_mapping)
+    mapping = load_label_mapping(args.label_mapping)
+    contract = CorePreflightContract.from_mapping(mapping_metadata["preflight_contract"])
+    config = SkeletonFutureConfig(num_classes=len(mapping))
+    if (
+        config.observation_frames != contract.observation_frames
+        or float(config.fps) != contract.model_fps
+    ):
+        raise ValueError("current model geometry does not match the final mapping contract")
+    segments = load_keystep_segments(
+        args.val_annotations, label_mapping=mapping, skip_invalid=True
+    )
+    groups = build_annotation_groups(
+        build_anticipation_windows(
+            segments,
+            observation_seconds=contract.observation_frames / contract.model_fps,
+            horizons=contract.required_horizons,
+        )
+    )
+    samples = build_annotation_sample_manifest(
+        groups,
+        load_take_streams(args.takes),
+        data_root=args.data_root,
+        body_pose_dir=args.val_body_pose_dir,
+        camera_pose_dir=args.val_camera_pose_dir,
+        require_pose=True,
+    )
+    pose_qualified, _, rejected = _pose_preflight(
+        samples,
+        observation_frames=contract.observation_frames,
+        model_fps=contract.model_fps,
+        source_pose_fps=contract.source_pose_fps,
+        filter_mode=contract.pose_filter_mode,
+        min_frame_coverage=contract.min_observation_frame_coverage,
+        min_joint_coverage=contract.min_observation_joint_coverage,
+        part_thresholds=contract.part_thresholds,
+    )
+    usable: list[EgoExo4DAnnotationSample] = []
+    for item in pose_qualified:
+        try:
+            decoded = []
+            for sample in item.horizons:
+                timestamps = build_observation_timestamps(
+                    sample.window,
+                    num_frames=contract.observation_frames,
+                    fps=contract.model_fps,
+                )
+                _, valid = read_video_frames(sample.exo_video, timestamps)
+                decoded.append(bool(valid.all()))
+        except (OSError, RuntimeError, ValueError):
+            decoded = []
+        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
+            usable.append(item)
+        else:
+            rejected["not_4_of_4_rgb_decodable"] += 1
+    if not usable:
+        raise ValueError("no validation annotation satisfies the final preflight contract")
+    _write_usable_manifest(
+        args.output,
+        split="val",
+        mapping_path=args.label_mapping,
+        annotations_path=args.val_annotations,
+        takes_path=args.takes,
+        contract=contract,
+        samples=usable,
+    )
+    print(
+        json.dumps(
+            {
+                "output": str(args.output),
+                "usable_annotations": len(usable),
+                "rejected": dict(rejected),
+            }
+        )
+    )
 
 
 def _load_prompts(path: Path) -> dict[int, tuple[str, ...]]:
@@ -729,48 +955,49 @@ def _save_preview(
 
 def _target_command(args: argparse.Namespace) -> None:
     device = select_device(args.device)
-    horizons = tuple(sorted(float(value) for value in args.horizons))
-    if horizons != REQUIRED_HORIZONS:
-        raise ValueError(f"interaction targets require exactly {REQUIRED_HORIZONS}")
-    part_thresholds = _parse_part_thresholds(args.part_threshold)
-    if args.pose_filter_mode == "part-aware" and not part_thresholds:
-        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
     mapping = load_label_mapping(args.label_mapping)
-    _validate_final_mapping(args.label_mapping)
+    mapping_metadata = _validate_final_mapping(args.label_mapping)
+    contract = CorePreflightContract.from_mapping(mapping_metadata["preflight_contract"])
+    _, usable_entries = load_usable_annotation_manifest(
+        args.usable_manifest,
+        expected_split=args.split,
+        expected_mapping_sha256=file_sha256(args.label_mapping),
+        expected_annotations_sha256=file_sha256(args.annotations),
+        expected_takes_sha256=file_sha256(args.takes),
+        expected_contract=contract,
+    )
     prompts = _load_prompts(args.object_prompts)
     segments = load_keystep_segments(args.annotations, label_mapping=mapping, skip_invalid=True)
-    windows = build_anticipation_windows(segments, observation_seconds=4.0, horizons=horizons)
+    windows = build_anticipation_windows(
+        segments,
+        observation_seconds=contract.observation_frames / contract.model_fps,
+        horizons=contract.required_horizons,
+    )
     groups = build_annotation_groups(windows)
     annotation_samples = build_annotation_sample_manifest(
         groups,
         load_take_streams(args.takes),
         data_root=args.data_root,
-        body_pose_dir=args.body_pose_dir,
-        camera_pose_dir=args.camera_pose_dir,
-        require_pose=True,
+        body_pose_dir=args.data_root,
+        camera_pose_dir=args.data_root,
+        require_pose=False,
     )
-    pose_qualified, _, _ = _pose_preflight(
-        annotation_samples,
-        observation_frames=60,
-        model_fps=15,
-        source_pose_fps=args.source_pose_fps,
-        filter_mode=args.pose_filter_mode,
-        min_frame_coverage=args.min_observation_frame_coverage,
-        min_joint_coverage=args.min_observation_joint_coverage,
-        part_thresholds=part_thresholds,
-    )
-    usable_groups = []
-    for item in pose_qualified:
-        try:
-            exact_rgb = []
-            for sample in item.horizons:
-                timestamps = build_observation_timestamps(sample.window, num_frames=60, fps=15)
-                _, valid = read_video_frames(sample.exo_video, timestamps)
-                exact_rgb.append(bool(valid.all()))
-        except (OSError, RuntimeError, ValueError):
-            exact_rgb = []
-        if len(exact_rgb) == len(REQUIRED_HORIZONS) and all(exact_rgb):
-            usable_groups.append(item)
+    samples_by_key = {
+        annotation_key(item.group.segment): item for item in annotation_samples
+    }
+    usable_groups: list[EgoExo4DAnnotationSample] = []
+    for entry in usable_entries:
+        item = samples_by_key.get(entry.annotation_key)
+        if item is None:
+            raise ValueError(f"usable annotation cannot materialize: {entry.annotation_key}")
+        segment = item.group.segment
+        if (
+            segment.take_uid != entry.take_uid
+            or segment.step_unique_id != entry.step_unique_id
+            or segment.target_id != entry.label_id
+        ):
+            raise ValueError("usable annotation manifest does not match raw annotations")
+        usable_groups.append(item)
     if args.max_samples is not None:
         usable_groups = usable_groups[: args.max_samples]
     samples = [sample for item in usable_groups for sample in item.horizons]
@@ -786,14 +1013,17 @@ def _target_command(args: argparse.Namespace) -> None:
         "resize_scale": args.resize_scale,
         "brightness_scale": args.brightness_scale,
         "mapping_sha256": file_sha256(args.label_mapping),
+        "usable_manifest_sha256": file_sha256(args.usable_manifest),
+        "split": args.split,
         "prompts_sha256": file_sha256(args.object_prompts),
         "annotations_sha256": file_sha256(args.annotations),
         "takes_sha256": file_sha256(args.takes),
-        "observation_frames": 60,
-        "model_fps": 15.0,
+        "preflight_contract": contract.to_dict(),
+        "observation_frames": contract.observation_frames,
+        "model_fps": contract.model_fps,
         "scout_frames": 4,
         "patch_size": 14,
-        "horizons": list(REQUIRED_HORIZONS),
+        "horizons": list(contract.required_horizons),
     }
     detector = GroundingDinoDetector(
         args.model,
@@ -825,8 +1055,12 @@ def _target_command(args: argparse.Namespace) -> None:
         sample_key = interaction_target_key(sample)
         if sample_key in targets:
             continue
-        observation_times = build_observation_timestamps(sample.window, num_frames=60, fps=15)
-        indices = scout_frame_indices(60, 4)
+        observation_times = build_observation_timestamps(
+            sample.window,
+            num_frames=contract.observation_frames,
+            fps=contract.model_fps,
+        )
+        indices = scout_frame_indices(contract.observation_frames, 4)
         scout_times = torch.tensor(observation_times, dtype=torch.float64).index_select(0, indices)
         frames, valid = read_video_frames(sample.exo_video, scout_times.tolist())
         if not valid.all():
@@ -910,6 +1144,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     prototype_audit.add_argument("--label-mapping", type=Path, required=True)
     prototype_audit.add_argument("--prototypes", type=Path, required=True)
     prototype_audit.add_argument("--train-annotations", type=Path, required=True)
+    prototype_audit.add_argument("--train-usable-manifest", type=Path, required=True)
     prototype_audit.add_argument("--output", type=Path, required=True)
     prototype_audit.set_defaults(handler=_prototype_audit_command)
 
@@ -950,6 +1185,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     final_mapping.add_argument("--train-body-pose-dir", type=Path, required=True)
     final_mapping.add_argument("--train-camera-pose-dir", type=Path, required=True)
     final_mapping.add_argument("--output", type=Path, required=True)
+    final_mapping.add_argument("--train-usable-manifest-output", type=Path)
     final_mapping.add_argument("--min-count", type=int, default=10)
     final_mapping.add_argument("--source-pose-fps", type=float, default=30.0)
     final_mapping.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
@@ -960,27 +1196,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     final_mapping.add_argument("--part-threshold", action="append", default=[])
     final_mapping.set_defaults(handler=_final_mapping_command)
 
+    validation_manifest = subparsers.add_parser(
+        "validation-manifest",
+        help="freeze validation annotations under the final train preflight contract",
+    )
+    validation_manifest.add_argument("--data-root", type=Path, required=True)
+    validation_manifest.add_argument("--takes", type=Path, required=True)
+    validation_manifest.add_argument("--label-mapping", type=Path, required=True)
+    validation_manifest.add_argument("--val-annotations", type=Path, required=True)
+    validation_manifest.add_argument("--val-body-pose-dir", type=Path, required=True)
+    validation_manifest.add_argument("--val-camera-pose-dir", type=Path, required=True)
+    validation_manifest.add_argument("--output", type=Path, required=True)
+    validation_manifest.set_defaults(handler=_validation_manifest_command)
+
     targets = subparsers.add_parser(
         "interaction-targets", help="generate confidence-weighted offline object targets"
     )
     targets.add_argument("--data-root", type=Path, required=True)
     targets.add_argument("--takes", type=Path, required=True)
     targets.add_argument("--annotations", type=Path, required=True)
-    targets.add_argument("--body-pose-dir", type=Path, required=True)
-    targets.add_argument("--camera-pose-dir", type=Path, required=True)
     targets.add_argument("--label-mapping", type=Path, required=True)
+    targets.add_argument("--usable-manifest", type=Path, required=True)
+    targets.add_argument("--split", choices=("train", "val"), required=True)
     targets.add_argument("--object-prompts", type=Path, required=True)
     targets.add_argument("--output", type=Path, required=True)
     targets.add_argument("--preview-dir", type=Path)
     targets.add_argument("--model", default=DETECTOR_MODEL)
     targets.add_argument("--revision", default=DETECTOR_REVISION)
     targets.add_argument("--device", default="auto")
-    targets.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
-    targets.add_argument("--source-pose-fps", type=float, default=30.0)
-    targets.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
-    targets.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
-    targets.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
-    targets.add_argument("--part-threshold", action="append", default=[])
     targets.add_argument("--box-threshold", type=float, default=0.15)
     targets.add_argument("--text-threshold", type=float, default=0.2)
     targets.add_argument("--min-confidence", type=float, default=0.35)

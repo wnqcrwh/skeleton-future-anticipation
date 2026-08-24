@@ -6,6 +6,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from skeleton_future_anticipation.ego_exo4d import (
+    CorePreflightContract,
     EgoExo4DAnticipationDataset,
     KeystepSegment,
     SampledPose,
@@ -29,6 +30,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     load_label_descriptions,
     load_label_mapping,
     load_take_streams,
+    load_usable_annotation_manifest,
     observation_pose_passes,
     observation_pose_quality,
     stable_text_detections,
@@ -56,6 +58,63 @@ def test_official_keystep_schema_builds_causal_windows() -> None:
     assert all(window.teacher_search_start == window.segment.start_time - 0.5 for window in windows)
     assert all(window.teacher_end <= window.teacher_requested_end for window in windows)
     assert segments[1].target_id == 12
+
+
+def test_usable_manifest_enforces_hashes_split_and_canonical_contract(tmp_path: Path) -> None:
+    mapping = tmp_path / "mapping.csv"
+    annotations = tmp_path / "annotations.json"
+    takes = tmp_path / "takes.json"
+    mapping.write_text("mapping", encoding="utf-8")
+    annotations.write_text("annotations", encoding="utf-8")
+    takes.write_text("takes", encoding="utf-8")
+    contract = CorePreflightContract(
+        required_horizons=(0.5, 1.0, 2.0, 4.0),
+        observation_frames=60,
+        model_fps=15,
+        source_pose_fps=30,
+        pose_filter_mode="part-aware",
+        min_observation_frame_coverage=0.75,
+        min_observation_joint_coverage=0.5,
+        part_thresholds={"left_wrist_coverage": 0.4},
+        min_usable_annotation_count=10,
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "format_version": 1,
+                    "stage": "fixed_usable_annotation_manifest",
+                    "split": "train",
+                    "mapping_sha256": file_sha256(mapping),
+                    "annotations_sha256": file_sha256(annotations),
+                    "takes_sha256": file_sha256(takes),
+                    "preflight_contract": contract.to_dict(),
+                    "num_annotations": 1,
+                },
+                "entries": [
+                    {
+                        "annotation_key": "take|10|5.000000|6.000000",
+                        "take_uid": "take",
+                        "step_unique_id": 10,
+                        "label_id": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, entries = load_usable_annotation_manifest(
+        manifest,
+        expected_split="train",
+        expected_mapping_sha256=file_sha256(mapping),
+        expected_annotations_sha256=file_sha256(annotations),
+        expected_takes_sha256=file_sha256(takes),
+        expected_contract=contract,
+    )
+    assert entries[0].step_unique_id == 10
+    with pytest.raises(ValueError, match="annotations_sha256"):
+        load_usable_annotation_manifest(manifest, expected_annotations_sha256="wrong")
 
 
 def test_annotation_group_requires_all_four_ordered_horizons() -> None:
