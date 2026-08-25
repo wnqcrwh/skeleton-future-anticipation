@@ -1,9 +1,10 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 
 from skeleton_future_anticipation.ego_exo4d import (
     CorePreflightContract,
@@ -18,8 +19,10 @@ from skeleton_future_anticipation.ego_exo4d import (
     build_observation_timestamps,
     build_sample_manifest,
     build_teacher_timeline,
+    calibration_manifest_sha256,
     detections_to_patch_targets,
     file_sha256,
+    future_ego_teacher_canvas,
     generate_interaction_object_target,
     interaction_target_key,
     load_action_text_prototypes,
@@ -29,6 +32,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
+    load_observation_pose_coverage,
     load_take_streams,
     load_usable_annotation_manifest,
     observation_pose_passes,
@@ -109,12 +113,13 @@ def test_usable_manifest_enforces_hashes_split_and_canonical_contract(tmp_path: 
         json.dumps(
             {
                 "metadata": {
-                    "format_version": 2,
+                    "format_version": 3,
                     "stage": "fixed_usable_annotation_manifest",
                     "split": "train",
                     "mapping_sha256": file_sha256(mapping),
                     "annotations_sha256": file_sha256(annotations),
                     "takes_sha256": file_sha256(takes),
+                    "calibration_manifest_sha256": "a" * 64,
                     "preflight_contract": contract.to_dict(),
                     "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
                     "num_annotations": 1,
@@ -142,6 +147,60 @@ def test_usable_manifest_enforces_hashes_split_and_canonical_contract(tmp_path: 
     assert entries[0].step_unique_id == 10
     with pytest.raises(ValueError, match="annotations_sha256"):
         load_usable_annotation_manifest(manifest, expected_annotations_sha256="wrong")
+
+
+def test_calibration_byte_change_invalidates_old_manifest(tmp_path: Path) -> None:
+    calibration = tmp_path / "gopro_calibs.csv"
+    calibration.write_bytes(
+        (Path(__file__).parent / "fixtures/ego_exo4d/gopro_calibs.csv").read_bytes()
+    )
+    sample = SimpleNamespace(
+        group=SimpleNamespace(segment=SimpleNamespace(take_uid="take")),
+        horizons=(
+            SimpleNamespace(exo_calibration=calibration, exo_camera="cam02"),
+        ),
+    )
+    old_hash = calibration_manifest_sha256([sample])
+    manifest = tmp_path / "manifest.json"
+    contract = CorePreflightContract(
+        required_horizons=(0.5, 1.0, 2.0, 4.0),
+        observation_frames=60,
+        model_fps=15,
+        source_pose_fps=30,
+        pose_filter_mode="legacy",
+        min_observation_frame_coverage=0.75,
+        min_observation_joint_coverage=0.5,
+        part_thresholds={},
+        min_usable_annotation_count=10,
+    )
+    manifest.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "format_version": 3,
+                    "stage": "fixed_usable_annotation_manifest",
+                    "split": "train",
+                    "mapping_sha256": "a" * 64,
+                    "annotations_sha256": "b" * 64,
+                    "takes_sha256": "c" * 64,
+                    "calibration_manifest_sha256": old_hash,
+                    "preflight_contract": contract.to_dict(),
+                    "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
+                    "num_annotations": 0,
+                },
+                "entries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    calibration.write_bytes(calibration.read_bytes() + b"\n")
+    new_hash = calibration_manifest_sha256([sample])
+    assert old_hash != new_hash
+    with pytest.raises(ValueError, match="calibration_manifest_sha256"):
+        load_usable_annotation_manifest(
+            manifest,
+            expected_calibration_manifest_sha256=new_hash,
+        )
 
 
 def test_annotation_group_requires_all_four_ordered_horizons() -> None:
@@ -402,6 +461,223 @@ def test_real_annotation_adapters_resolve_streams_and_pose(tmp_path: Path) -> No
     assert manifest[0].exo_video == tmp_path / streams.exo_video
 
 
+def test_build_sample_manifest_materializes_calibration_path(tmp_path: Path) -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    stream = TakeStreams(
+        take_uid="take-1",
+        take_name="take-1",
+        best_exo_camera="cam01",
+        ego_camera="aria01",
+        exo_video=Path("takes/take-1/exo.mp4"),
+        ego_video=Path("takes/take-1/ego.mp4"),
+        exo_calibration=Path("captures/capture-1/trajectory/gopro_calibs.csv"),
+    )
+
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": stream},
+        data_root=tmp_path,
+        body_pose_dir=tmp_path,
+        camera_pose_dir=tmp_path,
+    )[0]
+
+    assert sample.exo_video == tmp_path / stream.exo_video
+    assert sample.ego_video == tmp_path / stream.ego_video
+    assert sample.exo_calibration == tmp_path / stream.exo_calibration
+
+
+def test_build_sample_manifest_does_not_double_prefix_absolute_paths(tmp_path: Path) -> None:
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    stream = TakeStreams(
+        take_uid="take-1",
+        take_name="take-1",
+        best_exo_camera="cam01",
+        ego_camera="aria01",
+        exo_video=tmp_path / "exo.mp4",
+        ego_video=tmp_path / "ego.mp4",
+        exo_calibration=tmp_path / "gopro_calibs.csv",
+    )
+
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": stream},
+        data_root=tmp_path / "data",
+        body_pose_dir=tmp_path,
+        camera_pose_dir=tmp_path,
+    )[0]
+
+    assert sample.exo_video == stream.exo_video
+    assert sample.ego_video == stream.ego_video
+    assert sample.exo_calibration == stream.exo_calibration
+
+
+def test_pose_only_preflight_is_independent_of_calibration_availability(
+    tmp_path: Path,
+) -> None:
+    body_dir = tmp_path / "body"
+    body_dir.mkdir()
+    body_pose = body_dir / "take-1.json"
+    body_pose.write_text(
+        json.dumps(
+            {
+                str(frame): [
+                    {"annotation2D": {"cam02": {"nose": {"x": 9999.0, "y": 9999.0}}}}
+                ]
+                for frame in (3, 4)
+            }
+        ),
+        encoding="utf-8",
+    )
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+    calibration = tmp_path / "gopro_calibs.csv"
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {
+            "take-1": TakeStreams(
+                take_uid="take-1",
+                take_name="take-1",
+                best_exo_camera="cam02",
+                ego_camera="aria01",
+                exo_video=Path("exo.mp4"),
+                ego_video=Path("ego.mp4"),
+                exo_calibration=calibration,
+            )
+        },
+        data_root=tmp_path,
+        body_pose_dir=body_dir,
+        camera_pose_dir=tmp_path / "missing-camera-pose",
+    )[0]
+
+    without_calibration = load_observation_pose_coverage(
+        sample, num_frames=2, model_fps=1, source_pose_fps=1
+    )
+    calibration.touch()
+    with_calibration = load_observation_pose_coverage(
+        sample, num_frames=2, model_fps=1, source_pose_fps=1
+    )
+
+    assert torch.equal(without_calibration.valid, with_calibration.valid)
+    assert without_calibration.source_frames == with_calibration.source_frames
+    assert without_calibration.valid[:, 0].all()
+
+
+def test_annotation_specific_future_ego_camera_uses_exact_stream(tmp_path: Path) -> None:
+    streams = TakeStreams(
+        take_uid="take-1",
+        take_name="take-1",
+        best_exo_camera="cam02",
+        ego_camera="aria01",
+        exo_video=Path("exo.mp4"),
+        ego_video=Path("aria01.mp4"),
+        ego_videos={"aria01": Path("aria01.mp4"), "aria02": Path("aria02.mp4")},
+    )
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+        ego_view="aria02",
+    )
+
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": streams},
+        data_root=tmp_path,
+        body_pose_dir=tmp_path,
+        camera_pose_dir=tmp_path,
+    )[0]
+
+    assert sample.ego_camera == "aria02"
+    assert sample.ego_video == tmp_path / "aria02.mp4"
+
+
+def test_ambiguous_future_ego_camera_is_unavailable_without_fallback(tmp_path: Path) -> None:
+    streams = TakeStreams(
+        take_uid="take-1",
+        take_name="take-1",
+        best_exo_camera="cam02",
+        ego_camera="aria01",
+        exo_video=Path("exo.mp4"),
+        ego_video=Path("aria01.mp4"),
+        ego_videos={"aria01": Path("aria01.mp4"), "aria02": Path("aria02.mp4")},
+    )
+    segment = KeystepSegment(
+        take_uid="take-1",
+        take_name="take-1",
+        scenario="cooking",
+        start_time=5.0,
+        end_time=6.0,
+        step_unique_id=1,
+        label_id=0,
+        step_name="step",
+    )
+
+    sample = build_sample_manifest(
+        build_anticipation_windows([segment], observation_seconds=4, horizons=(0.5,)),
+        {"take-1": streams},
+        data_root=tmp_path,
+        body_pose_dir=tmp_path,
+        camera_pose_dir=tmp_path,
+    )[0]
+
+    assert sample.ego_camera is None
+    assert sample.ego_video is None
+
+
+def test_future_ego_teacher_canvas_collates_different_source_resolutions() -> None:
+    batch = default_collate(
+        [
+            future_ego_teacher_canvas(torch.ones(3, 3, 12, 20)),
+            future_ego_teacher_canvas(torch.ones(3, 3, 20, 12)),
+        ]
+    )
+    assert batch.shape == (2, 3, 3, 224, 224)
+
+
+def test_future_ego_teacher_canvas_collates_valid_and_missing() -> None:
+    valid = future_ego_teacher_canvas(torch.ones(3, 3, 12, 20))
+    missing = torch.zeros_like(valid)
+    batch = default_collate([valid, missing])
+    assert batch.shape == (2, 3, 3, 224, 224)
+    assert batch[1].sum() == 0
+
+
+def test_annotation_future_ego_teacher_stacks_four_horizons() -> None:
+    teacher = future_ego_teacher_canvas(torch.ones(3, 3, 12, 20))
+    assert torch.stack([teacher] * 4).shape == (4, 3, 3, 224, 224)
+
+
 def test_pose_audit_maps_10_fps_timeline_to_30_fps_source(tmp_path: Path) -> None:
     segment = KeystepSegment(
         take_uid="take-1",
@@ -586,6 +862,18 @@ def test_offline_detections_create_multi_object_patch_targets() -> None:
     assert torch.equal(generated["mask"], target["mask"])
 
 
+def test_grounding_positive_mask_excludes_padding() -> None:
+    target = detections_to_patch_targets(
+        (torch.tensor([[0.0, 0.0, 16.0, 16.0, 0.9]]),),
+        image_size=(16, 16),
+        grid_size=(2, 2),
+        valid_patch_mask=torch.tensor([[False, True], [False, True]]),
+    )
+
+    assert target["mask"][0, :, 0].sum() == 0
+    assert target["mask"][0, :, 1].gt(0).all()
+
+
 def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: Path) -> None:
     key = "take-1|1|5.000000|0.500000"
     target = {
@@ -616,6 +904,7 @@ def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: 
         "prompts_sha256": "b" * 64,
         "annotations_sha256": "c" * 64,
         "takes_sha256": "d" * 64,
+        "calibration_manifest_sha256": "e" * 64,
         "observation_frames": 60,
         "model_fps": 15.0,
         "scout_frames": 1,
@@ -624,7 +913,7 @@ def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: 
         "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
     }
     path = tmp_path / "targets.pt"
-    torch.save({"format_version": 3, "metadata": metadata, "targets": {key: target}}, path)
+    torch.save({"format_version": 4, "metadata": metadata, "targets": {key: target}}, path)
     targets, loaded_metadata = load_interaction_target_artifact(path)
     assert targets[key]["confidence"].item() == pytest.approx(0.8)
     assert loaded_metadata == metadata
@@ -636,7 +925,7 @@ def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: 
 
     old_spatial_version = tmp_path / "v2_targets.pt"
     torch.save(
-        {"format_version": 2, "metadata": metadata, "targets": {key: target}},
+        {"format_version": 3, "metadata": metadata, "targets": {key: target}},
         old_spatial_version,
     )
     with pytest.raises(ValueError, match="version"):
@@ -813,10 +1102,12 @@ def test_dataset_joins_rgb_pose_teachers_labels_and_object_masks(tmp_path: Path)
     )
     item = dataset[0]
     assert item["exo_video"].shape == (12, 3, 16, 16)
+    assert item["scene_patch_valid"].shape == (1, 1)
+    assert item["scene_patch_valid"].all()
     assert item["tracked_pose"].shape == (12, 17, 3)
     assert item["future_pose2d"].shape == (9, 17, 2)
     assert item["future_pose3d"].shape == (9, 17, 3)
-    assert item["future_ego_video"].shape == (5, 3, 16, 16)
+    assert item["future_ego_video"].shape == (5, 3, 224, 224)
     assert item["future_pose3d_boundary_index"] == 4
     assert item["future_pose3d_search_start_index"] == 2
     assert item["future_pose2d_search_start_index"] == 2

@@ -6,6 +6,7 @@ import math
 import os
 import random
 import socket
+import subprocess
 import time
 import warnings
 from collections import Counter, defaultdict
@@ -30,6 +31,7 @@ from .ego_exo4d import (
     build_anticipation_windows,
     build_observation_timestamps,
     build_sample_manifest,
+    calibration_manifest_sha256,
     file_sha256,
     interaction_target_key,
     load_action_text_prototypes,
@@ -318,12 +320,17 @@ def _forward_loss(
     criterion: SkeletonFutureLoss,
     batch: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    outputs = model(
+    model_args = (
         batch["exo_video"],
         batch["tracked_pose"],
         batch["horizon"],
         batch["future_ego_video"],
         batch["future_ego_valid"],
+    )
+    outputs = (
+        model(*model_args, scene_patch_valid=batch["scene_patch_valid"])
+        if "scene_patch_valid" in batch
+        else model(*model_args)
     )
     losses = criterion(
         outputs,
@@ -611,15 +618,17 @@ def _build_samples_from_manifest(
     body_pose_dir: Path,
     camera_pose_dir: Path,
     limit: int | None,
+    expected_calibration_manifest_sha256: str | None = None,
 ) -> list:
     """Materialize exactly the frozen identities; never silently reselect samples."""
 
-    _, entries = load_usable_annotation_manifest(
+    metadata, entries = load_usable_annotation_manifest(
         manifest_path,
         expected_split=split,
         expected_mapping_sha256=file_sha256(mapping_path),
         expected_annotations_sha256=file_sha256(annotations),
         expected_takes_sha256=file_sha256(takes_path),
+        expected_calibration_manifest_sha256=expected_calibration_manifest_sha256,
         expected_contract=contract,
         expected_spatial_contract=DEFAULT_SPATIAL_FRAME_CONTRACT,
     )
@@ -663,6 +672,9 @@ def _build_samples_from_manifest(
                     f"{split} manifest calibration is unavailable: {sample.exo_calibration}"
                 )
         selected.append(item)
+    current_calibration_hash = calibration_manifest_sha256(selected)
+    if metadata["calibration_manifest_sha256"] != current_calibration_hash:
+        raise ValueError(f"{split} manifest calibration provenance has drifted")
     if limit is not None:
         selected = selected[:limit]
     return selected
@@ -681,6 +693,7 @@ def _validate_target_metadata(
     annotations_sha256: str,
     takes_sha256: str,
     usable_manifest_sha256: str,
+    calibration_manifest_sha256: str,
     contract: CorePreflightContract,
     config: SkeletonFutureConfig,
     horizons: tuple[float, ...],
@@ -694,6 +707,7 @@ def _validate_target_metadata(
         "annotations_sha256": annotations_sha256,
         "takes_sha256": takes_sha256,
         "usable_manifest_sha256": usable_manifest_sha256,
+        "calibration_manifest_sha256": calibration_manifest_sha256,
         "preflight_contract": contract.to_dict(),
         "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         "split": split,
@@ -733,6 +747,9 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "train_sampling",
         "dinov2_model",
         "dinov2_source",
+        "dinov2_revision",
+        "train_calibration_manifest_sha256",
+        "val_calibration_manifest_sha256",
         "world_size",
         "annotations_per_gpu",
         "optimizer_updates_per_epoch",
@@ -842,7 +859,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dinov2-repo", default="facebookresearch/dinov2")
     parser.add_argument("--dinov2-model", default="dinov2_vits14")
     parser.add_argument("--dinov2-source", choices=("github", "local"), default="github")
+    parser.add_argument("--dinov2-revision", required=True)
     return parser.parse_args(argv)
+
+
+def _resolve_pinned_dinov2_repo(repo: str, source: str, revision: str) -> str:
+    normalized_revision = revision.strip().lower()
+    if len(normalized_revision) != 40 or any(
+        character not in "0123456789abcdef" for character in normalized_revision
+    ):
+        raise ValueError("dinov2 revision must be a full 40-character Git commit")
+    if source == "github":
+        return f"{repo}:{normalized_revision}"
+    if source != "local":
+        raise ValueError("dinov2 source must be github or local")
+    try:
+        local_revision = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip().lower()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError("local DINOv2 repository must expose a Git commit") from error
+    if local_revision != normalized_revision:
+        raise ValueError("local DINOv2 repository commit differs from --dinov2-revision")
+    return repo
 
 
 def _train_worker(args: argparse.Namespace) -> None:
@@ -911,6 +953,8 @@ def _train_worker(args: argparse.Namespace) -> None:
         != file_sha256(args.train_annotations)
         or mapping_metadata.get("takes_sha256") != file_sha256(args.takes)
         or mapping_metadata.get("num_classes") != len(mapping)
+        or not isinstance(mapping_metadata.get("calibration_manifest_sha256"), str)
+        or len(mapping_metadata["calibration_manifest_sha256"]) != 64
     ):
         raise ValueError("training label mapping is not the train-only final usable vocabulary")
     mapping_contract = CorePreflightContract.from_mapping(
@@ -966,6 +1010,9 @@ def _train_worker(args: argparse.Namespace) -> None:
         body_pose_dir=args.train_body_pose_dir,
         camera_pose_dir=args.train_camera_pose_dir,
         limit=args.limit_train_samples,
+        expected_calibration_manifest_sha256=mapping_metadata[
+            "calibration_manifest_sha256"
+        ],
     )
     val_samples = _build_samples_from_manifest(
         args.val_usable_manifest,
@@ -997,12 +1044,15 @@ def _train_worker(args: argparse.Namespace) -> None:
 
     train_targets, train_target_metadata = _load_targets(args.train_interaction_targets)
     val_targets, val_target_metadata = _load_targets(args.val_interaction_targets)
+    train_calibration_hash = calibration_manifest_sha256(train_samples)
+    val_calibration_hash = calibration_manifest_sha256(val_samples)
     _validate_target_metadata(
         train_target_metadata,
         mapping_sha256=mapping_sha256,
         annotations_sha256=file_sha256(args.train_annotations),
         takes_sha256=file_sha256(args.takes),
         usable_manifest_sha256=file_sha256(args.train_usable_manifest),
+        calibration_manifest_sha256=train_calibration_hash,
         contract=current_contract,
         config=config,
         horizons=horizons,
@@ -1015,6 +1065,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         annotations_sha256=file_sha256(args.val_annotations),
         takes_sha256=file_sha256(args.takes),
         usable_manifest_sha256=file_sha256(args.val_usable_manifest),
+        calibration_manifest_sha256=val_calibration_hash,
         contract=current_contract,
         config=config,
         horizons=horizons,
@@ -1099,9 +1150,15 @@ def _train_worker(args: argparse.Namespace) -> None:
         **loader_options,
     )
 
+    pinned_dinov2_repo = _resolve_pinned_dinov2_repo(
+        args.dinov2_repo,
+        args.dinov2_source,
+        args.dinov2_revision,
+    )
+
     def load_pretrained_backbones():
         dinov2_model = torch.hub.load(
-            args.dinov2_repo,
+            pinned_dinov2_repo,
             args.dinov2_model,
             source=args.dinov2_source,
             trust_repo=True,
@@ -1186,6 +1243,8 @@ def _train_worker(args: argparse.Namespace) -> None:
             "final_mapping_sha256": mapping_sha256,
             "train_usable_manifest_sha256": file_sha256(args.train_usable_manifest),
             "val_usable_manifest_sha256": file_sha256(args.val_usable_manifest),
+            "train_calibration_manifest_sha256": train_calibration_hash,
+            "val_calibration_manifest_sha256": val_calibration_hash,
             "preflight_contract": current_contract.to_dict(),
             "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "optimizer_updates_per_epoch": optimizer_updates_per_epoch,

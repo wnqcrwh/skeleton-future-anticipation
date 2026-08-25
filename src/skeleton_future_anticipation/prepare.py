@@ -30,6 +30,7 @@ from .ego_exo4d import (
     build_exo_spatial_transform,
     build_observation_timestamps,
     build_sample_manifest,
+    calibration_manifest_sha256,
     detections_to_patch_targets,
     file_sha256,
     interaction_target_key,
@@ -38,7 +39,7 @@ from .ego_exo4d import (
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
-    load_observation_pose,
+    load_observation_pose_coverage,
     load_take_streams,
     load_usable_annotation_manifest,
     observation_pose_passes,
@@ -51,6 +52,7 @@ from .spatial import (
     ExoSpatialTransform,
     SpatialFrameContract,
     load_exo_camera_calibration,
+    patch_valid_mask,
 )
 from .temporal import scout_frame_indices
 from .training import select_device
@@ -98,6 +100,9 @@ def _validate_final_mapping(path: Path) -> dict[str, Any]:
     contract = CorePreflightContract.from_mapping(metadata.get("preflight_contract", {}))
     if metadata.get("num_classes") != len(load_label_mapping(path)):
         raise ValueError("final mapping class count does not match its metadata")
+    calibration_hash = metadata.get("calibration_manifest_sha256")
+    if not isinstance(calibration_hash, str) or len(calibration_hash) != 64:
+        raise ValueError("final mapping calibration provenance is missing")
     spatial_contract = SpatialFrameContract.from_mapping(
         metadata.get("spatial_frame_contract", {})
     )
@@ -159,6 +164,7 @@ def _write_usable_manifest(
             "mapping_sha256": file_sha256(mapping_path),
             "annotations_sha256": file_sha256(annotations_path),
             "takes_sha256": file_sha256(takes_path),
+            "calibration_manifest_sha256": calibration_manifest_sha256(samples),
             "preflight_contract": contract.to_dict(),
             "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "num_annotations": len(entries),
@@ -169,44 +175,35 @@ def _write_usable_manifest(
     path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def _require_core_inputs(
-    groups: Sequence,
-    streams: dict,
-    *,
-    data_root: Path,
-    body_pose_dir: Path,
-    camera_pose_dir: Path,
+def _require_visual_inputs_for_samples(
+    samples: Sequence[EgoExo4DAnnotationSample],
 ) -> None:
-    """Abort frozen-vocabulary preparation when candidate data is incomplete."""
+    """Require visual inputs only after pose-qualified class pruning."""
 
+    samples_by_take = {
+        item.group.segment.take_uid: item.horizons[0]
+        for item in samples
+        if item.horizons
+    }
     missing: list[str] = []
-    for take_uid in sorted({group.segment.take_uid for group in groups}):
-        stream = streams.get(take_uid)
-        if stream is None:
-            missing.append(f"{take_uid}: takes.json stream metadata")
-            continue
-        required = [
-            ("exo RGB", data_root / stream.exo_video),
-            ("body pose", body_pose_dir / f"{take_uid}.json"),
-            ("camera pose", camera_pose_dir / f"{take_uid}.json"),
-        ]
-        if stream.exo_calibration is None:
+    for take_uid, sample in sorted(samples_by_take.items()):
+        required = [("exo RGB", sample.exo_video)]
+        if sample.exo_calibration is None:
             missing.append(f"{take_uid}: exo calibration path")
         else:
-            required.append(("exo calibration", data_root / stream.exo_calibration))
+            required.append(("exo calibration", sample.exo_calibration))
         missing.extend(
             f"{take_uid}: {name} ({path})" for name, path in required if not path.is_file()
         )
     if missing:
         preview = "\n".join(missing[:20])
         suffix = f"\n... and {len(missing) - 20} more" if len(missing) > 20 else ""
-        raise FileNotFoundError(f"candidate core inputs are incomplete:\n{preview}{suffix}")
-    for take_uid in sorted({group.segment.take_uid for group in groups}):
-        stream = streams[take_uid]
+        raise FileNotFoundError(f"pose-qualified visual inputs are incomplete:\n{preview}{suffix}")
+    for sample in samples_by_take.values():
         load_exo_camera_calibration(
-            data_root / stream.exo_calibration,
+            sample.exo_calibration,
             0,
-            stream.best_exo_camera,
+            sample.exo_camera,
         )
 
 
@@ -508,7 +505,7 @@ def _pose_preflight(
         passes = []
         for sample in item.horizons:
             try:
-                pose = load_observation_pose(
+                pose = load_observation_pose_coverage(
                     sample,
                     num_frames=observation_frames,
                     model_fps=model_fps,
@@ -616,7 +613,7 @@ def _select_takes_command(args: argparse.Namespace) -> None:
             selected = set()
             for sample in samples:
                 try:
-                    pose = load_observation_pose(
+                    pose = load_observation_pose_coverage(
                         sample,
                         num_frames=config.observation_frames,
                         model_fps=config.fps,
@@ -780,13 +777,6 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         horizons=REQUIRED_HORIZONS,
     )
     groups = build_annotation_groups(windows)
-    _require_core_inputs(
-        groups,
-        streams,
-        data_root=args.data_root,
-        body_pose_dir=args.train_body_pose_dir,
-        camera_pose_dir=args.train_camera_pose_dir,
-    )
     samples = build_annotation_sample_manifest(
         groups,
         streams,
@@ -806,6 +796,19 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         part_thresholds=contract.part_thresholds,
     )
     pose_counts = Counter(item.group.segment.step_unique_id for item in pose_qualified)
+    retained_pose_step_ids = {
+        step_id
+        for step_id, count in pose_counts.items()
+        if count >= contract.min_usable_annotation_count
+    }
+    if not retained_pose_step_ids:
+        raise ValueError("no class has enough 4/4 pose-qualified train annotations")
+    pose_qualified = [
+        item
+        for item in pose_qualified
+        if item.group.segment.step_unique_id in retained_pose_step_ids
+    ]
+    _require_visual_inputs_for_samples(pose_qualified)
     usable: list[EgoExo4DAnnotationSample] = []
     for item in pose_qualified:
         decoded = []
@@ -868,6 +871,7 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         "candidate_mapping_sha256": file_sha256(args.candidate_label_mapping),
         "train_annotations_sha256": file_sha256(args.train_annotations),
         "takes_sha256": file_sha256(args.takes),
+        "calibration_manifest_sha256": calibration_manifest_sha256(final_usable),
         "preflight_contract": contract.to_dict(),
         "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         **contract.to_dict(),
@@ -927,16 +931,10 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
             horizons=contract.required_horizons,
         )
     )
-    _require_core_inputs(
-        groups,
-        load_take_streams(args.takes),
-        data_root=args.data_root,
-        body_pose_dir=args.val_body_pose_dir,
-        camera_pose_dir=args.val_camera_pose_dir,
-    )
+    streams = load_take_streams(args.takes)
     samples = build_annotation_sample_manifest(
         groups,
-        load_take_streams(args.takes),
+        streams,
         data_root=args.data_root,
         body_pose_dir=args.val_body_pose_dir,
         camera_pose_dir=args.val_camera_pose_dir,
@@ -952,6 +950,7 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
         min_joint_coverage=contract.min_observation_joint_coverage,
         part_thresholds=contract.part_thresholds,
     )
+    _require_visual_inputs_for_samples(pose_qualified)
     usable: list[EgoExo4DAnnotationSample] = []
     for item in pose_qualified:
         decoded = []
@@ -1034,7 +1033,7 @@ def _target_command(args: argparse.Namespace) -> None:
     mapping = load_label_mapping(args.label_mapping)
     mapping_metadata = _validate_final_mapping(args.label_mapping)
     contract = CorePreflightContract.from_mapping(mapping_metadata["preflight_contract"])
-    _, usable_entries = load_usable_annotation_manifest(
+    usable_metadata, usable_entries = load_usable_annotation_manifest(
         args.usable_manifest,
         expected_split=args.split,
         expected_mapping_sha256=file_sha256(args.label_mapping),
@@ -1074,6 +1073,9 @@ def _target_command(args: argparse.Namespace) -> None:
         ):
             raise ValueError("usable annotation manifest does not match raw annotations")
         usable_groups.append(item)
+    current_calibration_hash = calibration_manifest_sha256(usable_groups)
+    if usable_metadata["calibration_manifest_sha256"] != current_calibration_hash:
+        raise ValueError("usable annotation manifest calibration provenance has drifted")
     if args.max_samples is not None:
         usable_groups = usable_groups[: args.max_samples]
     samples = [sample for item in usable_groups for sample in item.horizons]
@@ -1094,6 +1096,7 @@ def _target_command(args: argparse.Namespace) -> None:
         "prompts_sha256": file_sha256(args.object_prompts),
         "annotations_sha256": file_sha256(args.annotations),
         "takes_sha256": file_sha256(args.takes),
+        "calibration_manifest_sha256": calibration_manifest_sha256(usable_groups),
         "preflight_contract": contract.to_dict(),
         "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         "observation_frames": contract.observation_frames,
@@ -1142,11 +1145,16 @@ def _target_command(args: argparse.Namespace) -> None:
         frames, valid = read_video_frames(sample.exo_video, scout_times.tolist())
         if not valid.all():
             raise ValueError(f"missing scout RGB frames for {sample_key}")
-        frames = build_exo_spatial_transform(
+        source_image_size = tuple(frames.shape[-2:])
+        spatial_transform = build_exo_spatial_transform(
             sample,
             float(scout_times[0]),
             source_fps=contract.source_pose_fps,
-        ).transform_frames(frames)
+        )
+        frames = spatial_transform.transform_frames(frames)
+        valid_patches = patch_valid_mask(
+            spatial_transform.valid_pixel_mask(source_image_size), 14
+        )
         sample_prompts = prompts.get(sample.label_id, ())
         if sample_prompts:
             try:
@@ -1167,6 +1175,7 @@ def _target_command(args: argparse.Namespace) -> None:
             image_size=frames.shape[-2:],
             grid_size=(frames.shape[-2] // 14, frames.shape[-1] // 14),
             min_confidence=args.min_confidence,
+            valid_patch_mask=valid_patches,
         )
         target.update(
             {

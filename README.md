@@ -449,8 +449,12 @@ from skeleton_future_anticipation import (
     X3DFeatureEncoder,
 )
 
-# Online example; use a local/cached checkpoint on an offline machine.
-dinov2_vits14 = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14")
+# Pin a full Git commit; use the same commit in a local clone on an offline machine.
+dinov2_revision = "<40-character DINOv2 Git commit>"
+dinov2_vits14 = torch.hub.load(
+    f"facebookresearch/dinov2:{dinov2_revision}",
+    "dinov2_vits14",
+)
 scene_encoder = DINOv2Encoder(dinov2_vits14)
 local_video_encoder = X3DFeatureEncoder.load_pretrained_x3d_s(
     output_dim=256,
@@ -465,9 +469,8 @@ model = SkeletonFutureAnticipator(
 criterion = SkeletonFutureLoss().to(device)
 ```
 
-Loading DINOv2 is left explicit for the same reason as the text encoder: environments may use a
-local checkpoint, Torch Hub cache, or a different compatible scene encoder. For offline machines,
-populate the model caches first or pass already-loaded backbones.
+Training requires a full DINOv2 Git commit through `--dinov2-revision`. GitHub loads use that exact
+commit; `--dinov2-source local` verifies that the local repository's `HEAD` is the same commit.
 
 ### 4. Prepare optional object targets
 
@@ -625,6 +628,7 @@ python train.py \
   --val-body-pose-dir /path/to/ego_pose/val/body/annotation \
   --val-camera-pose-dir /path/to/ego_pose/val/camera_pose \
   --prototypes artifacts/action_text_prototypes.pt \
+  --dinov2-revision <40-character-DINOv2-git-commit> \
   --output-dir runs/smoke \
   --limit-train-samples 32 \
   --limit-val-samples 32 \

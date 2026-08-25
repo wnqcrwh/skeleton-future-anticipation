@@ -15,6 +15,7 @@ from skeleton_future_anticipation.training import (
     StridedDistributedSampler,
     _build_samples,
     _class_counts,
+    _resolve_pinned_dinov2_repo,
     _save_checkpoint,
     _sqrt_inverse_frequency_weights,
     _validate_prototype_collisions,
@@ -219,6 +220,9 @@ def test_resume_rejects_changed_training_artifacts_but_not_changed_paths() -> No
         "train_sampling": "sqrt-balanced",
         "dinov2_model": "dinov2_vits14",
         "dinov2_source": "github",
+        "dinov2_revision": "a" * 40,
+        "train_calibration_manifest_sha256": "train-calibration",
+        "val_calibration_manifest_sha256": "val-calibration",
         "data_root": "/new-machine/data",
     }
     previous = dict(contract, data_root="/old-machine/data")
@@ -229,6 +233,19 @@ def test_resume_rejects_changed_training_artifacts_but_not_changed_paths() -> No
     changed = dict(contract, train_sampling="natural")
     with pytest.raises(ValueError, match="train_sampling"):
         _validate_resume_arguments({"arguments": previous}, changed)
+    changed = dict(contract, dinov2_revision="b" * 40)
+    with pytest.raises(ValueError, match="dinov2_revision"):
+        _validate_resume_arguments({"arguments": previous}, changed)
+
+
+def test_github_dinov2_repo_is_pinned_to_full_commit() -> None:
+    revision = "a" * 40
+    assert (
+        _resolve_pinned_dinov2_repo("facebookresearch/dinov2", "github", revision)
+        == f"facebookresearch/dinov2:{revision}"
+    )
+    with pytest.raises(ValueError, match="full 40-character"):
+        _resolve_pinned_dinov2_repo("facebookresearch/dinov2", "github", "main")
 
 
 def test_validation_grounding_metadata_uses_val_split() -> None:
@@ -239,6 +256,7 @@ def test_validation_grounding_metadata_uses_val_split() -> None:
         "annotations_sha256": "annotations",
         "takes_sha256": "takes",
         "usable_manifest_sha256": "manifest",
+        "calibration_manifest_sha256": "calibration",
         "preflight_contract": contract.to_dict(),
         "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         "split": "val",
@@ -254,6 +272,7 @@ def test_validation_grounding_metadata_uses_val_split() -> None:
         annotations_sha256="annotations",
         takes_sha256="takes",
         usable_manifest_sha256="manifest",
+        calibration_manifest_sha256="calibration",
         contract=contract,
         config=config,
         horizons=(0.5, 1.0, 2.0, 4.0),

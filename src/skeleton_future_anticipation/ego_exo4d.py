@@ -6,7 +6,7 @@ import json
 import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from .spatial import (
     ExoSpatialTransform,
     SpatialFrameContract,
     load_exo_camera_calibration,
+    patch_valid_mask,
 )
 from .temporal import scout_frame_indices
 
@@ -58,6 +59,7 @@ class AnticipationWindow:
 
 
 REQUIRED_HORIZONS = (0.5, 1.0, 2.0, 4.0)
+FUTURE_EGO_TEACHER_SIZE = (224, 224)
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,7 @@ class TakeStreams:
     exo_video: Path
     ego_video: Path
     exo_calibration: Path | None = None
+    ego_videos: Mapping[str, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -222,11 +225,11 @@ class EgoExo4DSample:
     window: AnticipationWindow
     label_id: int
     exo_video: Path
-    ego_video: Path
+    ego_video: Path | None
     body_pose: Path
     camera_pose: Path
     exo_camera: str
-    ego_camera: str
+    ego_camera: str | None
     exo_calibration: Path | None = None
 
 
@@ -265,8 +268,8 @@ EGOPOSE_PART_JOINTS = {
 }
 
 PROTOTYPE_FORMAT_VERSION = 2
-INTERACTION_TARGET_FORMAT_VERSION = 3
-USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 2
+INTERACTION_TARGET_FORMAT_VERSION = 4
+USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 3
 
 
 def file_sha256(path: str | Path) -> str:
@@ -277,6 +280,40 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def calibration_manifest_sha256(
+    samples: Sequence[EgoExo4DAnnotationSample],
+) -> str:
+    """Hash the exact calibration bytes and resolved exo camera used by each take."""
+
+    by_take: dict[str, tuple[Path, str]] = {}
+    for item in samples:
+        if not item.horizons:
+            continue
+        sample = item.horizons[0]
+        if sample.exo_calibration is None or not sample.exo_calibration.is_file():
+            raise ValueError(f"calibration is unavailable for take {item.group.segment.take_uid}")
+        resolved_camera = load_exo_camera_calibration(
+            sample.exo_calibration,
+            0,
+            sample.exo_camera,
+        ).camera_name
+        dependency = (sample.exo_calibration, resolved_camera)
+        take_uid = item.group.segment.take_uid
+        if take_uid in by_take and by_take[take_uid] != dependency:
+            raise ValueError(f"take {take_uid} has inconsistent calibration dependencies")
+        by_take[take_uid] = dependency
+    manifest = [
+        {
+            "take_uid": take_uid,
+            "calibration_file_sha256": file_sha256(path),
+            "camera_uid": camera_uid,
+        }
+        for take_uid, (path, camera_uid) in sorted(by_take.items())
+    ]
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def load_usable_annotation_manifest(
     path: str | Path,
     *,
@@ -284,6 +321,7 @@ def load_usable_annotation_manifest(
     expected_mapping_sha256: str | None = None,
     expected_annotations_sha256: str | None = None,
     expected_takes_sha256: str | None = None,
+    expected_calibration_manifest_sha256: str | None = None,
     expected_contract: CorePreflightContract | None = None,
     expected_spatial_contract: SpatialFrameContract | None = None,
 ) -> tuple[dict[str, Any], tuple[UsableAnnotationEntry, ...]]:
@@ -302,6 +340,7 @@ def load_usable_annotation_manifest(
         "mapping_sha256",
         "annotations_sha256",
         "takes_sha256",
+        "calibration_manifest_sha256",
         "preflight_contract",
         "spatial_frame_contract",
         "num_annotations",
@@ -317,6 +356,7 @@ def load_usable_annotation_manifest(
         ("mapping_sha256", expected_mapping_sha256),
         ("annotations_sha256", expected_annotations_sha256),
         ("takes_sha256", expected_takes_sha256),
+        ("calibration_manifest_sha256", expected_calibration_manifest_sha256),
     )
     for name, expected in checks:
         if expected is not None and metadata[name] != expected:
@@ -393,13 +433,17 @@ def load_take_streams(path: str | Path, *, downscaled: str = "448") -> dict[str,
         if not isinstance(exo_relative, str) or not isinstance(ego_relative, str):
             continue
         take_root = Path(str(take["root_dir"]))
-        capture = take.get("capture")
-        capture_root = capture.get("root_dir") if isinstance(capture, dict) else None
         base = take_root
         if downscaled:
             base = base / "frame_aligned_videos" / "downscaled" / downscaled
             exo_relative = Path(exo_relative).name
             ego_relative = Path(ego_relative).name
+        ego_videos = {
+            camera: base
+            / (Path(str(candidate["relative_path"])).name if downscaled else candidate["relative_path"])
+            for camera, candidate in ego_candidates
+            if isinstance(candidate.get("relative_path"), str)
+        }
         result[str(take["take_uid"])] = TakeStreams(
             take_uid=str(take["take_uid"]),
             take_name=str(take["take_name"]),
@@ -407,11 +451,8 @@ def load_take_streams(path: str | Path, *, downscaled: str = "448") -> dict[str,
             ego_camera=ego_camera,
             exo_video=base / exo_relative,
             ego_video=base / ego_relative,
-            exo_calibration=(
-                Path(capture_root) / "trajectory/gopro_calibs.csv"
-                if isinstance(capture_root, str)
-                else None
-            ),
+            exo_calibration=take_root / "trajectory/gopro_calibs.csv",
+            ego_videos=ego_videos,
         )
     return result
 
@@ -430,6 +471,10 @@ def build_sample_manifest(
     data_root = Path(data_root)
     body_pose_dir = Path(body_pose_dir)
     camera_pose_dir = Path(camera_pose_dir)
+
+    def materialize(path: Path) -> Path:
+        return path if path.is_absolute() else data_root / path
+
     samples: list[EgoExo4DSample] = []
     for window in windows:
         stream = streams.get(window.segment.take_uid)
@@ -444,17 +489,34 @@ def build_sample_manifest(
         camera_pose = camera_pose_dir / f"{stream.take_uid}.json"
         if require_pose and not (body_pose.is_file() and camera_pose.is_file()):
             continue
+        if stream.ego_videos:
+            if window.segment.ego_view in stream.ego_videos:
+                ego_camera = window.segment.ego_view
+            elif window.segment.ego_view is None and len(stream.ego_videos) == 1:
+                ego_camera = next(iter(stream.ego_videos))
+            else:
+                ego_camera = None
+            ego_video = (
+                materialize(stream.ego_videos[ego_camera]) if ego_camera is not None else None
+            )
+        else:
+            ego_camera = stream.ego_camera
+            ego_video = materialize(stream.ego_video)
         samples.append(
             EgoExo4DSample(
                 window=window,
                 label_id=window.segment.label_id,
-                exo_video=data_root / stream.exo_video,
-                ego_video=data_root / stream.ego_video,
+                exo_video=materialize(stream.exo_video),
+                ego_video=ego_video,
                 body_pose=body_pose,
                 camera_pose=camera_pose,
                 exo_camera=stream.best_exo_camera,
-                ego_camera=stream.ego_camera,
-                exo_calibration=stream.exo_calibration,
+                ego_camera=ego_camera,
+                exo_calibration=(
+                    materialize(stream.exo_calibration)
+                    if stream.exo_calibration is not None
+                    else None
+                ),
             )
         )
     return samples
@@ -946,6 +1008,7 @@ def load_interaction_target_artifact(
         "prompts_sha256",
         "annotations_sha256",
         "takes_sha256",
+        "calibration_manifest_sha256",
         "observation_frames",
         "model_fps",
         "scout_frames",
@@ -963,10 +1026,17 @@ def load_interaction_target_artifact(
         "prompts_sha256",
         "annotations_sha256",
         "takes_sha256",
+        "calibration_manifest_sha256",
     ):
         if not isinstance(metadata[name], str) or not metadata[name]:
             raise ValueError(f"interaction-target metadata {name} must be a non-empty string")
-    for name in ("mapping_sha256", "prompts_sha256", "annotations_sha256", "takes_sha256"):
+    for name in (
+        "mapping_sha256",
+        "prompts_sha256",
+        "annotations_sha256",
+        "takes_sha256",
+        "calibration_manifest_sha256",
+    ):
         try:
             valid_hash = len(metadata[name]) == 64 and int(metadata[name], 16) >= 0
         except ValueError:
@@ -1303,6 +1373,34 @@ def build_observation_timestamps(
     return timestamps
 
 
+def future_ego_teacher_canvas(
+    frames: torch.Tensor,
+    output_size: tuple[int, int] = FUTURE_EGO_TEACHER_SIZE,
+) -> torch.Tensor:
+    """Letterbox future-ego semantic teacher frames to one fixed canvas."""
+
+    if frames.ndim != 4 or frames.shape[1] != 3 or not frames.is_floating_point():
+        raise ValueError("future ego frames must be floating point [T,3,H,W]")
+    output_height, output_width = output_size
+    source_height, source_width = frames.shape[-2:]
+    if min(output_height, output_width, source_height, source_width) < 1:
+        raise ValueError("future ego source and output dimensions must be positive")
+    scale = min(output_height / source_height, output_width / source_width)
+    resized_height = min(output_height, round(source_height * scale))
+    resized_width = min(output_width, round(source_width * scale))
+    resized = F.interpolate(
+        frames,
+        size=(resized_height, resized_width),
+        mode="bilinear",
+        align_corners=False,
+    )
+    canvas = frames.new_zeros(frames.shape[0], 3, output_height, output_width)
+    top = (output_height - resized_height) // 2
+    left = (output_width - resized_width) // 2
+    canvas[..., top : top + resized_height, left : left + resized_width] = resized
+    return canvas
+
+
 def build_exo_spatial_transform(
     sample: EgoExo4DSample,
     timestamp: float,
@@ -1343,6 +1441,40 @@ def load_observation_pose(
         source_fps=source_pose_fps,
         spatial_transform=spatial_transform,
     )
+
+
+def load_observation_pose_coverage(
+    sample: EgoExo4DSample,
+    *,
+    num_frames: int,
+    model_fps: float,
+    source_pose_fps: float,
+) -> SampledPose:
+    """Load raw finite 2D joint presence for pose-only preflight."""
+
+    timestamps = build_observation_timestamps(sample.window, num_frames=num_frames, fps=model_fps)
+    entries, matched = _sampled_entries(
+        _load_pose_payload(sample.body_pose),
+        timestamps,
+        source_fps=source_pose_fps,
+        max_frame_delta=1,
+    )
+    values = torch.zeros(len(timestamps), len(COCO17_JOINT_NAMES), 3)
+    valid = torch.zeros(len(timestamps), len(COCO17_JOINT_NAMES), dtype=torch.bool)
+    for time_index, entry in enumerate(entries):
+        annotation2d = entry.get("annotation2D") if entry is not None else None
+        annotation = annotation2d.get(sample.exo_camera) if isinstance(annotation2d, dict) else None
+        if not isinstance(annotation, dict):
+            continue
+        for joint_index, name in enumerate(COCO17_JOINT_NAMES):
+            point = annotation.get(name)
+            coordinates = (point.get("x"), point.get("y")) if isinstance(point, dict) else ()
+            if len(coordinates) == 2 and all(
+                isinstance(value, (int, float)) and math.isfinite(value) for value in coordinates
+            ):
+                values[time_index, joint_index] = torch.tensor((*coordinates, 1.0))
+                valid[time_index, joint_index] = True
+    return SampledPose(values=values, valid=valid, source_frames=matched)
 
 
 def observation_pose_coverage(pose: SampledPose) -> tuple[float, float]:
@@ -1513,11 +1645,16 @@ def detections_to_patch_targets(
     image_size: tuple[int, int],
     grid_size: tuple[int, int],
     min_confidence: float = 0.25,
+    valid_patch_mask: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Convert offline detector xyxy(+score) results into masks and visibility."""
 
     if not math.isfinite(min_confidence) or not 0 <= min_confidence <= 1:
         raise ValueError("min_confidence must be in [0, 1]")
+    if valid_patch_mask is not None and (
+        valid_patch_mask.shape != grid_size or valid_patch_mask.dtype != torch.bool
+    ):
+        raise ValueError("valid_patch_mask must be boolean with the exact patch grid shape")
     masks = []
     valid = []
     frame_confidences = []
@@ -1540,6 +1677,8 @@ def detections_to_patch_targets(
             image_size=image_size,
             grid_size=grid_size,
         )
+        if valid_patch_mask is not None:
+            mask = mask * valid_patch_mask
         frame_confidence = float(mask.max()) if mask.numel() else 0.0
         masks.append(mask)
         valid.append(bool(mask.any()))
@@ -1562,6 +1701,7 @@ def generate_interaction_object_target(
     scout_timestamps: Sequence[float],
     grid_size: tuple[int, int],
     min_confidence: float = 0.25,
+    valid_patch_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Run an injected text-guided detector offline and convert only its boxes."""
 
@@ -1583,6 +1723,7 @@ def generate_interaction_object_target(
         image_size=(frames.shape[2], frames.shape[3]),
         grid_size=grid_size,
         min_confidence=min_confidence,
+        valid_patch_mask=valid_patch_mask,
     )
     target["sample_key"] = sample_key
     target["scout_timestamps"] = torch.tensor(scout_timestamps, dtype=torch.float64)
@@ -1811,6 +1952,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         exo_video, exo_valid = self.video_reader(sample.exo_video, observation_times)
         if not exo_valid.all():
             raise ValueError("the causal exo observation window has missing RGB frames")
+        source_image_size = tuple(exo_video.shape[-2:])
         spatial_transform = None
         if sample.exo_calibration is not None:
             spatial_transform = build_exo_spatial_transform(
@@ -1819,6 +1961,15 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
                 source_fps=self.source_pose_fps,
             )
             exo_video = spatial_transform.transform_frames(exo_video)
+            scene_patch_valid = patch_valid_mask(
+                spatial_transform.valid_pixel_mask(source_image_size),
+                self.interaction_patch_size,
+            )
+        else:
+            scene_patch_valid = patch_valid_mask(
+                torch.ones(exo_video.shape[-2:], dtype=torch.bool),
+                self.interaction_patch_size,
+            )
         tracked_pose = load_egopose_2d(
             sample.body_pose,
             sample.camera_pose,
@@ -1846,9 +1997,12 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         future_ego_timestamps = timeline.timestamps[timeline.boundary_index :]
         future_ego_timeline_valid = timeline_valid[timeline.boundary_index :]
         try:
+            if sample.ego_video is None:
+                raise FileNotFoundError("annotation has no resolvable future ego camera")
             future_ego_video, future_ego_valid = self.video_reader(
                 sample.ego_video, future_ego_timestamps
             )
+            future_ego_video = future_ego_teacher_canvas(future_ego_video)
             future_ego_valid &= future_ego_timeline_valid
             future_ego_video = torch.where(
                 future_ego_valid[:, None, None, None],
@@ -1857,7 +2011,10 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             )
         except (OSError, RuntimeError, ValueError):
             future_ego_video = torch.zeros(
-                len(future_ego_timestamps), 3, *exo_video.shape[-2:], dtype=exo_video.dtype
+                len(future_ego_timestamps),
+                3,
+                *FUTURE_EGO_TEACHER_SIZE,
+                dtype=exo_video.dtype,
             )
             future_ego_valid = torch.zeros(len(future_ego_timestamps), dtype=torch.bool)
 
@@ -1865,6 +2022,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             "sample_key": interaction_target_key(sample),
             "exo_video": exo_video,
             "tracked_pose": tracked_pose.values,
+            "scene_patch_valid": scene_patch_valid,
             "horizon": torch.tensor(sample.window.horizon, dtype=torch.float32),
             "target": torch.tensor(sample.label_id, dtype=torch.long),
             "future_ego_video": future_ego_video,
@@ -1962,6 +2120,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             not torch.isfinite(object_mask).all()
             or ((object_mask < 0) | (object_mask > 1)).any()
             or (object_valid & ~object_mask.gt(0).flatten(1).any(dim=-1)).any()
+            or (object_mask.gt(0) & ~scene_patch_valid).any()
         ):
             raise ValueError("valid interaction-object masks need finite positive patches")
 

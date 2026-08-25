@@ -20,7 +20,9 @@ from skeleton_future_anticipation.losses import (
     active_hand_teacher,
     canonical_curve_statistics,
 )
+from skeleton_future_anticipation.model import _relative_frame_times
 from skeleton_future_anticipation.parts import part_membership_matrix
+from skeleton_future_anticipation.temporal import scout_frame_indices
 
 
 class FakeDINOv2(nn.Module):
@@ -139,6 +141,46 @@ def small_hand_model() -> SkeletonFutureAnticipator:
     )
 
 
+def slice_time_centers(model: SkeletonFutureAnticipator, scale_index: int) -> torch.Tensor:
+    spec = model.config.slices[scale_index]
+    parts = model.skeleton_encoder.num_parts
+    features = torch.zeros(
+        1,
+        model.config.observation_frames,
+        parts,
+        model.config.skeleton_dim,
+    )
+    valid = torch.ones(1, model.config.observation_frames, parts, dtype=torch.bool)
+    return model.skeleton_encoder._slice(features, valid, spec, scale_index)[2].reshape(
+        spec.num_slices, parts
+    )[:, 0]
+
+
+def test_short_slice_uses_exact_frame_center_times() -> None:
+    assert torch.equal(slice_time_centers(small_model(), 0), torch.tensor([-0.875, -0.375]))
+
+
+def test_medium_slice_uses_exact_frame_center_times() -> None:
+    assert torch.equal(
+        slice_time_centers(small_model(), 1),
+        torch.tensor([-1.875, -1.375, -0.875, -0.375]),
+    )
+
+
+def test_long_slice_uses_exact_frame_center_times() -> None:
+    assert torch.equal(
+        slice_time_centers(small_model(), 2),
+        torch.tensor([-2.75, -2.0, -1.25, -0.5]),
+    )
+
+
+def test_scene_indices_use_exact_relative_frame_times() -> None:
+    indices = scout_frame_indices(num_frames=12, scout_frames=4)
+    times = _relative_frame_times(indices.to(dtype=torch.float32), total_frames=12, fps=4)
+    assert torch.equal(times, (indices.to(dtype=torch.float32) - 12) / 4)
+    assert times[-1].item() == -0.25
+
+
 def test_forecast_driven_hand_refinement_uses_three_tubes_and_zero_residual() -> None:
     model = small_hand_model().eval()
     exo, pose, horizon, _ = past_inputs(model)
@@ -193,6 +235,30 @@ def test_active_hand_teacher_uses_stable_anchor_and_mean_motion_coverage() -> No
     assert torch.allclose(teacher, torch.tensor([[0.5, 0.5]]), atol=1e-6)
 
 
+def test_active_hand_teacher_requires_minimum_pairs_for_both_hands() -> None:
+    pose = torch.zeros(1, 5, 17, 2)
+    pose[..., 11, 0] = -1
+    pose[..., 12, 0] = 1
+    valid = torch.ones(1, 5, 17, dtype=torch.bool)
+    valid[..., 10] = False
+    _, one_hand_valid = active_hand_teacher(
+        pose,
+        valid,
+        torch.tensor([0]),
+        temperature=0.2,
+        minimum_pairs=2,
+    )
+    _, both_hands_valid = active_hand_teacher(
+        pose,
+        torch.ones_like(valid),
+        torch.tensor([0]),
+        temperature=0.2,
+        minimum_pairs=2,
+    )
+    assert not one_hand_valid.item()
+    assert both_hands_valid.item()
+
+
 @pytest.mark.parametrize("steps", (4, 15, 60))
 def test_canonical_smoothness_is_zero_for_constant_velocity_on_any_source_grid(
     steps: int,
@@ -204,6 +270,38 @@ def test_canonical_smoothness_is_zero_for_constant_velocity_on_any_source_grid(
     assert total == pytest.approx(0, abs=1e-10)
 
 
+def test_canonical_smoothness_fills_bounded_short_gap() -> None:
+    time = torch.linspace(0, 1, 15)
+    trajectory = torch.stack((time, 2 * time), dim=-1)[None]
+    valid = torch.ones(1, 15, dtype=torch.bool)
+    valid[:, 7] = False
+    trajectory[:, 7] = 0
+    total, count = canonical_curve_statistics(trajectory, valid, max_gap_frames=1)
+    assert count > 0
+    assert total == pytest.approx(0, abs=1e-10)
+
+
+def test_canonical_smoothness_preserves_long_gap_without_artificial_spike() -> None:
+    time = torch.linspace(0, 1, 15)
+    trajectory = torch.stack((time, 2 * time), dim=-1)[None]
+    valid = torch.ones(1, 15, dtype=torch.bool)
+    valid[:, 5:10] = False
+    trajectory[:, 5:10] = 0
+    total, count = canonical_curve_statistics(trajectory, valid, max_gap_frames=1)
+    assert count > 0
+    assert total == pytest.approx(0, abs=1e-10)
+
+
+def test_canonical_quadratic_smoothness_is_comparable_across_source_grids() -> None:
+    energies = []
+    for steps in (4, 15, 60):
+        time = torch.linspace(0, 1, steps)
+        trajectory = torch.stack((time.square(), 2 * time.square()), dim=-1)[None]
+        total, count = canonical_curve_statistics(trajectory)
+        energies.append((total / count).item())
+    assert max(energies) == pytest.approx(min(energies), rel=0.15)
+
+
 def test_hand_route_support_fraction_tracks_zero_partial_and_full_coverage() -> None:
     model = small_hand_model().eval()
     frames = model.config.observation_frames
@@ -213,7 +311,7 @@ def test_hand_route_support_fraction_tracks_zero_partial_and_full_coverage() -> 
         pose[sample, :supported, (7, 9), :2] = 0.25
         pose[sample, :supported, (7, 9), 2] = 1
     selection = torch.tensor([[1.0, 0.0]]).expand(3, -1)
-    _, _, support = model._selected_hand_route(pose, selection)
+    _, _, support = model._selected_hand_route(pose, selection, (32, 32))
     assert torch.allclose(support, torch.tensor([0.0, 0.5, 1.0]))
 
 
@@ -252,6 +350,37 @@ def test_wrist_regression_follows_detached_student_hand_not_teacher_argmax() -> 
         future_pose2d_search_start_index=search_start,
     )
     assert losses["hand_wrist"] == pytest.approx(0)
+
+
+def test_hand_wrist_loss_remains_usable_without_hand_select_teacher() -> None:
+    model = small_hand_model().eval()
+    exo, pose, horizon, _ = past_inputs(model, batch=1)
+    outputs = model(exo, pose, horizon)
+    teacher_pose = torch.zeros(1, 8, 17, 2)
+    teacher_pose[..., 11, 0] = -1
+    teacher_pose[..., 12, 0] = 1
+    teacher_valid = torch.ones(1, 8, 17, dtype=torch.bool)
+    teacher_valid[..., 10] = False
+    search_start = torch.ones(1, dtype=torch.long)
+    target, _ = _future_2d_pose_target(
+        teacher_pose,
+        teacher_valid,
+        num_steps=outputs["future_pose2d"].shape[1],
+        search_start_index=search_start,
+    )
+    outputs["hand_selection_st"] = torch.tensor([[1.0, 0.0]])
+    outputs["refined_active_wrist_path"] = target[:, :, 9] + 1
+    outputs["coarse_selected_wrist_path"] = target[:, :, 9] + 1
+    outputs["hand_route_support_fraction"] = torch.ones(1)
+    losses = SkeletonFutureLoss(grounding_weight=0, transition_weight=0, view_weight=0)(
+        outputs,
+        torch.tensor([0]),
+        future_pose2d=teacher_pose,
+        future_pose2d_valid=teacher_valid,
+        future_pose2d_search_start_index=search_start,
+    )
+    assert losses["hand_select"] == 0
+    assert losses["hand_wrist"] > 0
 
 
 def test_hand_wrist_loss_uses_soft_route_support_and_reports_weighted_counts() -> None:
@@ -481,6 +610,16 @@ def test_tube_cropper_resamples_variable_physical_scales_to_one_tensor_size() ->
     wide = cropper(video, centers, torch.full((1, 2), 0.5))
     assert narrow.shape == wide.shape == (1, 3, 2, 8, 8)
     assert narrow.var() < wide.var()
+
+
+def test_tube_cropper_uses_pixel_square_crops_on_rectangular_frames() -> None:
+    cropper = TubeCropper(crop_size=8, crop_fraction=0.5)
+    y, x = torch.meshgrid(torch.arange(20), torch.arange(40), indexing="ij")
+    video = torch.stack((x, y, torch.zeros_like(x))).float()[None, None]
+    crop = cropper(video, torch.zeros(1, 1, 2), torch.full((1, 1), 0.5))
+    x_span = crop[0, 0, 0, 0, -1] - crop[0, 0, 0, 0, 0]
+    y_span = crop[0, 1, 0, -1, 0] - crop[0, 1, 0, 0, 0]
+    assert x_span.item() == pytest.approx(y_span.item(), abs=1e-5)
 
 
 def past_inputs(model: SkeletonFutureAnticipator, batch: int = 2) -> tuple[torch.Tensor, ...]:
@@ -1496,6 +1635,61 @@ def test_object_router_uses_body_motion_as_a_spatial_prior() -> None:
     )
     assert routed["centers"][0, 0, 0] < -0.5
     assert routed["centers"][1, 0, 0] > 0.5
+
+
+def test_object_router_spatial_prior_uses_isotropic_pixel_distance() -> None:
+    router = ObjectRouter(visual_dim=2, temperature=0.1)
+    with torch.no_grad():
+        router.query_projection.weight.copy_(torch.eye(2))
+        router.query_projection.bias.zero_()
+        router.key_projection.weight.copy_(torch.eye(2))
+        router.key_projection.bias.zero_()
+    routed = router(
+        torch.tensor([[1.0, 0.0]]),
+        torch.tensor([[[[1.0, 0.0]] * 8]]),
+        (2, 4),
+        torch.tensor([[[[-0.75, -0.5]]]]),
+        torch.ones(1, 1, 1),
+    )
+    assert torch.allclose(
+        routed["spatial_prior"][0, 0, 1],
+        routed["spatial_prior"][0, 0, 4],
+        atol=1e-6,
+    )
+
+
+def test_object_router_excludes_invalid_padding_from_attention_and_center() -> None:
+    router = ObjectRouter(visual_dim=2, temperature=0.1, local_radius=1)
+    with torch.no_grad():
+        router.query_projection.weight.copy_(torch.eye(2))
+        router.query_projection.bias.zero_()
+        router.key_projection.weight.copy_(torch.eye(2))
+        router.key_projection.bias.zero_()
+    routed = router(
+        torch.tensor([[1.0, 0.0]]),
+        torch.tensor([[[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]]]),
+        (1, 3),
+        torch.tensor([[[[-0.8, 0.0], [0.8, 0.0]]]]),
+        torch.ones(1, 1, 2),
+        torch.tensor([[False, True, False]]),
+    )
+
+    assert torch.equal(routed["attention"][0, 0, [0, 2]], torch.zeros(2))
+    assert torch.allclose(routed["attention"][0, 0, 1], torch.tensor(1.0))
+    assert torch.allclose(routed["centers"][0, 0], torch.tensor([0.0, 0.0]))
+
+
+def test_object_router_requires_one_valid_patch_per_sample() -> None:
+    router = ObjectRouter(visual_dim=2)
+    with pytest.raises(ValueError, match="at least one valid"):
+        router(
+            torch.ones(1, 2),
+            torch.ones(1, 1, 2, 2),
+            (1, 2),
+            torch.zeros(1, 1, 1, 2),
+            torch.ones(1, 1, 1),
+            torch.zeros(1, 2, dtype=torch.bool),
+        )
 
 
 def test_future_view_uses_scene_timestamps() -> None:

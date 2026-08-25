@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -49,6 +49,48 @@ class SpatialFrameContract:
 DEFAULT_SPATIAL_FRAME_CONTRACT = SpatialFrameContract()
 
 
+def normalized_xy_to_isotropic(
+    coordinates: torch.Tensor,
+    image_size: tuple[int, int],
+) -> torch.Tensor:
+    """Scale normalized x/y coordinates so Euclidean distance matches pixel distance."""
+
+    if coordinates.shape[-1] != 2 or not coordinates.is_floating_point():
+        raise ValueError("coordinates must be a floating-point tensor ending in x/y")
+    height, width = image_size
+    if height < 1 or width < 1:
+        raise ValueError("image dimensions must be positive")
+    return coordinates * coordinates.new_tensor((width / height, 1.0))
+
+
+def patch_valid_mask(
+    pixel_valid: torch.Tensor,
+    patch_size: int,
+    *,
+    min_content_fraction: float = 0.5,
+) -> torch.Tensor:
+    """Mark full patches whose valid-pixel fraction exceeds the threshold."""
+
+    if pixel_valid.ndim != 2 or pixel_valid.dtype != torch.bool:
+        raise ValueError("pixel_valid must be a two-dimensional boolean mask")
+    if patch_size < 1 or not math.isfinite(min_content_fraction):
+        raise ValueError("patch size and content threshold are invalid")
+    if not 0 <= min_content_fraction <= 1:
+        raise ValueError("min_content_fraction must be in [0, 1]")
+    grid_height = pixel_valid.shape[0] // patch_size
+    grid_width = pixel_valid.shape[1] // patch_size
+    if min(grid_height, grid_width) < 1:
+        raise ValueError("pixel mask is smaller than one patch")
+    cropped = pixel_valid[: grid_height * patch_size, : grid_width * patch_size]
+    fractions = (
+        cropped.reshape(grid_height, patch_size, grid_width, patch_size)
+        .permute(0, 2, 1, 3)
+        .float()
+        .mean(dim=(-1, -2))
+    )
+    return fractions > min_content_fraction
+
+
 @dataclass(frozen=True)
 class ExoCameraCalibration:
     camera_name: str
@@ -65,6 +107,35 @@ def _matrix(value: Any, *, name: str) -> torch.Tensor:
     return result
 
 
+def resolve_exo_calibration_camera_uid(
+    pose_camera_id: str,
+    available_calibration_uids: Sequence[str],
+) -> str:
+    """Resolve a pose camera ID to a validated calibration UID."""
+
+    exact = [uid for uid in available_calibration_uids if uid == pose_camera_id]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ValueError(f"ambiguous calibration camera for {pose_camera_id}")
+
+    suffix = pose_camera_id.removeprefix("cam")
+    aliases = [
+        uid
+        for uid in available_calibration_uids
+        if pose_camera_id.startswith("cam")
+        and suffix.isdigit()
+        and uid.startswith("gp")
+        and uid[2:].isdigit()
+        and int(uid[2:]) == int(suffix)
+    ]
+    if len(aliases) == 1:
+        return aliases[0]
+    if len(aliases) > 1:
+        raise ValueError(f"ambiguous calibration camera for {pose_camera_id}")
+    raise ValueError(f"calibration is missing for {pose_camera_id}")
+
+
 @lru_cache(maxsize=64)
 def load_exo_camera_calibration(
     path: str | Path,
@@ -78,9 +149,12 @@ def load_exo_camera_calibration(
         raise ValueError("camera frame and name are invalid")
     if path.suffix.casefold() == ".csv":
         with path.open(newline="", encoding="utf-8") as file:
-            row = next((item for item in csv.DictReader(file) if item.get("cam_uid") == camera_name), None)
-        if row is None:
-            raise ValueError(f"calibration is missing for {camera_name}")
+            rows = list(csv.DictReader(file))
+        resolved_camera_name = resolve_exo_calibration_camera_uid(
+            camera_name,
+            [str(item.get("cam_uid", "")) for item in rows],
+        )
+        row = next(item for item in rows if item.get("cam_uid") == resolved_camera_name)
         intrinsics = _matrix(
             [
                 [float(row["intrinsics_0"]), 0.0, float(row["intrinsics_2"])],
@@ -99,7 +173,13 @@ def load_exo_camera_calibration(
         if not isinstance(payload, dict):
             raise TypeError("camera pose annotation must contain a top-level object")
         frame_payload = payload.get(str(frame_id), payload)
-        camera = frame_payload.get(camera_name) if isinstance(frame_payload, dict) else None
+        resolved_camera_name = resolve_exo_calibration_camera_uid(
+            camera_name,
+            list(frame_payload) if isinstance(frame_payload, dict) else (),
+        )
+        camera = (
+            frame_payload.get(resolved_camera_name) if isinstance(frame_payload, dict) else None
+        )
         if not isinstance(camera, dict):
             raise ValueError(f"camera pose is missing frame {frame_id} camera {camera_name}")
         intrinsics = _matrix(camera.get("camera_intrinsics"), name="camera intrinsics")
@@ -117,7 +197,7 @@ def load_exo_camera_calibration(
     if min(image_size) < 1:
         raise ValueError("camera image size must be positive")
     return ExoCameraCalibration(
-        camera_name=camera_name,
+        camera_name=resolved_camera_name,
         frame_index=frame_id,
         intrinsics=intrinsics,
         distortion_coeffs=distortion,
@@ -150,11 +230,71 @@ class ExoSpatialTransform:
         left = (self.contract.output_width - resized_width) // 2
         return scale, top, left, resized_height, resized_width
 
+    def _rectification(self, image_size: tuple[int, int]):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as error:
+            raise RuntimeError(
+                "Install opencv-python-headless for formal exo frame undistortion"
+            ) from error
+        height, width = image_size
+        source_height, source_width = self.calibration.image_size
+        intrinsics = self.calibration.intrinsics.numpy().copy()
+        intrinsics[0] *= width / source_width
+        intrinsics[1] *= height / source_height
+        intrinsics[2, 2] = 1
+        distortion = self.calibration.distortion_coeffs.numpy()
+        new_intrinsics = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
+            intrinsics,
+            distortion,
+            (width, height),
+            np.eye(3),
+            balance=self.contract.undistort_balance,
+        )
+        return cv2, np, intrinsics, distortion, new_intrinsics
+
+    def valid_pixel_mask(
+        self,
+        source_image_size: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        source_image_size = source_image_size or self.calibration.image_size
+        _, top, left, resized_height, resized_width = self.letterbox_parameters(
+            source_image_size
+        )
+        mask = torch.zeros(
+            self.contract.output_height,
+            self.contract.output_width,
+            dtype=torch.bool,
+        )
+        mask[top : top + resized_height, left : left + resized_width] = True
+        return mask
+
     def transform_points(self, points: torch.Tensor) -> torch.Tensor:
         if points.shape[-1] != 2 or not torch.isfinite(points).all():
             raise ValueError("points must contain finite xy coordinates")
+        transformed = points.to(torch.float32)
+        if self.calibration.distortion_coeffs.numel() and bool(
+            self.calibration.distortion_coeffs.abs().max() > 0
+        ):
+            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(
+                self.calibration.image_size
+            )
+            point_array = points.detach().to(torch.float64).cpu().numpy().reshape(-1, 1, 2)
+            undistorted = cv2.fisheye.undistortPoints(
+                point_array,
+                intrinsics,
+                distortion,
+                R=np.eye(3),
+                P=new_intrinsics,
+            ).reshape(points.shape)
+            transformed = torch.as_tensor(
+                undistorted,
+                dtype=torch.float32,
+                device=points.device,
+            )
         scale, top, left, _, _ = self.letterbox_parameters(self.calibration.image_size)
-        result = points.to(torch.float32) * scale
+        result = transformed * scale
         result = result + result.new_tensor((left, top))
         return result
 
@@ -168,8 +308,20 @@ class ExoSpatialTransform:
     def transform_boxes(self, boxes: torch.Tensor) -> torch.Tensor:
         if boxes.shape[-1] != 4:
             raise ValueError("boxes must use xyxy coordinates")
-        corners = boxes.reshape(*boxes.shape[:-1], 2, 2)
-        return self.transform_points(corners).reshape_as(boxes)
+        x1, y1, x2, y2 = boxes.unbind(dim=-1)
+        corners = torch.stack(
+            (
+                torch.stack((x1, y1), dim=-1),
+                torch.stack((x2, y1), dim=-1),
+                torch.stack((x2, y2), dim=-1),
+                torch.stack((x1, y2), dim=-1),
+            ),
+            dim=-2,
+        )
+        transformed = self.transform_points(corners)
+        minimum = transformed.amin(dim=-2)
+        maximum = transformed.amax(dim=-2)
+        return torch.cat((minimum, maximum), dim=-1)
 
     def transform_frames(self, frames: torch.Tensor) -> torch.Tensor:
         if frames.ndim != 4 or frames.shape[1] != 3:
@@ -178,26 +330,9 @@ class ExoSpatialTransform:
         if self.calibration.distortion_coeffs.numel() and bool(
             self.calibration.distortion_coeffs.abs().max() > 0
         ):
-            try:
-                import cv2
-                import numpy as np
-            except ImportError as error:
-                raise RuntimeError(
-                    "Install opencv-python-headless for formal exo frame undistortion"
-                ) from error
             height, width = frames.shape[-2:]
-            source_height, source_width = self.calibration.image_size
-            intrinsics = self.calibration.intrinsics.numpy().copy()
-            intrinsics[0] *= width / source_width
-            intrinsics[1] *= height / source_height
-            intrinsics[2, 2] = 1
-            distortion = self.calibration.distortion_coeffs.numpy()
-            new_intrinsics = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
-                intrinsics,
-                distortion,
-                (width, height),
-                np.eye(3),
-                balance=self.contract.undistort_balance,
+            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(
+                (height, width)
             )
             maps = cv2.fisheye.initUndistortRectifyMap(
                 intrinsics,

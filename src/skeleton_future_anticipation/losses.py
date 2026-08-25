@@ -36,6 +36,7 @@ def active_hand_teacher(
     *,
     temperature: float,
     max_gap_frames: int = 1,
+    minimum_pairs: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Root-relative, scale-normalized future wrist-motion teacher."""
 
@@ -43,6 +44,8 @@ def active_hand_teacher(
         raise ValueError("future hand teacher pose must have shape [B,T,17,2]")
     if valid2d.shape != pose2d.shape[:-1] or valid2d.dtype != torch.bool:
         raise ValueError("future hand teacher validity must be boolean [B,T,17]")
+    if minimum_pairs < 1:
+        raise ValueError("minimum_pairs must be positive")
     valid = valid2d & torch.isfinite(pose2d).all(dim=-1)
     hip_valid = valid[..., 11] & valid[..., 12]
     shoulder_valid = valid[..., 5] & valid[..., 6]
@@ -79,8 +82,8 @@ def active_hand_teacher(
     displacement = (relative[:, 1:] - relative[:, :-1]).norm(dim=-1)
     pair_count = pair_valid.sum(dim=1)
     motion = (torch.nan_to_num(displacement) * pair_valid).sum(dim=1) / pair_count.clamp_min(1)
-    hand_valid = pair_count > 0
-    sample_valid = hand_valid.any(dim=-1)
+    hand_valid = pair_count >= minimum_pairs
+    sample_valid = hand_valid.all(dim=-1)
     logits = (motion / temperature).masked_fill(~hand_valid, -torch.inf)
     logits = torch.where(sample_valid[:, None], logits, torch.zeros_like(logits))
     return logits.softmax(dim=-1), sample_valid
@@ -91,21 +94,63 @@ def canonical_curve_statistics(
     valid: torch.Tensor | None = None,
     *,
     num_steps: int = 16,
+    max_gap_frames: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Resample a trajectory before measuring second-difference energy."""
 
-    if values.ndim < 3 or values.shape[1] < 1 or num_steps < 3:
+    if values.ndim < 3 or values.shape[1] < 1 or num_steps < 3 or max_gap_frames < 0:
         raise ValueError("curve values must be [B,T,...] and num_steps must be at least 3")
     batch, steps = values.shape[:2]
-    flattened = values.reshape(batch, steps, -1).transpose(1, 2)
-    resampled = F.interpolate(flattened, size=num_steps, mode="linear", align_corners=True)
-    resampled = resampled.transpose(1, 2)
     if valid is None:
-        curve_valid = torch.ones(batch, num_steps, device=values.device, dtype=torch.bool)
+        source_valid = torch.ones(batch, steps, device=values.device, dtype=torch.bool)
     else:
         if valid.shape != values.shape[:2] or valid.dtype != torch.bool:
             raise ValueError("curve validity must be boolean [B,T]")
-        curve_valid = F.interpolate(valid[:, None].float(), size=num_steps, mode="nearest")[:, 0].bool()
+        source_valid = valid
+    source_supported = bounded_interpolation_valid(source_valid, max_gap_frames)
+    has_valid = source_valid.any(dim=1)
+    safe_valid = source_valid.clone()
+    safe_valid[~has_valid, 0] = True
+    flattened = values.reshape(batch, steps, -1)
+    flattened = torch.where(source_valid[..., None], flattened, torch.zeros_like(flattened))
+    flattened = interpolate_missing(flattened, safe_valid)
+
+    if steps == 1:
+        resampled = flattened.expand(-1, num_steps, -1)
+        curve_valid = source_supported.expand(-1, num_steps)
+    else:
+        slopes = torch.empty_like(flattened)
+        if steps == 2:
+            slopes[:] = flattened[:, 1:] - flattened[:, :1]
+        else:
+            slopes[:, 1:-1] = (flattened[:, 2:] - flattened[:, :-2]) / 2
+            slopes[:, 0] = (-3 * flattened[:, 0] + 4 * flattened[:, 1] - flattened[:, 2]) / 2
+            slopes[:, -1] = (
+                3 * flattened[:, -1] - 4 * flattened[:, -2] + flattened[:, -3]
+            ) / 2
+        positions = torch.linspace(
+            0,
+            steps - 1,
+            num_steps,
+            device=values.device,
+            dtype=values.dtype,
+        )
+        left = positions.floor().long()
+        right = (left + 1).clamp_max(steps - 1)
+        offset = (positions - left).reshape(1, num_steps, 1)
+        left_values = flattened.index_select(1, left)
+        right_values = flattened.index_select(1, right)
+        left_slopes = slopes.index_select(1, left)
+        right_slopes = slopes.index_select(1, right)
+        resampled = (
+            (2 * offset**3 - 3 * offset**2 + 1) * left_values
+            + (offset**3 - 2 * offset**2 + offset) * left_slopes
+            + (-2 * offset**3 + 3 * offset**2) * right_values
+            + (offset**3 - offset**2) * right_slopes
+        )
+        curve_valid = source_supported.index_select(1, left) & source_supported.index_select(
+            1, right
+        )
     second_difference = resampled[:, 2:] - 2 * resampled[:, 1:-1] + resampled[:, :-2]
     second_valid = curve_valid[:, 2:] & curve_valid[:, 1:-1] & curve_valid[:, :-2]
     energy = second_difference.square().sum(dim=-1)

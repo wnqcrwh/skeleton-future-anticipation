@@ -1,0 +1,3 @@
+cam_uid,intrinsics_0,intrinsics_1,intrinsics_2,intrinsics_3,intrinsics_4,intrinsics_5,intrinsics_6,intrinsics_7,image_height,image_width
+gp02,45.0,45.0,32.0,24.0,0.08,-0.02,0.003,-0.001,48,64
+gp03,45.0,45.0,24.0,32.0,0.08,-0.02,0.003,-0.001,64,48

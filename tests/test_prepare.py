@@ -5,19 +5,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from skeleton_future_anticipation.ego_exo4d import (
-    TakeStreams,
-    file_sha256,
-    load_label_mapping,
-)
+from skeleton_future_anticipation.ego_exo4d import file_sha256, load_label_mapping
 from skeleton_future_anticipation.parts import COCO17_JOINT_NAMES
 from skeleton_future_anticipation.prepare import (
     GroundingDinoDetector,
-    _require_core_inputs,
+    _final_mapping_command,
+    _require_visual_inputs_for_samples,
     _validate_candidate_mapping,
     _validate_final_mapping,
     main,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures/ego_exo4d"
 
 
 class FakeInputs(dict):
@@ -109,31 +108,93 @@ def test_mapping_stage_and_hash_guards_reject_wrong_artifacts(tmp_path: Path) ->
         _validate_candidate_mapping(mapping)
 
 
-def test_final_artifact_preparation_aborts_on_incomplete_core_inputs(tmp_path: Path) -> None:
-    group = SimpleNamespace(segment=SimpleNamespace(take_uid="take"))
-    streams = {
-        "take": TakeStreams(
-            take_uid="take",
-            take_name="take",
-            best_exo_camera="cam02",
-            ego_camera="aria01",
-            exo_video=Path("takes/take/cam02.mp4"),
-            ego_video=Path("takes/take/aria01.mp4"),
-        )
-    }
-    body_dir = tmp_path / "body"
-    camera_dir = tmp_path / "camera"
-    body_dir.mkdir()
-    camera_dir.mkdir()
+def _visual_sample(take_uid: str, exo_video: Path) -> SimpleNamespace:
+    sample = SimpleNamespace(
+        exo_video=exo_video,
+        exo_calibration=FIXTURES / "gopro_calibs.csv",
+        exo_camera="cam02",
+    )
+    return SimpleNamespace(
+        group=SimpleNamespace(segment=SimpleNamespace(take_uid=take_uid)),
+        horizons=(sample,),
+    )
 
+
+def test_visual_inputs_only_require_pose_qualified_takes(tmp_path: Path) -> None:
+    qualified_rgb = tmp_path / "qualified.mp4"
+    qualified_rgb.touch()
+
+    _require_visual_inputs_for_samples([_visual_sample("qualified", qualified_rgb)])
+
+
+def test_pose_qualified_take_with_missing_rgb_aborts(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="exo RGB"):
-        _require_core_inputs(
-            [group],
-            streams,
-            data_root=tmp_path,
-            body_pose_dir=body_dir,
-            camera_pose_dir=camera_dir,
+        _require_visual_inputs_for_samples(
+            [_visual_sample("qualified", tmp_path / "missing.mp4")]
         )
+
+
+def test_pose_class_pruning_happens_before_visual_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract = SimpleNamespace(
+        observation_frames=60,
+        model_fps=15.0,
+        source_pose_fps=30.0,
+        pose_filter_mode="legacy",
+        min_observation_frame_coverage=0.75,
+        min_observation_joint_coverage=0.5,
+        part_thresholds=None,
+        min_usable_annotation_count=10,
+    )
+    pose_qualified = [
+        SimpleNamespace(group=SimpleNamespace(segment=SimpleNamespace(step_unique_id=10)))
+        for _ in range(9)
+    ]
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare._validate_candidate_mapping", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.load_label_mapping", lambda *_a, **_k: {10: 0}
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare._preflight_contract", lambda *_a, **_k: contract
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.load_take_streams", lambda *_a, **_k: {}
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.load_keystep_segments", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.build_anticipation_windows", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.build_annotation_groups", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.build_annotation_sample_manifest",
+        lambda *_a, **_k: [],
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare._pose_preflight",
+        lambda *_a, **_k: (pose_qualified, [], {}),
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare._require_visual_inputs_for_samples",
+        lambda *_a, **_k: pytest.fail("visual requirements ran before pose class pruning"),
+    )
+    args = SimpleNamespace(
+        candidate_label_mapping=tmp_path / "mapping.csv",
+        train_annotations=tmp_path / "train.json",
+        takes=tmp_path / "takes.json",
+        data_root=tmp_path,
+        train_body_pose_dir=tmp_path,
+        train_camera_pose_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="pose-qualified"):
+        _final_mapping_command(args)
 
 
 def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:

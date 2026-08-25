@@ -9,7 +9,16 @@ from torch.nn import functional as F
 
 from .config import SkeletonFutureConfig, TemporalSlice
 from .parts import PartDefinition, anatomical_edges, coco17_parts, part_membership_matrix
+from .spatial import normalized_xy_to_isotropic
 from .temporal import bounded_interpolation_valid, interpolate_missing, scout_frame_indices
+
+
+def _relative_frame_times(
+    frame_indices: torch.Tensor,
+    total_frames: int,
+    fps: float,
+) -> torch.Tensor:
+    return (frame_indices - total_frames) / fps
 
 
 class ContinuousTimeEmbedding(nn.Module):
@@ -522,19 +531,21 @@ class SkeletonTransitionEncoder(nn.Module):
             0,
         )
         tokens = self.transition_projection(torch.cat((state, velocity, acceleration), dim=-1))
-        centers = (
-            -(
-                torch.arange(
-                    spec.num_slices - 1,
-                    -1,
-                    -1,
-                    device=features.device,
-                    dtype=features.dtype,
-                )
-                * spec.slice_frames
-                + (spec.slice_frames - 1) / 2
+        center_indices = (
+            features.shape[1]
+            - spec.history_frames
+            + torch.arange(
+                spec.num_slices,
+                device=features.device,
+                dtype=features.dtype,
             )
-            / self.config.fps
+            * spec.slice_frames
+            + (spec.slice_frames - 1) / 2
+        )
+        centers = _relative_frame_times(
+            center_indices,
+            features.shape[1],
+            self.config.fps,
         )
         tokens = tokens + self.time_embedding(centers)[None, :, None]
         tokens = tokens + self.scale_embedding[scale_index][None, None, None]
@@ -800,6 +811,7 @@ class ObjectRouter(nn.Module):
         grid_size: tuple[int, int],
         motion_paths: torch.Tensor,
         motion_weights: torch.Tensor,
+        patch_valid_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if future_view.ndim != 2:
             raise ValueError("future_view must have shape [B, D]")
@@ -816,6 +828,20 @@ class ObjectRouter(nn.Module):
             raise ValueError("patch token feature size does not match visual_dim")
         if patch_tokens.shape[2] != height * width:
             raise ValueError("grid_size does not match patch count")
+        if patch_valid_mask is None:
+            patch_valid_mask = torch.ones(
+                patch_tokens.shape[0], height * width, device=patch_tokens.device, dtype=torch.bool
+            )
+        elif patch_valid_mask.shape == (patch_tokens.shape[0], height, width):
+            patch_valid_mask = patch_valid_mask.flatten(1)
+        if (
+            patch_valid_mask.shape != (patch_tokens.shape[0], height * width)
+            or patch_valid_mask.dtype != torch.bool
+        ):
+            raise ValueError("patch_valid_mask must be boolean [B,H,W] or [B,N]")
+        patch_valid_mask = patch_valid_mask.to(device=patch_tokens.device)
+        if not patch_valid_mask.any(dim=-1).all():
+            raise ValueError("each sample needs at least one valid scene patch")
         if motion_paths.ndim != 4 or motion_paths.shape[0] != patch_tokens.shape[0]:
             raise ValueError("motion_paths must have shape [B, K, P, 2]")
         if motion_paths.shape[-1] != 2 or motion_weights.shape != motion_paths.shape[:-1]:
@@ -843,8 +869,12 @@ class ObjectRouter(nn.Module):
         )
         grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
         coordinates = torch.stack((grid_x, grid_y), dim=-1).reshape(-1, 2)
+        isotropic_coordinates = normalized_xy_to_isotropic(coordinates, grid_size)
+        isotropic_motion_paths = normalized_xy_to_isotropic(motion_paths, grid_size)
         distance_squared = (
-            (coordinates[None, :, None, None] - motion_paths[:, None]).square().sum(dim=-1)
+            (isotropic_coordinates[None, :, None, None] - isotropic_motion_paths[:, None])
+            .square()
+            .sum(dim=-1)
         )
         normalized_weights = motion_weights / motion_weights.sum(
             dim=(1, 2), keepdim=True
@@ -856,6 +886,9 @@ class ObjectRouter(nn.Module):
         )
         spatial_prior = spatial_prior[:, None].expand(-1, patch_tokens.shape[1], -1)
         logits = logits + spatial_prior
+        logits = logits.masked_fill(
+            ~patch_valid_mask[:, None], torch.finfo(logits.dtype).min
+        )
         attention = logits.softmax(dim=-1)
         patch_ids = torch.arange(height * width, device=patch_tokens.device)
         peak = attention.argmax(dim=-1)
@@ -867,8 +900,11 @@ class ObjectRouter(nn.Module):
         local_centers = torch.einsum("ban,nc->bac", local_attention, coordinates)
         soft_centers = torch.einsum("ban,nc->bac", attention, coordinates)
         centers = soft_centers + (local_centers - soft_centers).detach()
+        isotropic_local_centers = normalized_xy_to_isotropic(local_centers, grid_size)
         local_distance_squared = (
-            (coordinates[None, None] - local_centers[:, :, None]).square().sum(dim=-1)
+            (isotropic_coordinates[None, None] - isotropic_local_centers[:, :, None])
+            .square()
+            .sum(dim=-1)
         )
         spread = torch.sqrt(
             torch.einsum("ban,ban->ba", local_attention, local_distance_squared).clamp_min(0)
@@ -904,7 +940,7 @@ class TubeCropper(nn.Module):
             raise ValueError("video and centers must contain at least one time step")
         if not video.is_floating_point() or not centers.is_floating_point():
             raise ValueError("video and centers must be floating point")
-        batch, frames, channels, _, _ = video.shape
+        batch, frames, channels, height, width = video.shape
         if centers.shape[0] != batch:
             raise ValueError("video and centers batch sizes differ")
         if scales is None:
@@ -933,7 +969,9 @@ class TubeCropper(nn.Module):
         )
         grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing="ij")
         grid = torch.stack((grid_x, grid_y), dim=-1)[None, None]
-        grid = grid * frame_scales[:, :, None, None, None]
+        x_scale = frame_scales * (max(height - 1, 1) / max(width - 1, 1))
+        frame_scales_xy = torch.stack((x_scale, frame_scales), dim=-1)
+        grid = grid * frame_scales_xy[:, :, None, None]
         grid = grid + path[:, :, None, None]
         crops = F.grid_sample(
             video.flatten(0, 1),
@@ -1166,7 +1204,10 @@ class SkeletonFutureAnticipator(nn.Module):
         return self.scene_encoder(video)
 
     def _selected_hand_route(
-        self, tracked_pose: torch.Tensor, selection: torch.Tensor
+        self,
+        tracked_pose: torch.Tensor,
+        selection: torch.Tensor,
+        image_size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         pose = tracked_pose[:, -self.config.observation_frames :]
         valid = (
@@ -1193,7 +1234,9 @@ class SkeletonFutureAnticipator(nn.Module):
             bounded = bounded_interpolation_valid(support, self.config.max_root_gap_frames)
             centers = torch.where(bounded[..., None], centers, torch.zeros_like(centers))
             forearm_valid = wrist_valid & elbow_valid
-            forearm = (pose[..., wrist, :2] - pose[..., elbow, :2]).norm(dim=-1)
+            forearm = normalized_xy_to_isotropic(
+                pose[..., wrist, :2] - pose[..., elbow, :2], image_size
+            ).norm(dim=-1)
             scale = torch.where(
                 forearm_valid,
                 2 * forearm,
@@ -1223,6 +1266,7 @@ class SkeletonFutureAnticipator(nn.Module):
         horizon: torch.Tensor,
         future_ego_video: torch.Tensor | None = None,
         future_ego_valid: torch.Tensor | None = None,
+        scene_patch_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         if exo_video.ndim == 6:
             batch, horizons = exo_video.shape[:2]
@@ -1239,6 +1283,7 @@ class SkeletonFutureAnticipator(nn.Module):
                 horizon.flatten(),
                 future_ego_video.flatten(0, 1) if future_ego_video is not None else None,
                 future_ego_valid.flatten(0, 1) if future_ego_valid is not None else None,
+                scene_patch_valid.flatten(0, 1) if scene_patch_valid is not None else None,
             )
             return {
                 name: value.reshape(batch, horizons, *value.shape[1:])
@@ -1361,8 +1406,16 @@ class SkeletonFutureAnticipator(nn.Module):
             past_body_centers,
             torch.zeros_like(past_body_centers),
         )
+        isotropic_part_centers = normalized_xy_to_isotropic(
+            skeleton["part_centers"], exo_video.shape[-2:]
+        )
+        isotropic_body_centers = normalized_xy_to_isotropic(
+            past_body_centers, exo_video.shape[-2:]
+        )
         body_distance_squared = (
-            (skeleton["part_centers"] - past_body_centers[:, :, None]).square().sum(dim=-1)
+            (isotropic_part_centers - isotropic_body_centers[:, :, None])
+            .square()
+            .sum(dim=-1)
         )
         body_spread = torch.sqrt(
             (frame_part_weights * body_distance_squared).sum(dim=-1).clamp_min(0)
@@ -1413,9 +1466,11 @@ class SkeletonFutureAnticipator(nn.Module):
         scene = self._scene_features(exo_video.index_select(1, scout_indices))
         if scene["global"].shape[-1] != self.config.visual_dim:
             raise ValueError("scene encoder output does not match config.visual_dim")
-        scene_times = (
-            scout_indices.to(dtype=exo_video.dtype) / max(exo_video.shape[1] - 1, 1) - 1
-        ) * (self.config.observation_frames / self.config.fps)
+        scene_times = _relative_frame_times(
+            scout_indices.to(dtype=exo_video.dtype),
+            exo_video.shape[1],
+            self.config.fps,
+        )
         predicted_view = self.future_predictor(
             skeleton["tokens"],
             skeleton["intention"],
@@ -1430,6 +1485,7 @@ class SkeletonFutureAnticipator(nn.Module):
             scene["grid_size"],
             future_part_paths,
             future_path_activity,
+            scene_patch_valid,
         )
         object_crop_scales = (self.config.min_crop_fraction + 2 * object_route["spread"]).clamp(
             max=self.config.crop_fraction
@@ -1448,7 +1504,9 @@ class SkeletonFutureAnticipator(nn.Module):
                 future_transition["expected_phase"].index_select(1, hand_indices),
             )
             hand_centers, hand_crop_scales, hand_route_support = self._selected_hand_route(
-                tracked_pose, selector["hand_selection_st"]
+                tracked_pose,
+                selector["hand_selection_st"],
+                exo_video.shape[-2:],
             )
             hand_tube = self.hand_cropper(exo_video, hand_centers, hand_crop_scales)
             tubes = torch.stack((body_tube, object_tube, hand_tube), dim=1)
