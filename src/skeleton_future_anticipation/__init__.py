@@ -61,10 +61,18 @@ from .model import (
     freeze_batchnorm_running_stats,
 )
 from .parts import COCO17_JOINT_NAMES, PartDefinition, coco17_parts
+from .spatial import (
+    DEFAULT_SPATIAL_FRAME_CONTRACT,
+    ExoCameraCalibration,
+    ExoSpatialTransform,
+    SpatialFrameContract,
+    load_exo_camera_calibration,
+)
 from .temporal import scout_frame_indices
 
 __all__ = [
     "COCO17_JOINT_NAMES",
+    "DEFAULT_SPATIAL_FRAME_CONTRACT",
     "REQUIRED_HORIZONS",
     "AnticipationAnnotationGroup",
     "AnticipationWindow",
@@ -73,6 +81,8 @@ __all__ = [
     "EgoExo4DAnnotationSample",
     "EgoExo4DAnticipationDataset",
     "EgoExo4DSample",
+    "ExoCameraCalibration",
+    "ExoSpatialTransform",
     "FutureTransitionPredictor",
     "FutureViewPredictor",
     "HandForecastHead",
@@ -86,6 +96,7 @@ __all__ = [
     "SkeletonFutureConfig",
     "SkeletonFutureLoss",
     "SkeletonTransitionEncoder",
+    "SpatialFrameContract",
     "TakeStreams",
     "TeacherTimeline",
     "TemporalSlice",
@@ -113,6 +124,7 @@ __all__ = [
     "load_action_text_prototypes",
     "load_egopose_2d",
     "load_egopose_3d",
+    "load_exo_camera_calibration",
     "load_interaction_target_artifact",
     "load_keystep_segments",
     "load_label_descriptions",

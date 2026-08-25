@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import random
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Sequence
@@ -26,11 +27,13 @@ from .ego_exo4d import (
     build_annotation_groups,
     build_annotation_sample_manifest,
     build_anticipation_windows,
+    build_exo_spatial_transform,
     build_observation_timestamps,
     build_sample_manifest,
     detections_to_patch_targets,
     file_sha256,
     interaction_target_key,
+    load_egopose_2d,
     load_interaction_target_artifact,
     load_keystep_segments,
     load_label_descriptions,
@@ -42,6 +45,12 @@ from .ego_exo4d import (
     observation_pose_quality,
     read_video_frames,
     stable_text_detections,
+)
+from .spatial import (
+    DEFAULT_SPATIAL_FRAME_CONTRACT,
+    ExoSpatialTransform,
+    SpatialFrameContract,
+    load_exo_camera_calibration,
 )
 from .temporal import scout_frame_indices
 from .training import select_device
@@ -89,6 +98,11 @@ def _validate_final_mapping(path: Path) -> dict[str, Any]:
     contract = CorePreflightContract.from_mapping(metadata.get("preflight_contract", {}))
     if metadata.get("num_classes") != len(load_label_mapping(path)):
         raise ValueError("final mapping class count does not match its metadata")
+    spatial_contract = SpatialFrameContract.from_mapping(
+        metadata.get("spatial_frame_contract", {})
+    )
+    if spatial_contract != DEFAULT_SPATIAL_FRAME_CONTRACT:
+        raise ValueError("final mapping spatial frame contract is unsupported")
     contract_dict = contract.to_dict()
     if metadata.get("preflight_contract") != contract_dict or any(
         metadata.get(name) != value for name, value in contract_dict.items()
@@ -146,12 +160,54 @@ def _write_usable_manifest(
             "annotations_sha256": file_sha256(annotations_path),
             "takes_sha256": file_sha256(takes_path),
             "preflight_contract": contract.to_dict(),
+            "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "num_annotations": len(entries),
         },
         "entries": entries,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _require_core_inputs(
+    groups: Sequence,
+    streams: dict,
+    *,
+    data_root: Path,
+    body_pose_dir: Path,
+    camera_pose_dir: Path,
+) -> None:
+    """Abort frozen-vocabulary preparation when candidate data is incomplete."""
+
+    missing: list[str] = []
+    for take_uid in sorted({group.segment.take_uid for group in groups}):
+        stream = streams.get(take_uid)
+        if stream is None:
+            missing.append(f"{take_uid}: takes.json stream metadata")
+            continue
+        required = [
+            ("exo RGB", data_root / stream.exo_video),
+            ("body pose", body_pose_dir / f"{take_uid}.json"),
+            ("camera pose", camera_pose_dir / f"{take_uid}.json"),
+        ]
+        if stream.exo_calibration is None:
+            missing.append(f"{take_uid}: exo calibration path")
+        else:
+            required.append(("exo calibration", data_root / stream.exo_calibration))
+        missing.extend(
+            f"{take_uid}: {name} ({path})" for name, path in required if not path.is_file()
+        )
+    if missing:
+        preview = "\n".join(missing[:20])
+        suffix = f"\n... and {len(missing) - 20} more" if len(missing) > 20 else ""
+        raise FileNotFoundError(f"candidate core inputs are incomplete:\n{preview}{suffix}")
+    for take_uid in sorted({group.segment.take_uid for group in groups}):
+        stream = streams[take_uid]
+        load_exo_camera_calibration(
+            data_root / stream.exo_calibration,
+            0,
+            stream.best_exo_camera,
+        )
 
 
 def _encode_text(
@@ -723,8 +779,16 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         observation_seconds=config.observation_frames / config.fps,
         horizons=REQUIRED_HORIZONS,
     )
+    groups = build_annotation_groups(windows)
+    _require_core_inputs(
+        groups,
+        streams,
+        data_root=args.data_root,
+        body_pose_dir=args.train_body_pose_dir,
+        camera_pose_dir=args.train_camera_pose_dir,
+    )
     samples = build_annotation_sample_manifest(
-        build_annotation_groups(windows),
+        groups,
         streams,
         data_root=args.data_root,
         body_pose_dir=args.train_body_pose_dir,
@@ -744,18 +808,20 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
     pose_counts = Counter(item.group.segment.step_unique_id for item in pose_qualified)
     usable: list[EgoExo4DAnnotationSample] = []
     for item in pose_qualified:
-        try:
-            decoded = []
-            for sample in item.horizons:
-                timestamps = build_observation_timestamps(
-                    sample.window,
-                    num_frames=config.observation_frames,
-                    fps=config.fps,
-                )
-                _, valid = read_video_frames(sample.exo_video, timestamps)
-                decoded.append(bool(valid.all()))
-        except (OSError, RuntimeError, ValueError):
-            decoded = []
+        decoded = []
+        for sample in item.horizons:
+            timestamps = build_observation_timestamps(
+                sample.window,
+                num_frames=config.observation_frames,
+                fps=config.fps,
+            )
+            frames, valid = read_video_frames(sample.exo_video, timestamps)
+            build_exo_spatial_transform(
+                sample,
+                timestamps[0],
+                source_fps=contract.source_pose_fps,
+            ).transform_frames(frames)
+            decoded.append(bool(valid.all()))
         if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
             usable.append(item)
         else:
@@ -803,6 +869,7 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         "train_annotations_sha256": file_sha256(args.train_annotations),
         "takes_sha256": file_sha256(args.takes),
         "preflight_contract": contract.to_dict(),
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         **contract.to_dict(),
         "mapping_sha256": file_sha256(args.output),
         "num_classes": len(rows),
@@ -860,6 +927,13 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
             horizons=contract.required_horizons,
         )
     )
+    _require_core_inputs(
+        groups,
+        load_take_streams(args.takes),
+        data_root=args.data_root,
+        body_pose_dir=args.val_body_pose_dir,
+        camera_pose_dir=args.val_camera_pose_dir,
+    )
     samples = build_annotation_sample_manifest(
         groups,
         load_take_streams(args.takes),
@@ -880,18 +954,20 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
     )
     usable: list[EgoExo4DAnnotationSample] = []
     for item in pose_qualified:
-        try:
-            decoded = []
-            for sample in item.horizons:
-                timestamps = build_observation_timestamps(
-                    sample.window,
-                    num_frames=contract.observation_frames,
-                    fps=contract.model_fps,
-                )
-                _, valid = read_video_frames(sample.exo_video, timestamps)
-                decoded.append(bool(valid.all()))
-        except (OSError, RuntimeError, ValueError):
-            decoded = []
+        decoded = []
+        for sample in item.horizons:
+            timestamps = build_observation_timestamps(
+                sample.window,
+                num_frames=contract.observation_frames,
+                fps=contract.model_fps,
+            )
+            frames, valid = read_video_frames(sample.exo_video, timestamps)
+            build_exo_spatial_transform(
+                sample,
+                timestamps[0],
+                source_fps=contract.source_pose_fps,
+            ).transform_frames(frames)
+            decoded.append(bool(valid.all()))
         if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
             usable.append(item)
         else:
@@ -1019,6 +1095,7 @@ def _target_command(args: argparse.Namespace) -> None:
         "annotations_sha256": file_sha256(args.annotations),
         "takes_sha256": file_sha256(args.takes),
         "preflight_contract": contract.to_dict(),
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
         "observation_frames": contract.observation_frames,
         "model_fps": contract.model_fps,
         "scout_frames": 4,
@@ -1065,6 +1142,11 @@ def _target_command(args: argparse.Namespace) -> None:
         frames, valid = read_video_frames(sample.exo_video, scout_times.tolist())
         if not valid.all():
             raise ValueError(f"missing scout RGB frames for {sample_key}")
+        frames = build_exo_spatial_transform(
+            sample,
+            float(scout_times[0]),
+            source_fps=contract.source_pose_fps,
+        ).transform_frames(frames)
         sample_prompts = prompts.get(sample.label_id, ())
         if sample_prompts:
             try:
@@ -1122,6 +1204,92 @@ def _target_command(args: argparse.Namespace) -> None:
             }
         )
     )
+
+
+def _spatial_overlay_audit_command(args: argparse.Namespace) -> None:
+    streams = load_take_streams(args.takes)
+    body_dir = args.data_root / f"annotations/ego_pose/{args.split}/body/annotation"
+    camera_dir = args.data_root / f"annotations/ego_pose/{args.split}/camera_pose"
+    candidates: list[tuple[str, int]] = []
+    for take_uid, stream in streams.items():
+        body_path = body_dir / f"{take_uid}.json"
+        camera_path = camera_dir / f"{take_uid}.json"
+        calibration = (
+            args.data_root / stream.exo_calibration
+            if stream.exo_calibration is not None
+            else None
+        )
+        if not (
+            body_path.is_file()
+            and camera_path.is_file()
+            and calibration is not None
+            and calibration.is_file()
+            and (args.data_root / stream.exo_video).is_file()
+        ):
+            continue
+        payload = json.loads(body_path.read_text(encoding="utf-8"))
+        candidates.extend(
+            (take_uid, int(frame))
+            for frame in payload
+            if str(frame).isdigit()
+        )
+    random.Random(args.seed).shuffle(candidates)
+    if not candidates:
+        raise FileNotFoundError(
+            "no take has complete exo RGB, body/camera pose, and gopro_calibs.csv"
+        )
+    from torchvision.io import write_png
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for take_uid, frame_id in candidates:
+        if written >= args.max_frames:
+            break
+        stream = streams[take_uid]
+        timestamp = frame_id / args.source_pose_fps
+        frames, valid = read_video_frames(
+            args.data_root / stream.exo_video,
+            (timestamp,),
+        )
+        if not bool(valid[0]):
+            continue
+        calibration = load_exo_camera_calibration(
+            args.data_root / stream.exo_calibration,
+            frame_id,
+            stream.best_exo_camera,
+        )
+        transform = ExoSpatialTransform(calibration)
+        frame = transform.transform_frames(frames)[0]
+        pose = load_egopose_2d(
+            body_dir / f"{take_uid}.json",
+            camera_dir / f"{take_uid}.json",
+            (timestamp,),
+            camera=stream.best_exo_camera,
+            source_fps=args.source_pose_fps,
+            spatial_transform=transform,
+        )
+        image = frame.mul(255).round().clamp(0, 255).to(torch.uint8)
+        height, width = image.shape[-2:]
+        for point in pose.values[0, pose.valid[0], :2]:
+            x = round(float((point[0] + 1) * (width - 1) / 2))
+            y = round(float((point[1] + 1) * (height - 1) / 2))
+            image[:, max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] = image.new_tensor(
+                [[[255]], [[32]], [[32]]]
+            )
+        write_png(image, args.output_dir / f"{take_uid}_{frame_id:06d}.png")
+        written += 1
+    if written == 0:
+        raise ValueError("no complete real frame is available for spatial overlay audit")
+    report = {
+        "frames": written,
+        "seed": args.seed,
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
+        "manual_review_required": True,
+    }
+    (args.output_dir / "audit.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
+    print(json.dumps({"output_dir": str(args.output_dir), **report}))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1234,6 +1402,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets.add_argument("--save-every", type=int, default=50)
     targets.add_argument("--resume", action="store_true")
     targets.set_defaults(handler=_target_command)
+
+    overlay = subparsers.add_parser(
+        "spatial-overlay-audit",
+        help="write deterministic real exo RGB + body-pose overlays for manual review",
+    )
+    overlay.add_argument("--data-root", type=Path, required=True)
+    overlay.add_argument("--takes", type=Path, required=True)
+    overlay.add_argument("--split", choices=("train", "val"), required=True)
+    overlay.add_argument("--output-dir", type=Path, required=True)
+    overlay.add_argument("--max-frames", type=int, default=50)
+    overlay.add_argument("--source-pose-fps", type=float, default=30.0)
+    overlay.add_argument("--seed", type=int, default=0)
+    overlay.set_defaults(handler=_spatial_overlay_audit_command)
     return parser.parse_args(argv)
 
 
@@ -1241,8 +1422,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if getattr(args, "batch_size", 1) < 1 or getattr(args, "save_every", 1) < 1:
         raise ValueError("batch size and save interval must be positive")
-    if getattr(args, "min_count", 1) < 1 or (
-        getattr(args, "max_samples", None) is not None and args.max_samples < 1
+    if (
+        getattr(args, "min_count", 1) < 1
+        or (
+            getattr(args, "max_samples", None) is not None
+            and args.max_samples < 1
+        )
+        or getattr(args, "max_frames", 1) < 1
     ):
         raise ValueError("count and sample limits must be positive")
     if any(

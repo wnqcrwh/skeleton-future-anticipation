@@ -8,6 +8,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from skeleton_future_anticipation import TakeStreams
+from skeleton_future_anticipation.spatial import DEFAULT_SPATIAL_FRAME_CONTRACT
 from skeleton_future_anticipation.training import (
     EpochWeightedAnnotationSampler,
     NaturalDistributedAnnotationSampler,
@@ -16,7 +17,9 @@ from skeleton_future_anticipation.training import (
     _class_counts,
     _save_checkpoint,
     _sqrt_inverse_frequency_weights,
+    _validate_prototype_collisions,
     _validate_resume_arguments,
+    _validate_target_metadata,
     _validate_train_class_coverage,
     deterministic_seed,
     move_batch_to_device,
@@ -226,6 +229,47 @@ def test_resume_rejects_changed_training_artifacts_but_not_changed_paths() -> No
     changed = dict(contract, train_sampling="natural")
     with pytest.raises(ValueError, match="train_sampling"):
         _validate_resume_arguments({"arguments": previous}, changed)
+
+
+def test_validation_grounding_metadata_uses_val_split() -> None:
+    contract = SimpleNamespace(to_dict=lambda: {"contract": "fixed"})
+    config = SimpleNamespace(observation_frames=60, fps=15, scout_frames=4)
+    metadata = {
+        "mapping_sha256": "mapping",
+        "annotations_sha256": "annotations",
+        "takes_sha256": "takes",
+        "usable_manifest_sha256": "manifest",
+        "preflight_contract": contract.to_dict(),
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
+        "split": "val",
+        "observation_frames": 60,
+        "model_fps": 15.0,
+        "scout_frames": 4,
+        "patch_size": 14,
+        "horizons": [0.5, 1.0, 2.0, 4.0],
+    }
+    _validate_target_metadata(
+        metadata,
+        mapping_sha256="mapping",
+        annotations_sha256="annotations",
+        takes_sha256="takes",
+        usable_manifest_sha256="manifest",
+        contract=contract,
+        config=config,
+        horizons=(0.5, 1.0, 2.0, 4.0),
+        split="val",
+        display_name="validation",
+    )
+
+
+def test_exact_text_prototype_collision_blocks_formal_training() -> None:
+    prototypes = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    with pytest.raises(ValueError, match="indistinguishable"):
+        _validate_prototype_collisions(
+            prototypes,
+            {10: 0, 20: 1, 30: 2},
+            {0: ("open",), 1: ("close",), 2: ("pour",)},
+        )
 
 
 def test_checkpoint_is_weights_only_loadable_and_contains_rng_state(tmp_path: Path) -> None:

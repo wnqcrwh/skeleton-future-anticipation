@@ -63,4 +63,6 @@ bash experiments/ego_exo4d_probe/download_subset.sh
 
 After accepting the dataset license and configuring AWS, inspect the script before opting in.
 Download metadata first, audit it, then pass only selected take UIDs to subset mode. Never start
-with the multi-terabyte default dataset.
+with the multi-terabyte default dataset. Subset mode fetches both `downscaled_takes/448` and
+`take_trajectory`; the latter supplies the capture-level `trajectory/gopro_calibs.csv` required to
+undistort exo frames into the formal `448x784` spatial canvas.

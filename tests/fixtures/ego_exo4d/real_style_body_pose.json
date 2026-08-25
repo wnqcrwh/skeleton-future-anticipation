@@ -1,0 +1,12 @@
+{
+  "110": [
+    {
+      "annotation2D": {
+        "cam02": {
+          "left-wrist": {"x": 1920.0, "y": 1080.0, "placement": "manual"}
+        }
+      },
+      "annotation3D": {}
+    }
+  ]
+}

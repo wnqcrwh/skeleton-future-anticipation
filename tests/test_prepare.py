@@ -6,12 +6,14 @@ import pytest
 import torch
 
 from skeleton_future_anticipation.ego_exo4d import (
+    TakeStreams,
     file_sha256,
     load_label_mapping,
 )
 from skeleton_future_anticipation.parts import COCO17_JOINT_NAMES
 from skeleton_future_anticipation.prepare import (
     GroundingDinoDetector,
+    _require_core_inputs,
     _validate_candidate_mapping,
     _validate_final_mapping,
     main,
@@ -105,6 +107,33 @@ def test_mapping_stage_and_hash_guards_reject_wrong_artifacts(tmp_path: Path) ->
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     with pytest.raises(ValueError, match="raw_candidate_pruning"):
         _validate_candidate_mapping(mapping)
+
+
+def test_final_artifact_preparation_aborts_on_incomplete_core_inputs(tmp_path: Path) -> None:
+    group = SimpleNamespace(segment=SimpleNamespace(take_uid="take"))
+    streams = {
+        "take": TakeStreams(
+            take_uid="take",
+            take_name="take",
+            best_exo_camera="cam02",
+            ego_camera="aria01",
+            exo_video=Path("takes/take/cam02.mp4"),
+            ego_video=Path("takes/take/aria01.mp4"),
+        )
+    }
+    body_dir = tmp_path / "body"
+    camera_dir = tmp_path / "camera"
+    body_dir.mkdir()
+    camera_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError, match="exo RGB"):
+        _require_core_inputs(
+            [group],
+            streams,
+            data_root=tmp_path,
+            body_pose_dir=body_dir,
+            camera_pose_dir=camera_dir,
+        )
 
 
 def test_select_takes_writes_only_pose_covered_uids(tmp_path: Path) -> None:

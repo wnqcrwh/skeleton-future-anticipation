@@ -35,6 +35,7 @@ def active_hand_teacher(
     search_start_index: torch.Tensor,
     *,
     temperature: float,
+    max_gap_frames: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Root-relative, scale-normalized future wrist-motion teacher."""
 
@@ -47,31 +48,68 @@ def active_hand_teacher(
     shoulder_valid = valid[..., 5] & valid[..., 6]
     hip_root = (pose2d[..., 11, :] + pose2d[..., 12, :]) / 2
     shoulder_root = (pose2d[..., 5, :] + pose2d[..., 6, :]) / 2
-    root = torch.where(hip_valid[..., None], hip_root, shoulder_root)
-    root_valid = hip_valid | shoulder_valid
+    use_hips = hip_valid.sum(dim=1) >= shoulder_valid.sum(dim=1)
+    root = torch.where(use_hips[:, None, None], hip_root, shoulder_root)
+    root_valid = torch.where(use_hips[:, None], hip_valid, shoulder_valid)
     hip_scale = (pose2d[..., 11, :] - pose2d[..., 12, :]).norm(dim=-1)
     shoulder_scale = (pose2d[..., 5, :] - pose2d[..., 6, :]).norm(dim=-1)
     hip_scale_valid = hip_valid & torch.isfinite(hip_scale) & (hip_scale > 1e-8)
     shoulder_scale_valid = (
         shoulder_valid & torch.isfinite(shoulder_scale) & (shoulder_scale > 1e-8)
     )
-    scale = torch.where(hip_scale_valid, hip_scale, shoulder_scale)
-    scale_valid = root_valid & (hip_scale_valid | shoulder_scale_valid)
+    scale = torch.where(use_hips[:, None], hip_scale, shoulder_scale)
+    scale_valid = torch.where(use_hips[:, None], hip_scale_valid, shoulder_scale_valid)
+    anchor_valid = root_valid & scale_valid
+    has_anchor = anchor_valid.any(dim=1)
+    safe_valid = anchor_valid.clone()
+    safe_valid[~has_anchor, 0] = True
+    root = torch.where(anchor_valid[..., None], root, torch.zeros_like(root))
+    scale = torch.where(anchor_valid, scale, torch.ones_like(scale))
+    root = interpolate_missing(root, safe_valid)
+    scale = interpolate_missing(scale[..., None], safe_valid)[..., 0]
+    anchor_supported = bounded_interpolation_valid(safe_valid, max_gap_frames) & has_anchor[:, None]
     relative = (pose2d[..., (9, 10), :] - root[..., None, :]) / scale.clamp_min(1e-8)[
         ..., None, None
     ]
-    wrist_valid = valid[..., (9, 10)] & root_valid[..., None] & scale_valid[..., None]
+    wrist_valid = valid[..., (9, 10)] & anchor_supported[..., None]
     pair_valid = wrist_valid[:, 1:] & wrist_valid[:, :-1]
     time_ids = torch.arange(pose2d.shape[1] - 1, device=pose2d.device)[None, :, None]
     search_start = search_start_index.to(pose2d.device).reshape(-1, 1, 1)
     pair_valid &= time_ids >= search_start
     displacement = (relative[:, 1:] - relative[:, :-1]).norm(dim=-1)
-    motion = (torch.nan_to_num(displacement) * pair_valid).sum(dim=1)
-    hand_valid = pair_valid.any(dim=1)
+    pair_count = pair_valid.sum(dim=1)
+    motion = (torch.nan_to_num(displacement) * pair_valid).sum(dim=1) / pair_count.clamp_min(1)
+    hand_valid = pair_count > 0
     sample_valid = hand_valid.any(dim=-1)
     logits = (motion / temperature).masked_fill(~hand_valid, -torch.inf)
     logits = torch.where(sample_valid[:, None], logits, torch.zeros_like(logits))
     return logits.softmax(dim=-1), sample_valid
+
+
+def canonical_curve_statistics(
+    values: torch.Tensor,
+    valid: torch.Tensor | None = None,
+    *,
+    num_steps: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resample a trajectory before measuring second-difference energy."""
+
+    if values.ndim < 3 or values.shape[1] < 1 or num_steps < 3:
+        raise ValueError("curve values must be [B,T,...] and num_steps must be at least 3")
+    batch, steps = values.shape[:2]
+    flattened = values.reshape(batch, steps, -1).transpose(1, 2)
+    resampled = F.interpolate(flattened, size=num_steps, mode="linear", align_corners=True)
+    resampled = resampled.transpose(1, 2)
+    if valid is None:
+        curve_valid = torch.ones(batch, num_steps, device=values.device, dtype=torch.bool)
+    else:
+        if valid.shape != values.shape[:2] or valid.dtype != torch.bool:
+            raise ValueError("curve validity must be boolean [B,T]")
+        curve_valid = F.interpolate(valid[:, None].float(), size=num_steps, mode="nearest")[:, 0].bool()
+    second_difference = resampled[:, 2:] - 2 * resampled[:, 1:-1] + resampled[:, :-2]
+    second_valid = curve_valid[:, 2:] & curve_valid[:, 1:-1] & curve_valid[:, :-2]
+    energy = second_difference.square().sum(dim=-1)
+    return (energy * second_valid).sum(), second_valid.sum()
 
 
 def _search_relative_bins(
@@ -851,6 +889,15 @@ class SkeletonFutureLoss(nn.Module):
                 raise ValueError("every valid routed frame needs an interaction-object patch")
             grounding_valid_count = object_valid.sum().to(object_logits.dtype).detach()
             grounding_valid_frame_fraction = object_valid.float().mean().detach()
+            raw_statistics["grounding_valid_frame_fraction_sum"] = (
+                object_valid.sum().detach().to(object_logits.dtype)
+            )
+            raw_statistics["grounding_valid_frame_fraction_count"] = object_logits.new_tensor(
+                object_valid.numel()
+            )
+            grounding_mass_sum = object_logits.sum() * 0
+            grounding_mode_sum = object_logits.sum() * 0
+            grounding_count = object_valid.sum()
             if object_valid.any():
                 valid_logits = object_logits[object_valid]
                 valid_mask = object_mask[object_valid]
@@ -864,9 +911,6 @@ class SkeletonFutureLoss(nn.Module):
                     positive_logits, dim=-1
                 )
                 grounding_mass_sum = (grounding_mass_per_frame * valid_confidence).sum()
-                grounding_mass = masked_mean(
-                    "grounding_mass", grounding_mass_sum, object_valid.sum()
-                )
                 weighted_inside_logits = (valid_logits + log_mask).masked_fill(
                     ~valid_positive, -torch.inf
                 )
@@ -874,31 +918,38 @@ class SkeletonFutureLoss(nn.Module):
                 max_outside = valid_logits.masked_fill(valid_positive, -torch.inf).amax(dim=-1)
                 grounding_mode_per_frame = F.relu(max_outside - max_inside + self.grounding_margin)
                 grounding_mode_sum = (grounding_mode_per_frame * valid_confidence).sum()
-                grounding_mode = masked_mean(
-                    "grounding_mode", grounding_mode_sum, object_valid.sum()
+                attention = object_logits.softmax(dim=-1)[object_valid]
+                attention_mass_per_frame = (
+                    attention * valid_positive.to(attention.dtype)
+                ).sum(dim=-1)
+                attention_mass_inside_object = attention_mass_per_frame.mean().detach()
+                raw_statistics["attention_mass_inside_object_sum"] = (
+                    attention_mass_per_frame.sum().detach()
                 )
-                grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
-                raw_statistics["grounding_sum"] = (
-                    grounding_mass_sum + self.grounding_mode_weight * grounding_mode_sum
-                ).detach()
-                raw_statistics["grounding_count"] = object_valid.sum().detach().to(
+                raw_statistics["attention_mass_inside_object_count"] = grounding_count.detach().to(
                     object_logits.dtype
                 )
-                attention = object_logits.softmax(dim=-1)[object_valid]
-                attention_mass_inside_object = (
-                    (attention * valid_positive.to(attention.dtype)).sum(dim=-1).mean().detach()
-                )
                 peaks = attention.argmax(dim=-1)
-                router_peak_inside_object_fraction = (
-                    valid_positive.gather(1, peaks[:, None]).float().mean().detach()
+                peak_inside = valid_positive.gather(1, peaks[:, None]).float()[:, 0]
+                router_peak_inside_object_fraction = peak_inside.mean().detach()
+                raw_statistics["router_peak_inside_object_fraction_sum"] = (
+                    peak_inside.sum().detach()
+                )
+                raw_statistics["router_peak_inside_object_fraction_count"] = (
+                    grounding_count.detach().to(object_logits.dtype)
                 )
                 height, width = object_grid_size.tolist()
                 centers = outputs["object_centers"][object_valid]
                 center_x = ((centers[:, 0] + 1) * width / 2).floor().long().clamp(0, width - 1)
                 center_y = ((centers[:, 1] + 1) * height / 2).floor().long().clamp(0, height - 1)
                 center_ids = center_y * width + center_x
-                router_center_inside_object_fraction = (
-                    valid_positive.gather(1, center_ids[:, None]).float().mean().detach()
+                center_inside = valid_positive.gather(1, center_ids[:, None]).float()[:, 0]
+                router_center_inside_object_fraction = center_inside.mean().detach()
+                raw_statistics["router_center_inside_object_fraction_sum"] = (
+                    center_inside.sum().detach()
+                )
+                raw_statistics["router_center_inside_object_fraction_count"] = (
+                    grounding_count.detach().to(object_logits.dtype)
                 )
                 ys = torch.linspace(
                     -1 + 1 / height,
@@ -918,9 +969,25 @@ class SkeletonFutureLoss(nn.Module):
                 coordinates = torch.stack((grid_x, grid_y), dim=-1).flatten(0, 1)
                 target_mass = valid_mask / valid_mask.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 target_centers = target_mass @ coordinates
-                router_center_to_object_center_distance = (
-                    (centers - target_centers).norm(dim=-1).mean().detach()
+                center_distance = (centers - target_centers).norm(dim=-1)
+                router_center_to_object_center_distance = center_distance.mean().detach()
+                raw_statistics["router_center_to_object_center_distance_sum"] = (
+                    center_distance.sum().detach()
                 )
+                raw_statistics["router_center_to_object_center_distance_count"] = (
+                    grounding_count.detach().to(object_logits.dtype)
+                )
+            grounding_mass = masked_mean(
+                "grounding_mass", grounding_mass_sum, grounding_count
+            )
+            grounding_mode = masked_mean(
+                "grounding_mode", grounding_mode_sum, grounding_count
+            )
+            grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
+            raw_statistics["grounding_sum"] = (
+                grounding_mass_sum + self.grounding_mode_weight * grounding_mode_sum
+            ).detach()
+            raw_statistics["grounding_count"] = grounding_count.detach().to(object_logits.dtype)
         trajectory = outputs["future_pose2d"].sum() * 0
         target_pose2d = target_pose2d_valid = None
         if future_pose2d is not None:
@@ -952,6 +1019,7 @@ class SkeletonFutureLoss(nn.Module):
         coarse_wrist_error = hand_select.detach()
         refined_wrist_error = hand_select.detach()
         wrist_refinement_gain = hand_select.detach()
+        hand_teacher_coverage = hand_select.detach()
         mean_hand_route_support_fraction = hand_select.detach()
         hand_route_zero_support_fraction = hand_select.detach()
         if "hand_selection_logits" in outputs:
@@ -964,6 +1032,13 @@ class SkeletonFutureLoss(nn.Module):
                 )
                 hand_teacher = hand_teacher.to(outputs["logits"].device)
                 sample_teacher_valid = sample_teacher_valid.to(outputs["logits"].device)
+                hand_teacher_coverage = sample_teacher_valid.float().mean().detach()
+                raw_statistics["hand_teacher_coverage_sum"] = (
+                    sample_teacher_valid.sum().detach().to(outputs["logits"].dtype)
+                )
+                raw_statistics["hand_teacher_coverage_count"] = outputs["logits"].new_tensor(
+                    sample_teacher_valid.numel()
+                )
                 select_per_sample = F.kl_div(
                     F.log_softmax(outputs["hand_selection_logits"], dim=-1),
                     hand_teacher,
@@ -990,32 +1065,52 @@ class SkeletonFutureLoss(nn.Module):
                     selected_valid = wrist_valid.gather(
                         1, student_hand[:, None, None].expand(-1, 1, wrist_valid.shape[2])
                     )[:, 0]
-                    selected_valid &= outputs["hand_route_support_fraction"][:, None] > 0
+                    support = outputs["hand_route_support_fraction"].detach()
                     refined_error = F.smooth_l1_loss(
                         outputs["refined_active_wrist_path"], selected_target, reduction="none"
                     ).sum(dim=-1)
+                    weighted_valid = selected_valid.to(refined_error.dtype) * support[:, None]
                     coarse_error = (outputs["coarse_selected_wrist_path"] - selected_target).norm(
                         dim=-1
                     )
                     refined_distance = (
                         outputs["refined_active_wrist_path"] - selected_target
                     ).norm(dim=-1)
-                    denominator = selected_valid.sum()
+                    denominator = weighted_valid.sum()
                     hand_wrist = masked_mean(
-                        "hand_wrist", (refined_error * selected_valid).sum(), denominator
+                        "hand_wrist", (refined_error * weighted_valid).sum(), denominator
                     )
                     safe_denominator = denominator.clamp_min(1)
                     coarse_wrist_error = (
-                        (coarse_error * selected_valid).sum() / safe_denominator
+                        (coarse_error * weighted_valid).sum() / safe_denominator
                     )
                     refined_wrist_error = (
-                        (refined_distance * selected_valid).sum() / safe_denominator
+                        (refined_distance * weighted_valid).sum() / safe_denominator
                     )
                     wrist_refinement_gain = coarse_wrist_error - refined_wrist_error
+                    for name, values in (
+                        ("coarse_wrist_error", coarse_error),
+                        ("refined_wrist_error", refined_distance),
+                        ("wrist_refinement_gain", coarse_error - refined_distance),
+                    ):
+                        raw_statistics[f"{name}_sum"] = (
+                            values.mul(weighted_valid).sum().detach()
+                        )
+                        raw_statistics[f"{name}_count"] = denominator.detach()
             route_support = outputs["hand_route_support_fraction"].detach()
             route_valid = route_support > 0
             mean_hand_route_support_fraction = route_support.mean()
             hand_route_zero_support_fraction = (~route_valid).float().mean()
+            raw_statistics["mean_hand_route_support_fraction_sum"] = route_support.sum()
+            raw_statistics["mean_hand_route_support_fraction_count"] = route_support.new_tensor(
+                route_support.numel()
+            )
+            raw_statistics["hand_route_zero_support_fraction_sum"] = (
+                (~route_valid).sum().to(route_support.dtype)
+            )
+            raw_statistics["hand_route_zero_support_fraction_count"] = route_support.new_tensor(
+                route_support.numel()
+            )
             semantic_per_sample = F.cross_entropy(
                 outputs["hand_semantic_logits"] / self.semantic_temperature,
                 targets,
@@ -1042,24 +1137,24 @@ class SkeletonFutureLoss(nn.Module):
 
         body_centers = outputs["past_body_centers"]
         body_valid = outputs["past_body_route_valid"]
-        body_curve = body_centers[:, 2:] - 2 * body_centers[:, 1:-1] + body_centers[:, :-2]
-        body_curve_valid = body_valid[:, 2:] & body_valid[:, 1:-1] & body_valid[:, :-2]
+        body_smooth_sum, body_smooth_count = canonical_curve_statistics(
+            body_centers, body_valid
+        )
         body_smooth = masked_mean(
             "body_smooth",
-            (body_curve.square().sum(dim=-1) * body_curve_valid).sum(),
-            body_curve_valid.sum(),
+            body_smooth_sum,
+            body_smooth_count,
         )
         object_centers = outputs["object_centers"]
-        if object_centers.shape[1] >= 3:
-            object_curve = (
-                object_centers[:, 2:] - 2 * object_centers[:, 1:-1] + object_centers[:, :-2]
-            )
-            object_smooth = object_curve.square().sum(dim=-1).mean()
-        else:
-            object_smooth = object_centers.sum() * 0
+        object_smooth_sum, object_smooth_count = canonical_curve_statistics(object_centers)
+        object_smooth = masked_mean(
+            "object_smooth", object_smooth_sum, object_smooth_count
+        )
         future_pose = outputs["future_pose2d"]
-        future_curve = future_pose[:, 2:] - 2 * future_pose[:, 1:-1] + future_pose[:, :-2]
-        future_smooth = future_curve.square().sum(dim=-1).mean()
+        future_smooth_sum, future_smooth_count = canonical_curve_statistics(future_pose)
+        future_smooth = masked_mean(
+            "future_smooth", future_smooth_sum, future_smooth_count
+        )
         smoothness = body_smooth + object_smooth + future_smooth
 
         hazard_logits = outputs["future_hazard_logits"]
@@ -1219,6 +1314,7 @@ class SkeletonFutureLoss(nn.Module):
             "coarse_wrist_error": coarse_wrist_error,
             "refined_wrist_error": refined_wrist_error,
             "wrist_refinement_gain": wrist_refinement_gain,
+            "hand_teacher_coverage": hand_teacher_coverage,
             "mean_hand_route_support_fraction": mean_hand_route_support_fraction,
             "hand_route_zero_support_fraction": hand_route_zero_support_fraction,
             **raw_statistics,

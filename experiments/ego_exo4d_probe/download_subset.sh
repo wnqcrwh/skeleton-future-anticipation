@@ -9,7 +9,7 @@ EGOEXO="${EGOEXO_BIN:-egoexo}"
 if [[ "${RUN_DOWNLOAD:-0}" != "1" ]]; then
   echo "Dry run: no data downloaded."
   echo "Set RUN_DOWNLOAD=1 MODE=metadata to fetch filtered annotations/metadata."
-  echo "Set RUN_DOWNLOAD=1 MODE=subset TAKE_UIDS='uid1 uid2' to fetch 448p videos."
+  echo "Set RUN_DOWNLOAD=1 MODE=subset TAKE_UIDS='uid1 uid2' to fetch 448p videos and calibration."
   exit 0
 fi
 
@@ -34,7 +34,7 @@ case "$MODE" in
     }
     read -r -a UIDS <<< "$TAKE_UIDS"
     "$EGOEXO" -o "$OUT" \
-      --parts downscaled_takes/448 \
+      --parts downscaled_takes/448 take_trajectory \
       --views ego exo \
       --uids "${UIDS[@]}" \
       --release v2 \

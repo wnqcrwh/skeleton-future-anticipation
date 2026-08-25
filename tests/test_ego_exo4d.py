@@ -36,6 +36,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     stable_text_detections,
     timestamp_to_frame,
 )
+from skeleton_future_anticipation.spatial import DEFAULT_SPATIAL_FRAME_CONTRACT
 from skeleton_future_anticipation.temporal import scout_frame_indices
 
 
@@ -58,6 +59,31 @@ def test_official_keystep_schema_builds_causal_windows() -> None:
     assert all(window.teacher_search_start == window.segment.start_time - 0.5 for window in windows)
     assert all(window.teacher_end <= window.teacher_requested_end for window in windows)
     assert segments[1].target_id == 12
+
+
+def test_explicit_label_mapping_overrides_source_label_id(tmp_path: Path) -> None:
+    annotations = tmp_path / "annotations.json"
+    annotations.write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "take_uid": "take",
+                        "take_name": "take",
+                        "scenario_name": "test",
+                        "start_time": 5.0,
+                        "end_time": 6.0,
+                        "step_unique_id": 10,
+                        "label_id": 35,
+                        "step_name": "step",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert load_keystep_segments(annotations, label_mapping={10: 2})[0].label_id == 2
 
 
 def test_usable_manifest_enforces_hashes_split_and_canonical_contract(tmp_path: Path) -> None:
@@ -83,13 +109,14 @@ def test_usable_manifest_enforces_hashes_split_and_canonical_contract(tmp_path: 
         json.dumps(
             {
                 "metadata": {
-                    "format_version": 1,
+                    "format_version": 2,
                     "stage": "fixed_usable_annotation_manifest",
                     "split": "train",
                     "mapping_sha256": file_sha256(mapping),
                     "annotations_sha256": file_sha256(annotations),
                     "takes_sha256": file_sha256(takes),
                     "preflight_contract": contract.to_dict(),
+                    "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
                     "num_annotations": 1,
                 },
                 "entries": [
@@ -594,9 +621,10 @@ def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: 
         "scout_frames": 1,
         "patch_size": 14,
         "horizons": [0.5],
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
     }
     path = tmp_path / "targets.pt"
-    torch.save({"format_version": 2, "metadata": metadata, "targets": {key: target}}, path)
+    torch.save({"format_version": 3, "metadata": metadata, "targets": {key: target}}, path)
     targets, loaded_metadata = load_interaction_target_artifact(path)
     assert targets[key]["confidence"].item() == pytest.approx(0.8)
     assert loaded_metadata == metadata
@@ -605,6 +633,14 @@ def test_interaction_target_artifact_is_versioned_and_self_consistent(tmp_path: 
     torch.save({key: target}, legacy)
     with pytest.raises(ValueError, match="legacy"):
         load_interaction_target_artifact(legacy)
+
+    old_spatial_version = tmp_path / "v2_targets.pt"
+    torch.save(
+        {"format_version": 2, "metadata": metadata, "targets": {key: target}},
+        old_spatial_version,
+    )
+    with pytest.raises(ValueError, match="version"):
+        load_interaction_target_artifact(old_spatial_version)
 
 
 def test_detection_stability_downweights_boxes_that_move_under_perturbations() -> None:

@@ -435,7 +435,9 @@ tensors, incomplete metadata, or a prototype generated from a different mapping.
 The final mapping is derived from train-only annotations that pass all four causal RGB+pose
 horizons, ordered by `step_unique_id`, and records source hashes and thresholds. Its class count is
 data-dependent; no fixed vocabulary size is preserved. Validation-only and unusable labels are
-filtered. Run the collision audit before considering a scenario-conditioned prototype bank.
+filtered. An explicit experiment mapping always overrides any source benchmark `label_id`, and
+formal training rejects exactly duplicated prototype rows. Run the collision audit before
+considering a scenario-conditioned prototype bank.
 
 ### 3. Construct the model
 
@@ -497,8 +499,9 @@ python prepare.py interaction-targets \
   --device cuda
 ```
 
-For each scout frame, Grounding DINO runs on the original frame, a darker frame, and a genuinely
-downscaled frame placed in the original canvas. Scaled detections are mapped back before matching.
+For each scout frame, Grounding DINO runs on the same `448x784` undistorted, letterboxed exo canvas
+seen by the model, plus a darker frame and a genuinely downscaled frame placed in that canvas.
+Scaled detections are mapped back before matching.
 A base box is matched by IoU across both perturbations. Its final score is the minimum detector
 confidence across the three views multiplied by the worst IoU. A box is rejected unless its worst
 IoU reaches the default `0.5`; the final default `0.35` threshold then rejects weak results.
@@ -513,7 +516,9 @@ target. Grounding DINO is used only during preparation, not training or inferenc
 artifact records detector thresholds/revisions, perturbations, prompt, mapping, annotation and
 `takes.json` hashes, timing, grid contract, and horizons. `--resume` refuses to append when any
 setting or source file differs. Old flat-mask or unversioned artifacts are incompatible and must be
-regenerated. A partial artifact is allowed: missing samples receive an all-invalid grounding target
+regenerated. Interaction targets use format version 3; usable manifests use version 2. Both bind the
+exact `SpatialFrameContract`, so pre-spatial-contract artifacts are rejected rather than reused.
+A partial artifact is allowed: missing samples receive an all-invalid grounding target
 while the available samples still provide supervision.
 
 ### 5. Build one training batch
@@ -691,6 +696,13 @@ RUN_DOWNLOAD=1 MODE=subset \
   EGOEXO_OUT=/path/to/ego_exo4d \
   bash experiments/ego_exo4d_probe/download_subset.sh
 
+python prepare.py spatial-overlay-audit \
+  --data-root /path/to/ego_exo4d \
+  --takes /path/to/ego_exo4d/takes.json \
+  --split train \
+  --output-dir artifacts/spatial_overlay \
+  --max-frames 50
+
 RUN_DOWNLOAD=1 MODE=subset \
   TAKE_UIDS="$(tr '\n' ' ' < artifacts/val_candidate_take_uids.txt)" \
   EGOEXO_OUT=/path/to/ego_exo4d \
@@ -722,7 +734,15 @@ for all four horizons, creates the only mapping accepted by training, and writes
 `final_train_usable_annotations.json`. `validation-manifest` applies that exact train-owned contract
 and mapping to validation without changing the class vocabulary. The defaults require 75%
 observation-frame coverage and 50% joint coverage; part-aware mode uses only its explicit audited
-part thresholds. Do not download the full multi-terabyte release for initial development. See
+part thresholds. Subset download also fetches `take_trajectory`; formal preparation aborts if the
+capture-level `trajectory/gopro_calibs.csv`, exo RGB, body pose, or camera pose is missing or corrupt.
+
+The fixed spatial contract is `frame_space=undistorted_exo`, output `448x784`, deterministic
+aspect-preserving letterbox, normalized coordinates `[-1,1]` using `(W-1,H-1)`, and OpenCV fisheye
+undistortion balance `0.8`. Run `spatial-overlay-audit` and manually approve the generated real-frame
+overlays before training. HandPose remains an optional, not-yet-implemented teacher; its absence
+must not remove an annotation. Checkpoints created before this spatial contract are debug-only.
+Do not download the full multi-terabyte release for initial development. See
 [`experiments/ego_exo4d_probe/README.md`](experiments/ego_exo4d_probe/README.md) for the metadata and
 pose-coverage audit command.
 

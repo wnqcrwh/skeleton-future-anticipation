@@ -16,6 +16,12 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .parts import COCO17_JOINT_NAMES
+from .spatial import (
+    DEFAULT_SPATIAL_FRAME_CONTRACT,
+    ExoSpatialTransform,
+    SpatialFrameContract,
+    load_exo_camera_calibration,
+)
 from .temporal import scout_frame_indices
 
 
@@ -199,6 +205,7 @@ class TakeStreams:
     ego_camera: str
     exo_video: Path
     ego_video: Path
+    exo_calibration: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,7 @@ class EgoExo4DSample:
     camera_pose: Path
     exo_camera: str
     ego_camera: str
+    exo_calibration: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -257,8 +265,8 @@ EGOPOSE_PART_JOINTS = {
 }
 
 PROTOTYPE_FORMAT_VERSION = 2
-INTERACTION_TARGET_FORMAT_VERSION = 2
-USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 1
+INTERACTION_TARGET_FORMAT_VERSION = 3
+USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 2
 
 
 def file_sha256(path: str | Path) -> str:
@@ -277,6 +285,7 @@ def load_usable_annotation_manifest(
     expected_annotations_sha256: str | None = None,
     expected_takes_sha256: str | None = None,
     expected_contract: CorePreflightContract | None = None,
+    expected_spatial_contract: SpatialFrameContract | None = None,
 ) -> tuple[dict[str, Any], tuple[UsableAnnotationEntry, ...]]:
     """Load a frozen annotation manifest and reject provenance drift."""
 
@@ -294,6 +303,7 @@ def load_usable_annotation_manifest(
         "annotations_sha256",
         "takes_sha256",
         "preflight_contract",
+        "spatial_frame_contract",
         "num_annotations",
     }
     if not isinstance(metadata, dict) or not required_metadata <= metadata.keys():
@@ -314,6 +324,9 @@ def load_usable_annotation_manifest(
     contract = CorePreflightContract.from_mapping(metadata["preflight_contract"])
     if expected_contract is not None and contract != expected_contract:
         raise ValueError("usable annotation manifest preflight contract does not match")
+    spatial_contract = SpatialFrameContract.from_mapping(metadata["spatial_frame_contract"])
+    if expected_spatial_contract is not None and spatial_contract != expected_spatial_contract:
+        raise ValueError("usable annotation manifest spatial frame contract does not match")
     if not isinstance(raw_entries, list):
         raise TypeError("usable annotation manifest entries must be a list")
     entries: list[UsableAnnotationEntry] = []
@@ -379,7 +392,10 @@ def load_take_streams(path: str | Path, *, downscaled: str = "448") -> dict[str,
         ego_relative = ego.get("relative_path")
         if not isinstance(exo_relative, str) or not isinstance(ego_relative, str):
             continue
-        base = Path(str(take["root_dir"]))
+        take_root = Path(str(take["root_dir"]))
+        capture = take.get("capture")
+        capture_root = capture.get("root_dir") if isinstance(capture, dict) else None
+        base = take_root
         if downscaled:
             base = base / "frame_aligned_videos" / "downscaled" / downscaled
             exo_relative = Path(exo_relative).name
@@ -391,6 +407,11 @@ def load_take_streams(path: str | Path, *, downscaled: str = "448") -> dict[str,
             ego_camera=ego_camera,
             exo_video=base / exo_relative,
             ego_video=base / ego_relative,
+            exo_calibration=(
+                Path(capture_root) / "trajectory/gopro_calibs.csv"
+                if isinstance(capture_root, str)
+                else None
+            ),
         )
     return result
 
@@ -433,6 +454,7 @@ def build_sample_manifest(
                 camera_pose=camera_pose,
                 exo_camera=stream.best_exo_camera,
                 ego_camera=stream.ego_camera,
+                exo_calibration=stream.exo_calibration,
             )
         )
     return samples
@@ -449,15 +471,6 @@ def _load_pose_payload(path: str | Path) -> dict[int, dict]:
         for frame, entries in payload.items()
         if isinstance(entries, list) and entries and isinstance(entries[0], dict)
     }
-
-
-@lru_cache(maxsize=16)
-def _load_camera_payload(path: str | Path) -> dict[str, Any]:
-    with Path(path).open(encoding="utf-8") as file:
-        payload = json.load(file)
-    if not isinstance(payload, dict):
-        raise TypeError("camera pose annotation must contain a top-level object")
-    return payload
 
 
 def _nearest_frame(frame_ids: Sequence[int], target: int, max_delta: int) -> int | None:
@@ -532,22 +545,9 @@ def load_egopose_2d(
     camera: str,
     source_fps: float = 30.0,
     max_frame_delta: int = 1,
+    spatial_transform: ExoSpatialTransform | None = None,
 ) -> SampledPose:
     """Sample and normalize camera-space 2D joints to the model's [-1, 1] contract."""
-
-    cameras = _load_camera_payload(camera_pose_path)
-    camera_data = cameras.get(camera) if isinstance(cameras, dict) else None
-    intrinsics = camera_data.get("camera_intrinsics") if isinstance(camera_data, dict) else None
-    if not (
-        isinstance(intrinsics, list)
-        and len(intrinsics) >= 2
-        and len(intrinsics[0]) >= 3
-        and len(intrinsics[1]) >= 3
-    ):
-        raise ValueError(f"camera intrinsics are missing for {camera}")
-    center_x, center_y = float(intrinsics[0][2]), float(intrinsics[1][2])
-    if not math.isfinite(center_x + center_y) or min(center_x, center_y) <= 0:
-        raise ValueError("camera principal point must be finite and positive")
 
     entries, matched = _sampled_entries(
         _load_pose_payload(path),
@@ -558,6 +558,12 @@ def load_egopose_2d(
     values = torch.zeros(len(timestamps), len(COCO17_JOINT_NAMES), 3)
     valid = torch.zeros(len(timestamps), len(COCO17_JOINT_NAMES), dtype=torch.bool)
     for time_index, entry in enumerate(entries):
+        frame_id = matched[time_index]
+        if entry is None or frame_id is None:
+            continue
+        calibration = load_exo_camera_calibration(camera_pose_path, frame_id, camera)
+        center_x = float(calibration.intrinsics[0, 2])
+        center_y = float(calibration.intrinsics[1, 2])
         annotation2d = entry.get("annotation2D") if entry is not None else None
         annotation = annotation2d.get(camera) if isinstance(annotation2d, dict) else None
         if not isinstance(annotation, dict):
@@ -568,8 +574,14 @@ def load_egopose_2d(
             if len(coordinates) == 2 and all(
                 isinstance(value, (int, float)) and math.isfinite(value) for value in coordinates
             ):
-                normalized_x = (coordinates[0] - center_x) / center_x
-                normalized_y = (coordinates[1] - center_y) / center_y
+                if spatial_transform is None:
+                    normalized_x = (coordinates[0] - center_x) / center_x
+                    normalized_y = (coordinates[1] - center_y) / center_y
+                else:
+                    normalized = spatial_transform.normalize_points(
+                        torch.tensor(coordinates, dtype=torch.float32)
+                    )
+                    normalized_x, normalized_y = normalized.tolist()
                 if not (-1 <= normalized_x <= 1 and -1 <= normalized_y <= 1):
                     continue
                 values[time_index, joint_index] = torch.tensor((normalized_x, normalized_y, 1.0))
@@ -939,9 +951,11 @@ def load_interaction_target_artifact(
         "scout_frames",
         "patch_size",
         "horizons",
+        "spatial_frame_contract",
     }
     if not isinstance(metadata, dict) or not required_metadata <= metadata.keys():
         raise ValueError("interaction-target metadata is incomplete")
+    SpatialFrameContract.from_mapping(metadata["spatial_frame_contract"])
     for name in (
         "detector_model",
         "detector_revision",
@@ -1087,10 +1101,11 @@ def _segment_from_row(
     ego_view = row.get("ego_segment_name")
     exo_views = tuple(path for path in paths if path != ego_view and "aria" not in path.lower())
     step_unique_id = int(row["step_unique_id"])
-    raw_label = row.get("label_id")
-    label_id = int(raw_label) if raw_label is not None else None
-    if label_id is None and label_mapping is not None:
+    if label_mapping is not None:
         label_id = label_mapping.get(step_unique_id)
+    else:
+        raw_label = row.get("label_id")
+        label_id = int(raw_label) if raw_label is not None else None
     segment = KeystepSegment(
         take_uid=str(row.get("take_uid", take.get("take_uid", ""))),
         take_name=str(row.get("take_name", take.get("take_name", ""))),
@@ -1288,6 +1303,23 @@ def build_observation_timestamps(
     return timestamps
 
 
+def build_exo_spatial_transform(
+    sample: EgoExo4DSample,
+    timestamp: float,
+    *,
+    source_fps: float = 30.0,
+    contract: SpatialFrameContract = DEFAULT_SPATIAL_FRAME_CONTRACT,
+) -> ExoSpatialTransform:
+    if sample.exo_calibration is None:
+        raise ValueError("formal exo sample is missing gopro_calibs.csv")
+    calibration = load_exo_camera_calibration(
+        sample.exo_calibration,
+        timestamp_to_frame(timestamp, source_fps),
+        sample.exo_camera,
+    )
+    return ExoSpatialTransform(calibration, contract)
+
+
 def load_observation_pose(
     sample: EgoExo4DSample,
     *,
@@ -1298,12 +1330,18 @@ def load_observation_pose(
     """Load the causal 2D pose window used by both selection and training."""
 
     timestamps = build_observation_timestamps(sample.window, num_frames=num_frames, fps=model_fps)
+    spatial_transform = (
+        build_exo_spatial_transform(sample, timestamps[0], source_fps=source_pose_fps)
+        if sample.exo_calibration is not None and sample.exo_calibration.is_file()
+        else None
+    )
     return load_egopose_2d(
         sample.body_pose,
         sample.camera_pose,
         timestamps,
         camera=sample.exo_camera,
         source_fps=source_pose_fps,
+        spatial_transform=spatial_transform,
     )
 
 
@@ -1773,12 +1811,21 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         exo_video, exo_valid = self.video_reader(sample.exo_video, observation_times)
         if not exo_valid.all():
             raise ValueError("the causal exo observation window has missing RGB frames")
+        spatial_transform = None
+        if sample.exo_calibration is not None:
+            spatial_transform = build_exo_spatial_transform(
+                sample,
+                observation_times[0],
+                source_fps=self.source_pose_fps,
+            )
+            exo_video = spatial_transform.transform_frames(exo_video)
         tracked_pose = load_egopose_2d(
             sample.body_pose,
             sample.camera_pose,
             observation_times,
             camera=sample.exo_camera,
             source_fps=self.source_pose_fps,
+            spatial_transform=spatial_transform,
         )
 
         timeline = build_teacher_timeline(sample.window, fps=self.teacher_fps)
@@ -1789,6 +1836,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             timeline.timestamps,
             camera=sample.exo_camera,
             source_fps=self.source_pose_fps,
+            spatial_transform=spatial_transform,
         )
         future_pose3d = load_egopose_3d(
             sample.body_pose,

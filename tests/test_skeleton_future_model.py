@@ -15,7 +15,11 @@ from skeleton_future_anticipation import (
     freeze_batchnorm_running_stats,
     future_3d_onset_target,
 )
-from skeleton_future_anticipation.losses import _future_2d_pose_target, active_hand_teacher
+from skeleton_future_anticipation.losses import (
+    _future_2d_pose_target,
+    active_hand_teacher,
+    canonical_curve_statistics,
+)
 from skeleton_future_anticipation.parts import part_membership_matrix
 
 
@@ -169,6 +173,37 @@ def test_active_hand_teacher_is_root_relative_and_scale_invariant() -> None:
     assert torch.allclose(teacher, transformed, atol=1e-6)
 
 
+def test_active_hand_teacher_uses_stable_anchor_and_mean_motion_coverage() -> None:
+    pose = torch.zeros(1, 5, 17, 2)
+    pose[..., 5, 0] = -1
+    pose[..., 6, 0] = 1
+    pose[..., 11, 0] = -10
+    pose[..., 12, 0] = 10
+    pose[..., 9, 0] = torch.tensor([0.0, 1.0, 2.0, 0.0, 0.0])
+    pose[..., 10, 0] = torch.arange(5)
+    valid = torch.ones(1, 5, 17, dtype=torch.bool)
+    valid[:, 3:, 9] = False
+    valid[:, 1::2, (11, 12)] = False
+
+    teacher, teacher_valid = active_hand_teacher(
+        pose, valid, torch.tensor([0]), temperature=0.2
+    )
+
+    assert teacher_valid.item()
+    assert torch.allclose(teacher, torch.tensor([[0.5, 0.5]]), atol=1e-6)
+
+
+@pytest.mark.parametrize("steps", (4, 15, 60))
+def test_canonical_smoothness_is_zero_for_constant_velocity_on_any_source_grid(
+    steps: int,
+) -> None:
+    time = torch.linspace(0, 1, steps)
+    trajectory = torch.stack((time, 2 * time), dim=-1)[None]
+    total, count = canonical_curve_statistics(trajectory)
+    assert count == 14
+    assert total == pytest.approx(0, abs=1e-10)
+
+
 def test_hand_route_support_fraction_tracks_zero_partial_and_full_coverage() -> None:
     model = small_hand_model().eval()
     frames = model.config.observation_frames
@@ -217,6 +252,52 @@ def test_wrist_regression_follows_detached_student_hand_not_teacher_argmax() -> 
         future_pose2d_search_start_index=search_start,
     )
     assert losses["hand_wrist"] == pytest.approx(0)
+
+
+def test_hand_wrist_loss_uses_soft_route_support_and_reports_weighted_counts() -> None:
+    model = small_hand_model().eval()
+    exo, pose, horizon, _ = past_inputs(model)
+    outputs = model(exo, pose, horizon)
+    teacher_pose = torch.zeros(2, 8, 17, 2)
+    teacher_pose[..., 11, 0] = -1
+    teacher_pose[..., 12, 0] = 1
+    teacher_pose[..., 5, 0] = -0.5
+    teacher_pose[..., 6, 0] = 0.5
+    teacher_pose[..., 9, 0] = torch.arange(8)
+    teacher_pose[..., 10, 0] = -torch.arange(8)
+    teacher_valid = torch.ones(2, 8, 17, dtype=torch.bool)
+    search_start = torch.ones(2, dtype=torch.long)
+    target, _ = _future_2d_pose_target(
+        teacher_pose,
+        teacher_valid,
+        num_steps=outputs["future_pose2d"].shape[1],
+        search_start_index=search_start,
+    )
+    outputs["hand_selection_st"] = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    outputs["refined_active_wrist_path"] = target[:, :, 9].clone()
+    outputs["refined_active_wrist_path"][1] += 1
+    outputs["coarse_selected_wrist_path"] = outputs["refined_active_wrist_path"].clone()
+    criterion = SkeletonFutureLoss(grounding_weight=0, transition_weight=0, view_weight=0)
+
+    outputs["hand_route_support_fraction"] = torch.tensor([1.0, 0.1])
+    soft = criterion(
+        outputs,
+        torch.tensor([0, 1]),
+        future_pose2d=teacher_pose,
+        future_pose2d_valid=teacher_valid,
+        future_pose2d_search_start_index=search_start,
+    )
+    outputs["hand_route_support_fraction"] = torch.ones(2)
+    full = criterion(
+        outputs,
+        torch.tensor([0, 1]),
+        future_pose2d=teacher_pose,
+        future_pose2d_valid=teacher_valid,
+        future_pose2d_search_start_index=search_start,
+    )
+
+    assert soft["hand_wrist"] < full["hand_wrist"]
+    assert soft["coarse_wrist_error_count"] < full["coarse_wrist_error_count"]
 
 
 def test_hand_teacher_losses_are_masked_and_forecast_gradient_is_finite() -> None:

@@ -1,0 +1,14 @@
+[
+  {
+    "take_uid": "take",
+    "take_name": "take",
+    "root_dir": "takes/take",
+    "is_dropped": false,
+    "best_exo": "cam02",
+    "capture": {"root_dir": "captures/capture"},
+    "frame_aligned_videos": {
+      "cam02": {"0": {"relative_path": "frame_aligned_videos/cam02.mp4"}},
+      "aria01": {"rgb": {"relative_path": "frame_aligned_videos/aria01.mp4"}}
+    }
+  }
+]

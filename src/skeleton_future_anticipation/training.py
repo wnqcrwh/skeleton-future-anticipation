@@ -35,6 +35,7 @@ from .ego_exo4d import (
     load_action_text_prototypes,
     load_interaction_target_artifact,
     load_keystep_segments,
+    load_label_descriptions,
     load_label_mapping,
     load_observation_pose,
     load_prototype_metadata,
@@ -51,6 +52,7 @@ from .model import (
     X3DFeatureEncoder,
     freeze_batchnorm_running_stats,
 )
+from .spatial import DEFAULT_SPATIAL_FRAME_CONTRACT, SpatialFrameContract
 
 
 def select_device(name: str) -> torch.device:
@@ -283,6 +285,32 @@ def _validate_train_class_coverage(
             stacklevel=2,
         )
     return missing_step_ids
+
+
+def _validate_prototype_collisions(
+    prototypes: torch.Tensor,
+    mapping: dict[int, int],
+    descriptions: dict[int, tuple[str, ...]],
+    *,
+    tolerance: float = 1e-6,
+) -> None:
+    similarity = prototypes @ prototypes.transpose(0, 1)
+    collisions = (torch.triu(similarity, diagonal=1) >= 1 - tolerance).nonzero().tolist()
+    if not collisions:
+        return
+    label_to_step = {label_id: step_id for step_id, label_id in mapping.items()}
+    details = [
+        (
+            left,
+            right,
+            label_to_step[left],
+            label_to_step[right],
+            descriptions.get(left, ("unknown",))[0],
+            descriptions.get(right, ("unknown",))[0],
+        )
+        for left, right in collisions
+    ]
+    raise ValueError(f"exact text-prototype collisions make classes indistinguishable: {details}")
 
 
 def _forward_loss(
@@ -593,6 +621,7 @@ def _build_samples_from_manifest(
         expected_annotations_sha256=file_sha256(annotations),
         expected_takes_sha256=file_sha256(takes_path),
         expected_contract=contract,
+        expected_spatial_contract=DEFAULT_SPATIAL_FRAME_CONTRACT,
     )
     segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
     groups = build_annotation_groups(
@@ -628,6 +657,11 @@ def _build_samples_from_manifest(
         )
         if missing_video is not None:
             raise ValueError(f"{split} manifest video is unavailable: {missing_video}")
+        for sample in item.horizons:
+            if sample.exo_calibration is None or not sample.exo_calibration.is_file():
+                raise ValueError(
+                    f"{split} manifest calibration is unavailable: {sample.exo_calibration}"
+                )
         selected.append(item)
     if limit is not None:
         selected = selected[:limit]
@@ -650,7 +684,8 @@ def _validate_target_metadata(
     contract: CorePreflightContract,
     config: SkeletonFutureConfig,
     horizons: tuple[float, ...],
-    name: str,
+    split: str,
+    display_name: str,
 ) -> None:
     if metadata is None:
         return
@@ -660,7 +695,8 @@ def _validate_target_metadata(
         "takes_sha256": takes_sha256,
         "usable_manifest_sha256": usable_manifest_sha256,
         "preflight_contract": contract.to_dict(),
-        "split": name,
+        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
+        "split": split,
         "observation_frames": config.observation_frames,
         "model_fps": float(config.fps),
         "scout_frames": config.scout_frames,
@@ -669,7 +705,9 @@ def _validate_target_metadata(
     }
     mismatched = [key for key, value in expected.items() if metadata.get(key) != value]
     if mismatched:
-        raise ValueError(f"{name} interaction-target metadata differs for: {', '.join(mismatched)}")
+        raise ValueError(
+            f"{display_name} interaction-target metadata differs for: {', '.join(mismatched)}"
+        )
 
 
 def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, Any]) -> None:
@@ -679,6 +717,7 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
     invariant_keys = (
         "label_mapping_sha256",
         "prototype_sha256",
+        "spatial_frame_contract",
         "train_interaction_targets_sha256",
         "val_interaction_targets_sha256",
         "horizons",
@@ -882,6 +921,11 @@ def _train_worker(args: argparse.Namespace) -> None:
         for name, value in mapping_contract.to_dict().items()
     ):
         raise ValueError("final mapping contains inconsistent preflight contract metadata")
+    mapping_spatial_contract = SpatialFrameContract.from_mapping(
+        mapping_metadata.get("spatial_frame_contract", {})
+    )
+    if mapping_spatial_contract != DEFAULT_SPATIAL_FRAME_CONTRACT:
+        raise ValueError("training spatial frame contract differs from the final mapping")
     current_contract = CorePreflightContract(
         required_horizons=horizons,
         observation_frames=config.observation_frames,
@@ -903,6 +947,11 @@ def _train_worker(args: argparse.Namespace) -> None:
     prototype_metadata = load_prototype_metadata(args.prototypes)
     if prototype_metadata.get("mapping_sha256") != mapping_sha256:
         raise ValueError("prototype artifact was generated from a different label mapping")
+    _validate_prototype_collisions(
+        prototypes,
+        mapping,
+        load_label_descriptions(args.label_mapping),
+    )
     streams = load_take_streams(args.takes)
     train_samples = _build_samples_from_manifest(
         args.train_usable_manifest,
@@ -957,7 +1006,8 @@ def _train_worker(args: argparse.Namespace) -> None:
         contract=current_contract,
         config=config,
         horizons=horizons,
-        name="train",
+        split="train",
+        display_name="train",
     )
     _validate_target_metadata(
         val_target_metadata,
@@ -968,7 +1018,8 @@ def _train_worker(args: argparse.Namespace) -> None:
         contract=current_contract,
         config=config,
         horizons=horizons,
-        name="validation",
+        split="val",
+        display_name="validation",
     )
     if args.grounding_weight > 0 and not any(
         bool(target["valid"].any()) for target in (train_targets or {}).values()
@@ -1136,6 +1187,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             "train_usable_manifest_sha256": file_sha256(args.train_usable_manifest),
             "val_usable_manifest_sha256": file_sha256(args.val_usable_manifest),
             "preflight_contract": current_contract.to_dict(),
+            "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "optimizer_updates_per_epoch": optimizer_updates_per_epoch,
         }
     )
