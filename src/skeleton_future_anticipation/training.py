@@ -804,15 +804,19 @@ def _save_checkpoint(
     temporary.replace(path)
 
 
-def _append_epoch_metrics(path: Path, result: dict[str, Any]) -> None:
-    """Append one completed epoch unless it is already present."""
+def _validate_epoch_metrics_not_present(path: Path, epoch: int) -> None:
+    """Fail without writing when an epoch is already logged."""
 
-    epoch = result["epoch"]
     if path.is_file():
         with path.open(encoding="utf-8") as file:
             for line in file:
                 if line.strip() and json.loads(line).get("epoch") == epoch:
                     raise ValueError(f"metrics.jsonl already contains epoch {epoch}")
+
+
+def _append_epoch_metrics(path: Path, result: dict[str, Any]) -> None:
+    """Append one completed epoch and flush it immediately."""
+
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(result, ensure_ascii=False) + "\n")
         file.flush()
@@ -835,6 +839,8 @@ def _persist_epoch_outputs(
 
     if not is_rank0:
         return
+    metrics_path = output_dir / "metrics.jsonl"
+    _validate_epoch_metrics_not_present(metrics_path, epoch)
     checkpoint = {
         "epoch": epoch,
         "model": model,
@@ -851,7 +857,7 @@ def _persist_epoch_outputs(
         checkpoint_dir = output_dir / "checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         _save_checkpoint(checkpoint_dir / f"epoch_{completed_epoch:03d}.pt", **checkpoint)
-    _append_epoch_metrics(output_dir / "metrics.jsonl", result)
+    _append_epoch_metrics(metrics_path, result)
     print(json.dumps(result, ensure_ascii=False))
 
 

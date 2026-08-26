@@ -317,6 +317,7 @@ def _persist_epoch(
     *,
     is_rank0: bool = True,
     is_best: bool = False,
+    argument_marker: str = "prototype",
 ) -> None:
     model = nn.Linear(2, 2)
     optimizer = torch.optim.AdamW(model.parameters())
@@ -329,7 +330,7 @@ def _persist_epoch(
         optimizer=optimizer,
         scheduler=scheduler,
         best_top1=0.5,
-        arguments={"prototype_sha256": "prototype"},
+        arguments={"prototype_sha256": argument_marker},
         is_best=is_best,
         result={"epoch": epoch, "train": {"loss": 1.0}, "val": {"top1": 0.5}},
     )
@@ -364,15 +365,24 @@ def test_every_fifth_epoch_writes_a_permanent_full_checkpoint(tmp_path: Path) ->
     assert (tmp_path / "checkpoints/epoch_010.pt").is_file()
 
 
-def test_metrics_resume_appends_and_rejects_duplicate_epoch(tmp_path: Path) -> None:
+def test_metrics_resume_appends_without_truncating(tmp_path: Path) -> None:
     _persist_epoch(tmp_path, 0)
     _persist_epoch(tmp_path, 1)
-    before = (tmp_path / "metrics.jsonl").read_text(encoding="utf-8")
 
-    with pytest.raises(ValueError, match="already contains epoch 1"):
-        _persist_epoch(tmp_path, 1)
+    records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [record["epoch"] for record in records] == [0, 1]
 
-    assert (tmp_path / "metrics.jsonl").read_text(encoding="utf-8") == before
+
+def test_duplicate_epoch_fails_before_modifying_any_output(tmp_path: Path) -> None:
+    _persist_epoch(tmp_path, 0, is_best=True)
+    paths = (tmp_path / "latest.pt", tmp_path / "best.pt", tmp_path / "metrics.jsonl")
+    before = {path: path.read_bytes() for path in paths}
+
+    with pytest.raises(ValueError, match="already contains epoch 0"):
+        _persist_epoch(tmp_path, 0, is_best=True, argument_marker="different")
+
+    assert {path: path.read_bytes() for path in paths} == before
+    assert not (tmp_path / "checkpoints").exists()
 
 
 def test_nonzero_rank_writes_no_epoch_outputs(tmp_path: Path) -> None:
