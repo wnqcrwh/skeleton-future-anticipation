@@ -804,6 +804,57 @@ def _save_checkpoint(
     temporary.replace(path)
 
 
+def _append_epoch_metrics(path: Path, result: dict[str, Any]) -> None:
+    """Append one completed epoch unless it is already present."""
+
+    epoch = result["epoch"]
+    if path.is_file():
+        with path.open(encoding="utf-8") as file:
+            for line in file:
+                if line.strip() and json.loads(line).get("epoch") == epoch:
+                    raise ValueError(f"metrics.jsonl already contains epoch {epoch}")
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(result, ensure_ascii=False) + "\n")
+        file.flush()
+
+
+def _persist_epoch_outputs(
+    output_dir: Path,
+    *,
+    is_rank0: bool,
+    epoch: int,
+    model: SkeletonFutureAnticipator,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    best_top1: float,
+    arguments: dict[str, Any],
+    is_best: bool,
+    result: dict[str, Any],
+) -> None:
+    """Persist full checkpoints and structured metrics for one completed epoch."""
+
+    if not is_rank0:
+        return
+    checkpoint = {
+        "epoch": epoch,
+        "model": model,
+        "optimizer": optimizer,
+        "scheduler": scheduler,
+        "best_top1": best_top1,
+        "arguments": arguments,
+    }
+    _save_checkpoint(output_dir / "latest.pt", **checkpoint)
+    if is_best:
+        _save_checkpoint(output_dir / "best.pt", **checkpoint)
+    completed_epoch = epoch + 1
+    if completed_epoch % 5 == 0:
+        checkpoint_dir = output_dir / "checkpoints"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        _save_checkpoint(checkpoint_dir / f"epoch_{completed_epoch:03d}.pt", **checkpoint)
+    _append_epoch_metrics(output_dir / "metrics.jsonl", result)
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train the Ego-Exo4D anticipation model")
     parser.add_argument("--data-root", type=Path, required=True)
@@ -1369,32 +1420,19 @@ def _train_worker(args: argparse.Namespace) -> None:
         is_best = val_metrics["top1"] > best_top1
         best_top1 = max(best_top1, val_metrics["top1"])
         checkpoint_model = model.module if isinstance(model, DDP) else model
-        if distributed.is_rank0:
-            _save_checkpoint(
-                args.output_dir / "latest.pt",
-                epoch=epoch,
-                model=checkpoint_model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                best_top1=best_top1,
-                arguments=argument_record,
-            )
-            if is_best:
-                _save_checkpoint(
-                    args.output_dir / "best.pt",
-                    epoch=epoch,
-                    model=checkpoint_model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    best_top1=best_top1,
-                    arguments=argument_record,
-                )
-            print(
-                json.dumps(
-                    {"epoch": epoch, "train": train_metrics, "val": val_metrics},
-                    ensure_ascii=False,
-                )
-            )
+        epoch_result = {"epoch": epoch, "train": train_metrics, "val": val_metrics}
+        _persist_epoch_outputs(
+            args.output_dir,
+            is_rank0=distributed.is_rank0,
+            epoch=epoch,
+            model=checkpoint_model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            best_top1=best_top1,
+            arguments=argument_record,
+            is_best=is_best,
+            result=epoch_result,
+        )
     if distributed.initialized_here:
         dist.destroy_process_group()
 

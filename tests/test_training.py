@@ -15,6 +15,7 @@ from skeleton_future_anticipation.training import (
     StridedDistributedSampler,
     _build_samples,
     _class_counts,
+    _persist_epoch_outputs,
     _resolve_pinned_dinov2_repo,
     _save_checkpoint,
     _sqrt_inverse_frequency_weights,
@@ -308,6 +309,76 @@ def test_checkpoint_is_weights_only_loadable_and_contains_rng_state(tmp_path: Pa
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     assert isinstance(checkpoint["torch_rng_state"], torch.Tensor)
     assert isinstance(checkpoint["python_random_state"], tuple)
+
+
+def _persist_epoch(
+    output_dir: Path,
+    epoch: int,
+    *,
+    is_rank0: bool = True,
+    is_best: bool = False,
+) -> None:
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.AdamW(model.parameters())
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=20)
+    _persist_epoch_outputs(
+        output_dir,
+        is_rank0=is_rank0,
+        epoch=epoch,
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        best_top1=0.5,
+        arguments={"prototype_sha256": "prototype"},
+        is_best=is_best,
+        result={"epoch": epoch, "train": {"loss": 1.0}, "val": {"top1": 0.5}},
+    )
+
+
+def test_epoch_outputs_keep_latest_best_and_append_metrics(tmp_path: Path) -> None:
+    _persist_epoch(tmp_path, 0, is_best=True)
+    _persist_epoch(tmp_path, 1)
+
+    latest = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
+    best = torch.load(tmp_path / "best.pt", map_location="cpu", weights_only=True)
+    records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert latest["epoch"] == 1
+    assert best["epoch"] == 0
+    assert [record["epoch"] for record in records] == [0, 1]
+    assert all(set(record) == {"epoch", "train", "val"} for record in records)
+    assert not (tmp_path / "checkpoints").exists()
+    assert not (tmp_path / "train.pid").exists()
+
+
+def test_every_fifth_epoch_writes_a_permanent_full_checkpoint(tmp_path: Path) -> None:
+    _persist_epoch(tmp_path, 4)
+    fifth = torch.load(
+        tmp_path / "checkpoints/epoch_005.pt", map_location="cpu", weights_only=True
+    )
+    latest = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
+    assert fifth.keys() == latest.keys()
+    assert fifth["epoch"] == latest["epoch"] == 4
+    assert fifth["arguments"] == latest["arguments"]
+
+    _persist_epoch(tmp_path, 9)
+    assert (tmp_path / "checkpoints/epoch_010.pt").is_file()
+
+
+def test_metrics_resume_appends_and_rejects_duplicate_epoch(tmp_path: Path) -> None:
+    _persist_epoch(tmp_path, 0)
+    _persist_epoch(tmp_path, 1)
+    before = (tmp_path / "metrics.jsonl").read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="already contains epoch 1"):
+        _persist_epoch(tmp_path, 1)
+
+    assert (tmp_path / "metrics.jsonl").read_text(encoding="utf-8") == before
+
+
+def test_nonzero_rank_writes_no_epoch_outputs(tmp_path: Path) -> None:
+    output_dir = tmp_path / "rank1"
+    _persist_epoch(output_dir, 4, is_rank0=False, is_best=True)
+    assert not output_dir.exists()
 
 
 def test_sample_limit_is_applied_after_pose_preflight(tmp_path: Path) -> None:
