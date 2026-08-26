@@ -1,8 +1,8 @@
 # Core runtime
 numpy>=1.24,<3.0
-# Keep the tested pair fixed; NVIDIA users should install its cu128 wheels first.
-torch==2.11.0
-torchvision==0.26.0
+# Keep the formal CUDA 12.4 pair fixed; NVIDIA users should install its cu124 wheels first.
+torch==2.6.0
+torchvision==0.21.0
 pytorchvideo @ git+https://github.com/facebookresearch/pytorchvideo.git@f3142bb05cdb56af0704ab6f0adfb0c7bbafe4a0
 
 # Ego-Exo4D download tooling

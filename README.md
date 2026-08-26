@@ -359,9 +359,9 @@ conda activate skeleton-future-anticipation
 
 python -m pip install --upgrade pip
 
-# NVIDIA driver/CUDA 12.8 machines (including the tested RTX 3090 machine)
-python -m pip install torch==2.11.0 torchvision==0.26.0 \
-  --index-url https://download.pytorch.org/whl/cu128
+# Formal training host: fixed CUDA 12.4 stack
+python -m pip install torch==2.6.0 torchvision==0.21.0 \
+  --index-url https://download.pytorch.org/whl/cu124
 
 python -m pip install -r requirements.txt
 python -m pip install -e . --no-deps
@@ -372,12 +372,15 @@ and test tools. PyTorchVideo is pinned to the Git commit tested with this Python
 machines do not silently receive different implementations. Installing the project editable with
 `--no-deps` prevents pip from resolving the same dependencies a second time.
 
-PyTorch and torchvision are fixed to the tested `2.11.0` / `0.26.0` pair in both dependency
-files. The explicit command above selects their CUDA 12.8 wheels instead of letting pip install a
-newer CUDA 13 build that the machine's driver cannot load. On CPU or Apple Silicon, omit that
+The formal training machine is fixed to CUDA 12.4. Its tested target stack is Python 3.12,
+PyTorch `2.6.0`, torchvision `0.21.0`, and the official `cu124` wheels. These versions are pinned
+identically in both dependency files. On CPU or Apple Silicon, omit the explicit CUDA-wheel
 command and let `requirements.txt` install the platform wheels. CUDA and Apple MPS use ordinary
 PyTorch device placement with no hard-coded CUDA path. CPU and MPS are suitable for tests and
 small forwards; full X3D-S training will be much slower than CUDA.
+
+DINOv2 remains loaded from its pinned revision through `torch.hub`; do not install the DINOv2
+repository's own `requirements.txt`, because it must not override this project's PyTorch stack.
 
 Verify the exact environment:
 

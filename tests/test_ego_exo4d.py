@@ -37,6 +37,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     load_usable_annotation_manifest,
     observation_pose_passes,
     observation_pose_quality,
+    resolve_annotation_ego_stream,
     stable_text_detections,
     timestamp_to_frame,
 )
@@ -595,8 +596,11 @@ def test_annotation_specific_future_ego_camera_uses_exact_stream(tmp_path: Path)
         best_exo_camera="cam02",
         ego_camera="aria01",
         exo_video=Path("exo.mp4"),
-        ego_video=Path("aria01.mp4"),
-        ego_videos={"aria01": Path("aria01.mp4"), "aria02": Path("aria02.mp4")},
+        ego_video=Path("aria01_214-1.mp4"),
+        ego_videos={
+            "aria01": Path("aria01_214-1.mp4"),
+            "aria02": Path("aria02_214-1.mp4"),
+        },
     )
     segment = KeystepSegment(
         take_uid="take-1",
@@ -607,7 +611,7 @@ def test_annotation_specific_future_ego_camera_uses_exact_stream(tmp_path: Path)
         step_unique_id=1,
         label_id=0,
         step_name="step",
-        ego_view="aria02",
+        ego_view="train/covid_07_6/start0.85598_end33.20377_aria02_214-1.mp4",
     )
 
     sample = build_sample_manifest(
@@ -619,7 +623,32 @@ def test_annotation_specific_future_ego_camera_uses_exact_stream(tmp_path: Path)
     )[0]
 
     assert sample.ego_camera == "aria02"
-    assert sample.ego_video == tmp_path / "aria02.mp4"
+    assert sample.ego_video == tmp_path / "aria02_214-1.mp4"
+
+
+def test_future_ego_stream_resolution_requires_one_verified_match() -> None:
+    videos = {
+        "aria01": Path("take/aria01_214-1.mp4"),
+        "aria02": Path("take/aria02_214-1.mp4"),
+    }
+    assert (
+        resolve_annotation_ego_stream(
+            "train/take/start0_end1_aria03_214-1.mp4", videos
+        )
+        is None
+    )
+    assert resolve_annotation_ego_stream(None, videos) is None
+    assert resolve_annotation_ego_stream(None, {"aria01": videos["aria01"]}) == (
+        "aria01",
+        videos["aria01"],
+    )
+    assert (
+        resolve_annotation_ego_stream(
+            "start0_end1_aria02_214-1.mp4",
+            {"first": videos["aria02"], "second": videos["aria02"]},
+        )
+        is None
+    )
 
 
 def test_ambiguous_future_ego_camera_is_unavailable_without_fallback(tmp_path: Path) -> None:

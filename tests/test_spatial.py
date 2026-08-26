@@ -3,7 +3,11 @@ from pathlib import Path
 import pytest
 import torch
 
-from skeleton_future_anticipation.ego_exo4d import load_egopose_2d, load_take_streams
+from skeleton_future_anticipation.ego_exo4d import (
+    load_egopose_2d,
+    load_take_streams,
+    resolve_annotation_camera_key,
+)
 from skeleton_future_anticipation.spatial import (
     ExoCameraCalibration,
     ExoSpatialTransform,
@@ -78,6 +82,49 @@ def test_default_model_canvas_uses_w_minus_one_normalization() -> None:
     assert normalized[0] == pytest.approx(2 * 392 / 783 - 1, abs=1e-6)
     assert normalized[1] == pytest.approx(0.0)
     assert SpatialFrameContract.from_mapping(transform.contract.to_dict()) == transform.contract
+
+
+@pytest.mark.parametrize("annotation_camera", ("cam02", "gp02"))
+def test_egopose_annotation_point_is_not_double_undistorted(
+    tmp_path: Path,
+    annotation_camera: str,
+) -> None:
+    calibration = load_exo_camera_calibration(FIXTURES / "fisheye_calibs.csv", 0, "cam02")
+    transform = ExoSpatialTransform(
+        calibration,
+        SpatialFrameContract(output_height=64, output_width=64),
+    )
+    point = torch.tensor([46.0, 17.0])
+    pose_path = tmp_path / "pose.json"
+    pose_path.write_text(
+        '{"0":[{"annotation2D":{"'
+        + annotation_camera
+        + '":{"nose":{"x":46.0,"y":17.0}}}}]}',
+        encoding="utf-8",
+    )
+
+    pose = load_egopose_2d(
+        pose_path,
+        tmp_path / "camera-pose-is-not-needed.json",
+        (0.0,),
+        camera="cam02",
+        spatial_transform=transform,
+    )
+    scale, top, left, _, _ = transform.letterbox_parameters(calibration.image_size)
+    mapped = point * scale + point.new_tensor((left, top))
+    expected = 2 * mapped / mapped.new_tensor((63, 63)) - 1
+
+    assert pose.valid[0, 0]
+    assert torch.allclose(pose.values[0, 0, :2], expected)
+    assert not torch.allclose(expected, transform.normalize_points(point), atol=0.01)
+
+
+def test_annotation_camera_aliases_are_validated() -> None:
+    assert resolve_annotation_camera_key("cam02", ("cam02", "gp02")) == "cam02"
+    assert resolve_annotation_camera_key("gp02", ("cam02",)) == "cam02"
+    assert resolve_annotation_camera_key("cam04", ("gp02",)) is None
+    with pytest.raises(ValueError, match="ambiguous"):
+        resolve_annotation_camera_key("cam02", ("gp02", "gp002"))
 
 
 def test_take_root_calibration_path() -> None:

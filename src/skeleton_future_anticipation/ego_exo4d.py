@@ -457,6 +457,23 @@ def load_take_streams(path: str | Path, *, downscaled: str = "448") -> dict[str,
     return result
 
 
+def resolve_annotation_ego_stream(
+    ego_segment_name: str | None,
+    ego_videos: Mapping[str, Path],
+) -> tuple[str, Path] | None:
+    """Resolve an official benchmark clip name to one verified Aria stream."""
+
+    if ego_segment_name is None:
+        return next(iter(ego_videos.items())) if len(ego_videos) == 1 else None
+    segment_name = Path(ego_segment_name).name
+    matches = [
+        (camera_id, video_path)
+        for camera_id, video_path in ego_videos.items()
+        if segment_name.endswith(Path(video_path).name)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def build_sample_manifest(
     windows: Iterable[AnticipationWindow],
     streams: Mapping[str, TakeStreams],
@@ -490,15 +507,11 @@ def build_sample_manifest(
         if require_pose and not (body_pose.is_file() and camera_pose.is_file()):
             continue
         if stream.ego_videos:
-            if window.segment.ego_view in stream.ego_videos:
-                ego_camera = window.segment.ego_view
-            elif window.segment.ego_view is None and len(stream.ego_videos) == 1:
-                ego_camera = next(iter(stream.ego_videos))
-            else:
-                ego_camera = None
-            ego_video = (
-                materialize(stream.ego_videos[ego_camera]) if ego_camera is not None else None
+            resolved_ego = resolve_annotation_ego_stream(
+                window.segment.ego_view, stream.ego_videos
             )
+            ego_camera = resolved_ego[0] if resolved_ego is not None else None
+            ego_video = materialize(resolved_ego[1]) if resolved_ego is not None else None
         else:
             ego_camera = stream.ego_camera
             ego_video = materialize(stream.ego_video)
@@ -599,6 +612,40 @@ def load_egopose_3d(
     return SampledPose(values=values, valid=valid, source_frames=matched)
 
 
+def resolve_annotation_camera_key(
+    requested_camera: str,
+    available_annotation_keys: Sequence[str],
+) -> str | None:
+    """Resolve exact or validated camNN/gpNN annotation camera aliases."""
+
+    exact = [key for key in available_annotation_keys if key == requested_camera]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ValueError(f"ambiguous annotation camera for {requested_camera}")
+
+    if requested_camera.startswith("cam"):
+        prefix, alias_prefix = "cam", "gp"
+    elif requested_camera.startswith("gp"):
+        prefix, alias_prefix = "gp", "cam"
+    else:
+        return None
+    suffix = requested_camera[len(prefix) :]
+    aliases = [
+        key
+        for key in available_annotation_keys
+        if suffix.isdigit()
+        and key.startswith(alias_prefix)
+        and key[len(alias_prefix) :].isdigit()
+        and int(key[len(alias_prefix) :]) == int(suffix)
+    ]
+    if len(aliases) == 1:
+        return aliases[0]
+    if len(aliases) > 1:
+        raise ValueError(f"ambiguous annotation camera for {requested_camera}")
+    return None
+
+
 def load_egopose_2d(
     path: str | Path,
     camera_pose_path: str | Path,
@@ -623,13 +670,21 @@ def load_egopose_2d(
         frame_id = matched[time_index]
         if entry is None or frame_id is None:
             continue
-        calibration = load_exo_camera_calibration(camera_pose_path, frame_id, camera)
-        center_x = float(calibration.intrinsics[0, 2])
-        center_y = float(calibration.intrinsics[1, 2])
-        annotation2d = entry.get("annotation2D") if entry is not None else None
-        annotation = annotation2d.get(camera) if isinstance(annotation2d, dict) else None
+        annotation2d = entry.get("annotation2D")
+        annotation_camera = (
+            resolve_annotation_camera_key(camera, tuple(annotation2d))
+            if isinstance(annotation2d, dict)
+            else None
+        )
+        annotation = (
+            annotation2d.get(annotation_camera) if annotation_camera is not None else None
+        )
         if not isinstance(annotation, dict):
             continue
+        if spatial_transform is None:
+            calibration = load_exo_camera_calibration(camera_pose_path, frame_id, camera)
+            center_x = float(calibration.intrinsics[0, 2])
+            center_y = float(calibration.intrinsics[1, 2])
         for joint_index, name in enumerate(COCO17_JOINT_NAMES):
             point = annotation.get(name)
             coordinates = (point.get("x"), point.get("y")) if isinstance(point, dict) else ()
@@ -640,7 +695,7 @@ def load_egopose_2d(
                     normalized_x = (coordinates[0] - center_x) / center_x
                     normalized_y = (coordinates[1] - center_y) / center_y
                 else:
-                    normalized = spatial_transform.normalize_points(
+                    normalized = spatial_transform.normalize_annotation_points(
                         torch.tensor(coordinates, dtype=torch.float32)
                     )
                     normalized_x, normalized_y = normalized.tolist()

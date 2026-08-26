@@ -10,6 +10,7 @@ from skeleton_future_anticipation.parts import COCO17_JOINT_NAMES
 from skeleton_future_anticipation.prepare import (
     GroundingDinoDetector,
     _final_mapping_command,
+    _formal_spatial_preflight,
     _require_visual_inputs_for_samples,
     _validate_candidate_mapping,
     _validate_final_mapping,
@@ -132,6 +133,39 @@ def test_pose_qualified_take_with_missing_rgb_aborts(tmp_path: Path) -> None:
         _require_visual_inputs_for_samples(
             [_visual_sample("qualified", tmp_path / "missing.mp4")]
         )
+
+
+def test_raw_pose_can_pass_while_formal_model_space_pose_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    horizons = tuple(SimpleNamespace() for _ in range(4))
+    sample = SimpleNamespace(horizons=horizons)
+    contract = SimpleNamespace(
+        observation_frames=60,
+        model_fps=15.0,
+        source_pose_fps=30.0,
+        pose_filter_mode="legacy",
+        min_observation_frame_coverage=0.75,
+        min_observation_joint_coverage=0.5,
+        part_thresholds=None,
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.load_observation_pose",
+        lambda *_a, **_k: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.observation_pose_passes",
+        lambda *_a, **_k: False,
+    )
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.read_video_frames",
+        lambda *_a, **_k: pytest.fail("RGB ran after formal pose rejection"),
+    )
+
+    usable, rejected = _formal_spatial_preflight([sample], contract)
+
+    assert usable == []
+    assert rejected == {"not_4_of_4_spatial_pose_usable": 1}
 
 
 def test_pose_class_pruning_happens_before_visual_requirement(

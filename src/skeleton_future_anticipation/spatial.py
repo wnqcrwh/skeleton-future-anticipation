@@ -270,7 +270,9 @@ class ExoSpatialTransform:
         mask[top : top + resized_height, left : left + resized_width] = True
         return mask
 
-    def transform_points(self, points: torch.Tensor) -> torch.Tensor:
+    def transform_distorted_points(self, points: torch.Tensor) -> torch.Tensor:
+        """Undistort raw image points, then map them onto the model canvas."""
+
         if points.shape[-1] != 2 or not torch.isfinite(points).all():
             raise ValueError("points must contain finite xy coordinates")
         transformed = points.to(torch.float32)
@@ -298,8 +300,32 @@ class ExoSpatialTransform:
         result = result + result.new_tensor((left, top))
         return result
 
+    def transform_points(self, points: torch.Tensor) -> torch.Tensor:
+        """Compatibility alias for raw distorted image points."""
+
+        return self.transform_distorted_points(points)
+
+    def transform_annotation_points(self, points: torch.Tensor) -> torch.Tensor:
+        """Map already-undistorted EgoPose annotation2D points to the model canvas."""
+
+        if points.shape[-1] != 2 or not torch.isfinite(points).all():
+            raise ValueError("points must contain finite xy coordinates")
+        scale, top, left, _, _ = self.letterbox_parameters(self.calibration.image_size)
+        return points.to(torch.float32) * scale + points.new_tensor((left, top))
+
     def normalize_points(self, points: torch.Tensor) -> torch.Tensor:
-        transformed = self.transform_points(points)
+        """Normalize raw distorted image points after undistortion."""
+
+        transformed = self.transform_distorted_points(points)
+        size = transformed.new_tensor(
+            (self.contract.output_width - 1, self.contract.output_height - 1)
+        )
+        return 2 * transformed / size - 1
+
+    def normalize_annotation_points(self, points: torch.Tensor) -> torch.Tensor:
+        """Normalize already-undistorted EgoPose annotation2D points."""
+
+        transformed = self.transform_annotation_points(points)
         size = transformed.new_tensor(
             (self.contract.output_width - 1, self.contract.output_height - 1)
         )

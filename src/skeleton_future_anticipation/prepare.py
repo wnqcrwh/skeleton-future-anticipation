@@ -39,6 +39,7 @@ from .ego_exo4d import (
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
+    load_observation_pose,
     load_observation_pose_coverage,
     load_take_streams,
     load_usable_annotation_manifest,
@@ -550,8 +551,67 @@ def _pose_preflight(
         if len(passes) == len(REQUIRED_HORIZONS) and all(passes):
             qualified.append(item)
         else:
-            rejected["not_4_of_4_pose_usable"] += 1
+            rejected["not_4_of_4_raw_pose_qualified"] += 1
     return qualified, audit_rows, rejected
+
+
+def _formal_spatial_preflight(
+    samples: Sequence[EgoExo4DAnnotationSample],
+    contract: CorePreflightContract,
+) -> tuple[list[EgoExo4DAnnotationSample], Counter[str]]:
+    """Require formal model-space pose and exact RGB for all four horizons."""
+
+    usable: list[EgoExo4DAnnotationSample] = []
+    rejected: Counter[str] = Counter()
+    for item in samples:
+        spatial_pose_passes = []
+        for sample in item.horizons:
+            try:
+                pose = load_observation_pose(
+                    sample,
+                    num_frames=contract.observation_frames,
+                    model_fps=contract.model_fps,
+                    source_pose_fps=contract.source_pose_fps,
+                )
+                passed = observation_pose_passes(
+                    pose,
+                    mode=contract.pose_filter_mode,
+                    min_frame_coverage=contract.min_observation_frame_coverage,
+                    min_joint_coverage=contract.min_observation_joint_coverage,
+                    part_thresholds=contract.part_thresholds,
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
+                passed = False
+            spatial_pose_passes.append(passed)
+        if len(spatial_pose_passes) != len(REQUIRED_HORIZONS) or not all(
+            spatial_pose_passes
+        ):
+            rejected["not_4_of_4_spatial_pose_usable"] += 1
+            continue
+
+        decoded = []
+        for sample in item.horizons:
+            try:
+                timestamps = build_observation_timestamps(
+                    sample.window,
+                    num_frames=contract.observation_frames,
+                    fps=contract.model_fps,
+                )
+                frames, valid = read_video_frames(sample.exo_video, timestamps)
+                build_exo_spatial_transform(
+                    sample,
+                    timestamps[0],
+                    source_fps=contract.source_pose_fps,
+                ).transform_frames(frames)
+                passed = bool(valid.all())
+            except (OSError, RuntimeError, TypeError, ValueError):
+                passed = False
+            decoded.append(passed)
+        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
+            usable.append(item)
+        else:
+            rejected["not_4_of_4_rgb_decodable"] += 1
+    return usable, rejected
 
 
 def _write_csv(path: Path, rows: Sequence[dict[str, Any]], fieldnames: Sequence[str]) -> None:
@@ -809,26 +869,8 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         if item.group.segment.step_unique_id in retained_pose_step_ids
     ]
     _require_visual_inputs_for_samples(pose_qualified)
-    usable: list[EgoExo4DAnnotationSample] = []
-    for item in pose_qualified:
-        decoded = []
-        for sample in item.horizons:
-            timestamps = build_observation_timestamps(
-                sample.window,
-                num_frames=config.observation_frames,
-                fps=config.fps,
-            )
-            frames, valid = read_video_frames(sample.exo_video, timestamps)
-            build_exo_spatial_transform(
-                sample,
-                timestamps[0],
-                source_fps=contract.source_pose_fps,
-            ).transform_frames(frames)
-            decoded.append(bool(valid.all()))
-        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
-            usable.append(item)
-        else:
-            rejected["not_4_of_4_rgb_decodable"] += 1
+    usable, formal_rejected = _formal_spatial_preflight(pose_qualified, contract)
+    rejected.update(formal_rejected)
 
     usable_counts = Counter(item.group.segment.step_unique_id for item in usable)
     selected = sorted(
@@ -951,26 +993,8 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
         part_thresholds=contract.part_thresholds,
     )
     _require_visual_inputs_for_samples(pose_qualified)
-    usable: list[EgoExo4DAnnotationSample] = []
-    for item in pose_qualified:
-        decoded = []
-        for sample in item.horizons:
-            timestamps = build_observation_timestamps(
-                sample.window,
-                num_frames=contract.observation_frames,
-                fps=contract.model_fps,
-            )
-            frames, valid = read_video_frames(sample.exo_video, timestamps)
-            build_exo_spatial_transform(
-                sample,
-                timestamps[0],
-                source_fps=contract.source_pose_fps,
-            ).transform_frames(frames)
-            decoded.append(bool(valid.all()))
-        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
-            usable.append(item)
-        else:
-            rejected["not_4_of_4_rgb_decodable"] += 1
+    usable, formal_rejected = _formal_spatial_preflight(pose_qualified, contract)
+    rejected.update(formal_rejected)
     if not usable:
         raise ValueError("no validation annotation satisfies the final preflight contract")
     _write_usable_manifest(
