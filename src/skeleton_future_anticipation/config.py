@@ -31,7 +31,7 @@ def default_slices() -> tuple[TemporalSlice, ...]:
 @dataclass(frozen=True)
 class SkeletonFutureConfig:
     num_classes: int
-    num_joints: int = 17
+    num_joints: int = 133
     pose_channels: int = 3
     fps: int = 15
     skeleton_dim: int = 192
@@ -52,9 +52,6 @@ class SkeletonFutureConfig:
     crop_size: int = 112
     min_crop_fraction: float = 0.15
     crop_fraction: float = 0.5
-    hand_refinement: str = "none"
-    hand_crop_fraction: float = 0.25
-    hand_min_crop_fraction: float = 0.1
     dropout: float = 0.1
     freeze_scene_encoder: bool = True
     slices: tuple[TemporalSlice, ...] = field(default_factory=default_slices)
@@ -62,8 +59,8 @@ class SkeletonFutureConfig:
     def __post_init__(self) -> None:
         if self.num_classes <= 0:
             raise ValueError("num_classes must be positive")
-        if self.num_joints != 17:
-            raise ValueError("num_joints must be 17 for the COCO-17 skeleton layout")
+        if self.num_joints != 133:
+            raise ValueError("num_joints must be 133 for the WholeBody133 skeleton layout")
         if self.pose_channels != 3:
             raise ValueError("pose_channels must be 3 for normalized x, y, confidence")
         if self.fps <= 0:
@@ -101,13 +98,6 @@ class SkeletonFutureConfig:
             0 < self.min_crop_fraction <= self.crop_fraction <= 1
         ):
             raise ValueError("crop fractions must satisfy 0 < min <= max <= 1")
-        if self.hand_refinement not in {"none", "rgb-forecast"}:
-            raise ValueError("hand_refinement must be 'none' or 'rgb-forecast'")
-        hand_crop_fractions = (self.hand_min_crop_fraction, self.hand_crop_fraction)
-        if not all(math.isfinite(value) for value in hand_crop_fractions) or not (
-            0 < self.hand_min_crop_fraction <= self.hand_crop_fraction <= 1
-        ):
-            raise ValueError("hand crop fractions must satisfy 0 < min <= max <= 1")
         if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
         if not self.slices:

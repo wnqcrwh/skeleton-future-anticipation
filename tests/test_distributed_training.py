@@ -4,6 +4,7 @@ from pathlib import Path
 
 os.environ.setdefault("KMP_USE_SHM", "0")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 import pytest
 import torch
 import torch.distributed as dist
@@ -35,8 +36,7 @@ class TinyGroundingModel(nn.Module):
             "predicted_view": torch.zeros(batch, 2),
             "past_body_centers": torch.zeros(batch, 3, 2),
             "past_body_route_valid": torch.ones(batch, 3, dtype=torch.bool),
-            "future_pose2d": torch.zeros(batch, 3, 17, 2),
-            "future_hazard_logits": torch.zeros(batch, 3, 2),
+            "future_pose2d": torch.zeros(batch, 3, 133, 2),
         }
 
 
@@ -48,15 +48,7 @@ def grounding_criterion() -> SkeletonFutureLoss:
         future_branch_weight=0,
         grounding_weight=1,
         grounding_mode_weight=0,
-        view_weight=0,
-        transition_weight=0,
-        trajectory_weight=0,
-        order_weight=0,
-        hierarchy_weight=0,
         smoothness_weight=0,
-        hand_select_weight=0,
-        hand_wrist_weight=0,
-        hand_semantic_weight=0,
     )
 
 

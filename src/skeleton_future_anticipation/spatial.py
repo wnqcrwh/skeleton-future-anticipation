@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -108,22 +107,22 @@ def _matrix(value: Any, *, name: str) -> torch.Tensor:
 
 
 def resolve_exo_calibration_camera_uid(
-    pose_camera_id: str,
+    camera_id: str,
     available_calibration_uids: Sequence[str],
 ) -> str:
-    """Resolve a pose camera ID to a validated calibration UID."""
+    """Resolve a video camera ID to a validated calibration UID."""
 
-    exact = [uid for uid in available_calibration_uids if uid == pose_camera_id]
+    exact = [uid for uid in available_calibration_uids if uid == camera_id]
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
-        raise ValueError(f"ambiguous calibration camera for {pose_camera_id}")
+        raise ValueError(f"ambiguous calibration camera for {camera_id}")
 
-    suffix = pose_camera_id.removeprefix("cam")
+    suffix = camera_id.removeprefix("cam")
     aliases = [
         uid
         for uid in available_calibration_uids
-        if pose_camera_id.startswith("cam")
+        if camera_id.startswith("cam")
         and suffix.isdigit()
         and uid.startswith("gp")
         and uid[2:].isdigit()
@@ -132,8 +131,8 @@ def resolve_exo_calibration_camera_uid(
     if len(aliases) == 1:
         return aliases[0]
     if len(aliases) > 1:
-        raise ValueError(f"ambiguous calibration camera for {pose_camera_id}")
-    raise ValueError(f"calibration is missing for {pose_camera_id}")
+        raise ValueError(f"ambiguous calibration camera for {camera_id}")
+    raise ValueError(f"calibration is missing for {camera_id}")
 
 
 @lru_cache(maxsize=64)
@@ -142,58 +141,32 @@ def load_exo_camera_calibration(
     frame_id: int,
     camera_name: str,
 ) -> ExoCameraCalibration:
-    """Load official static CSV or frame-indexed/static EgoPose JSON calibration."""
+    """Load the static GoPro calibration accompanying a downloaded exo video."""
 
     path = Path(path)
     if frame_id < 0 or not camera_name:
         raise ValueError("camera frame and name are invalid")
-    if path.suffix.casefold() == ".csv":
-        with path.open(newline="", encoding="utf-8") as file:
-            rows = list(csv.DictReader(file))
-        resolved_camera_name = resolve_exo_calibration_camera_uid(
-            camera_name,
-            [str(item.get("cam_uid", "")) for item in rows],
-        )
-        row = next(item for item in rows if item.get("cam_uid") == resolved_camera_name)
-        intrinsics = _matrix(
-            [
-                [float(row["intrinsics_0"]), 0.0, float(row["intrinsics_2"])],
-                [0.0, float(row["intrinsics_1"]), float(row["intrinsics_3"])],
-                [0.0, 0.0, 1.0],
-            ],
-            name="camera intrinsics",
-        )
-        distortion = torch.tensor(
-            [float(row[f"intrinsics_{index}"]) for index in range(4, 8)], dtype=torch.float64
-        )
-        image_size = (int(row["image_height"]), int(row["image_width"]))
-    else:
-        with path.open(encoding="utf-8") as file:
-            payload = json.load(file)
-        if not isinstance(payload, dict):
-            raise TypeError("camera pose annotation must contain a top-level object")
-        frame_payload = payload.get(str(frame_id), payload)
-        resolved_camera_name = resolve_exo_calibration_camera_uid(
-            camera_name,
-            list(frame_payload) if isinstance(frame_payload, dict) else (),
-        )
-        camera = (
-            frame_payload.get(resolved_camera_name) if isinstance(frame_payload, dict) else None
-        )
-        if not isinstance(camera, dict):
-            raise ValueError(f"camera pose is missing frame {frame_id} camera {camera_name}")
-        intrinsics = _matrix(camera.get("camera_intrinsics"), name="camera intrinsics")
-        distortion = torch.as_tensor(camera.get("distortion_coeffs", ()), dtype=torch.float64)
-        if distortion.shape not in {(0,), (4,)} or not torch.isfinite(distortion).all():
-            raise ValueError("camera distortion coefficients must contain four finite values")
-        size = camera.get("image_size")
-        if isinstance(size, (list, tuple)) and len(size) == 2:
-            image_size = (int(size[0]), int(size[1]))
-        else:
-            image_size = (
-                round(float(intrinsics[1, 2]) * 2),
-                round(float(intrinsics[0, 2]) * 2),
-            )
+    if path.suffix.casefold() != ".csv":
+        raise ValueError("exo calibration must be a gopro_calibs.csv file")
+    with path.open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    resolved_camera_name = resolve_exo_calibration_camera_uid(
+        camera_name,
+        [str(item.get("cam_uid", "")) for item in rows],
+    )
+    row = next(item for item in rows if item.get("cam_uid") == resolved_camera_name)
+    intrinsics = _matrix(
+        [
+            [float(row["intrinsics_0"]), 0.0, float(row["intrinsics_2"])],
+            [0.0, float(row["intrinsics_1"]), float(row["intrinsics_3"])],
+            [0.0, 0.0, 1.0],
+        ],
+        name="camera intrinsics",
+    )
+    distortion = torch.tensor(
+        [float(row[f"intrinsics_{index}"]) for index in range(4, 8)], dtype=torch.float64
+    )
+    image_size = (int(row["image_height"]), int(row["image_width"]))
     if min(image_size) < 1:
         raise ValueError("camera image size must be positive")
     return ExoCameraCalibration(
@@ -259,9 +232,7 @@ class ExoSpatialTransform:
         source_image_size: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         source_image_size = source_image_size or self.calibration.image_size
-        _, top, left, resized_height, resized_width = self.letterbox_parameters(
-            source_image_size
-        )
+        _, top, left, resized_height, resized_width = self.letterbox_parameters(source_image_size)
         mask = torch.zeros(
             self.contract.output_height,
             self.contract.output_width,
@@ -286,9 +257,7 @@ class ExoSpatialTransform:
         if self.calibration.distortion_coeffs.numel() and bool(
             self.calibration.distortion_coeffs.abs().max() > 0
         ):
-            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(
-                source_image_size
-            )
+            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(source_image_size)
             point_array = points.detach().to(torch.float64).cpu().numpy().reshape(-1, 1, 2)
             undistorted = cv2.fisheye.undistortPoints(
                 point_array,
@@ -312,14 +281,6 @@ class ExoSpatialTransform:
 
         return self.transform_distorted_points(points)
 
-    def transform_annotation_points(self, points: torch.Tensor) -> torch.Tensor:
-        """Map already-undistorted EgoPose annotation2D points to the model canvas."""
-
-        if points.shape[-1] != 2 or not torch.isfinite(points).all():
-            raise ValueError("points must contain finite xy coordinates")
-        scale, top, left, _, _ = self.letterbox_parameters(self.calibration.image_size)
-        return points.to(torch.float32) * scale + points.new_tensor((left, top))
-
     def normalize_points(self, points: torch.Tensor) -> torch.Tensor:
         """Normalize raw distorted image points after undistortion."""
 
@@ -335,15 +296,6 @@ class ExoSpatialTransform:
         """Normalize raw points expressed in the decoded source video's pixel frame."""
 
         transformed = self.transform_source_points(points, source_image_size)
-        size = transformed.new_tensor(
-            (self.contract.output_width - 1, self.contract.output_height - 1)
-        )
-        return 2 * transformed / size - 1
-
-    def normalize_annotation_points(self, points: torch.Tensor) -> torch.Tensor:
-        """Normalize already-undistorted EgoPose annotation2D points."""
-
-        transformed = self.transform_annotation_points(points)
         size = transformed.new_tensor(
             (self.contract.output_width - 1, self.contract.output_height - 1)
         )
@@ -375,9 +327,7 @@ class ExoSpatialTransform:
             self.calibration.distortion_coeffs.abs().max() > 0
         ):
             height, width = frames.shape[-2:]
-            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(
-                (height, width)
-            )
+            cv2, np, intrinsics, distortion, new_intrinsics = self._rectification((height, width))
             maps = cv2.fisheye.initUndistortRectifyMap(
                 intrinsics,
                 distortion,

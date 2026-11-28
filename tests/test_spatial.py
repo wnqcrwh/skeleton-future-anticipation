@@ -4,9 +4,7 @@ import pytest
 import torch
 
 from skeleton_future_anticipation.ego_exo4d import (
-    load_egopose_2d,
     load_take_streams,
-    resolve_annotation_camera_key,
 )
 from skeleton_future_anticipation.spatial import (
     ExoCameraCalibration,
@@ -27,25 +25,15 @@ def test_normalized_xy_metric_matches_equal_pixel_displacements() -> None:
     assert torch.equal(isotropic.norm(dim=-1), torch.ones(2))
 
 
-def test_real_style_frame_indexed_camera_pose_is_parsed() -> None:
-    calibration = load_exo_camera_calibration(
-        FIXTURES / "real_style_camera_pose.json", 110, "cam02"
-    )
-    assert calibration.camera_name == "cam02"
+def test_real_downloaded_gopro_calibration_is_parsed() -> None:
+    calibration = load_exo_camera_calibration(FIXTURES / "gopro_calibs.csv", 110, "cam02")
+    assert calibration.camera_name == "gp02"
     assert calibration.frame_index == 110
     assert calibration.image_size == (2160, 3840)
     assert calibration.intrinsics.shape == (3, 3)
 
     streams = load_take_streams(FIXTURES / "minimal_take_metadata.json")
     assert streams["take"].exo_calibration == Path("takes/take/trajectory/gopro_calibs.csv")
-    pose = load_egopose_2d(
-        FIXTURES / "real_style_body_pose.json",
-        FIXTURES / "real_style_camera_pose.json",
-        (110 / 30,),
-        camera="cam02",
-    )
-    assert pose.valid[0, 9]
-    assert torch.allclose(pose.values[0, 9], torch.tensor([0.0, 0.0, 1.0]))
 
 
 def test_spatial_point_frame_and_box_transforms_share_letterbox_geometry() -> None:
@@ -74,9 +62,7 @@ def test_spatial_point_frame_and_box_transforms_share_letterbox_geometry() -> No
 
 
 def test_default_model_canvas_uses_w_minus_one_normalization() -> None:
-    calibration = load_exo_camera_calibration(
-        FIXTURES / "real_style_camera_pose.json", 110, "cam02"
-    )
+    calibration = load_exo_camera_calibration(FIXTURES / "gopro_calibs.csv", 110, "cam02")
     transform = ExoSpatialTransform(calibration)
     normalized = transform.normalize_points(torch.tensor([1920.0, 1080.0]))
     assert normalized[0] == pytest.approx(2 * 392 / 783 - 1, abs=1e-6)
@@ -84,47 +70,11 @@ def test_default_model_canvas_uses_w_minus_one_normalization() -> None:
     assert SpatialFrameContract.from_mapping(transform.contract.to_dict()) == transform.contract
 
 
-@pytest.mark.parametrize("annotation_camera", ("cam02", "gp02"))
-def test_egopose_annotation_point_is_not_double_undistorted(
-    tmp_path: Path,
-    annotation_camera: str,
-) -> None:
-    calibration = load_exo_camera_calibration(FIXTURES / "fisheye_calibs.csv", 0, "cam02")
-    transform = ExoSpatialTransform(
-        calibration,
-        SpatialFrameContract(output_height=64, output_width=64),
-    )
-    point = torch.tensor([46.0, 17.0])
-    pose_path = tmp_path / "pose.json"
-    pose_path.write_text(
-        '{"0":[{"annotation2D":{"'
-        + annotation_camera
-        + '":{"nose":{"x":46.0,"y":17.0}}}}]}',
-        encoding="utf-8",
-    )
-
-    pose = load_egopose_2d(
-        pose_path,
-        tmp_path / "camera-pose-is-not-needed.json",
-        (0.0,),
-        camera="cam02",
-        spatial_transform=transform,
-    )
-    scale, top, left, _, _ = transform.letterbox_parameters(calibration.image_size)
-    mapped = point * scale + point.new_tensor((left, top))
-    expected = 2 * mapped / mapped.new_tensor((63, 63)) - 1
-
-    assert pose.valid[0, 0]
-    assert torch.allclose(pose.values[0, 0, :2], expected)
-    assert not torch.allclose(expected, transform.normalize_points(point), atol=0.01)
-
-
-def test_annotation_camera_aliases_are_validated() -> None:
-    assert resolve_annotation_camera_key("cam02", ("cam02", "gp02")) == "cam02"
-    assert resolve_annotation_camera_key("gp02", ("cam02",)) == "cam02"
-    assert resolve_annotation_camera_key("cam04", ("gp02",)) is None
-    with pytest.raises(ValueError, match="ambiguous"):
-        resolve_annotation_camera_key("cam02", ("gp02", "gp002"))
+def test_non_csv_calibration_is_rejected(tmp_path: Path) -> None:
+    calibration = tmp_path / "old.json"
+    calibration.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="gopro_calibs.csv"):
+        load_exo_camera_calibration(calibration, 0, "cam02")
 
 
 def test_take_root_calibration_path() -> None:
@@ -172,9 +122,7 @@ def _assert_fisheye_alignment(camera: str, image_size: tuple[int, int]) -> None:
 
     scale, top, left, _, _ = transform.letterbox_parameters(image_size)
     letterboxed_without_undistortion = point * scale + point.new_tensor((left, top))
-    assert not torch.allclose(
-        transformed_point, letterboxed_without_undistortion, atol=0.05
-    )
+    assert not torch.allclose(transformed_point, letterboxed_without_undistortion, atol=0.05)
 
     box = torch.tensor([[point[0] - 4, point[1] - 3, point[0] + 4, point[1] + 3]])
     corners = torch.tensor(

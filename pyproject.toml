@@ -24,6 +24,10 @@ data = [
   "ego4d>=1.7.1,<2.0",
   "awscli>=1.32,<2.0",
 ]
+tracker = [
+  "rtmlib==0.0.16",
+  "onnxruntime-gpu==1.23.2",
+]
 dev = [
   "pytest>=7.4,<9.0",
   "ruff>=0.4,<1.0",

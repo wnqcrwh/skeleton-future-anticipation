@@ -5,6 +5,8 @@ import gzip
 import json
 from pathlib import Path
 
+import pytest
+
 from experiments.ego_exo4d_probe.select_external_tracker_takes import (
     SelectionInputs,
     load_manifest_rows,
@@ -262,3 +264,33 @@ def test_external_tracker_selection_balances_classes_before_download(
         reserve = list(csv.DictReader(stream))
     assert len(reserve) == 1
     assert reserve[0]["step_unique_id"] == "10"
+
+
+def test_external_tracker_selection_rejects_take_leakage(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    annotations = data_root / "annotations"
+    annotations.mkdir(parents=True)
+    (data_root / "takes.json").write_text(
+        json.dumps([_take("shared")]),
+        encoding="utf-8",
+    )
+    payload = json.dumps({"annotations": {"shared": _annotation_take("shared", (10,))}})
+    (annotations / "keystep_train.json").write_text(payload, encoding="utf-8")
+    (annotations / "keystep_val.json").write_text(payload, encoding="utf-8")
+    mapping = tmp_path / "mapping.csv"
+    mapping.write_text("label_id,step_unique_id\n0,10\n", encoding="utf-8")
+    manifest = data_root / "manifest.csv.gz"
+    _write_manifest(manifest, ("shared",))
+
+    with pytest.raises(ValueError, match="train and validation take sets overlap"):
+        select_external_tracker_takes(
+            SelectionInputs(
+                data_root=data_root,
+                manifest=manifest,
+                label_mapping=mapping,
+                train_annotations=annotations / "keystep_train.json",
+                val_annotations=annotations / "keystep_val.json",
+                output_dir=tmp_path / "output",
+                min_train_annotations=1,
+            )
+        )

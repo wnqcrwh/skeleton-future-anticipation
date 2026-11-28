@@ -4,25 +4,9 @@ from dataclasses import dataclass
 
 import torch
 
-COCO17_JOINT_NAMES = (
-    "nose",
-    "left-eye",
-    "right-eye",
-    "left-ear",
-    "right-ear",
-    "left-shoulder",
-    "right-shoulder",
-    "left-elbow",
-    "right-elbow",
-    "left-wrist",
-    "right-wrist",
-    "left-hip",
-    "right-hip",
-    "left-knee",
-    "right-knee",
-    "left-ankle",
-    "right-ankle",
-)
+WHOLEBODY133_NUM_JOINTS = 133
+WHOLEBODY133_LEFT_HAND = slice(91, 112)
+WHOLEBODY133_RIGHT_HAND = slice(112, 133)
 
 
 @dataclass(frozen=True)
@@ -31,20 +15,24 @@ class PartDefinition:
     joints: tuple[int, ...]
 
 
-def coco17_parts() -> tuple[PartDefinition, ...]:
-    """Fine parts that can express distal-to-proximal transition order."""
+def wholebody133_parts() -> tuple[PartDefinition, ...]:
+    """Partition all 133 landmarks into the ten anatomical routing parts.
+
+    WholeBody133 contains 17 body, 6 foot, 68 face, and 42 hand landmarks.
+    The hand landmarks are part of the unified skeleton, not a separate branch.
+    """
 
     return (
-        PartDefinition("head", (0, 1, 2, 3, 4)),
+        PartDefinition("head", (*range(5), *range(23, 91))),
         PartDefinition("torso", (5, 6, 11, 12)),
         PartDefinition("left_elbow", (7,)),
-        PartDefinition("left_wrist", (9,)),
+        PartDefinition("left_wrist", (9, *range(91, 112))),
         PartDefinition("right_elbow", (8,)),
-        PartDefinition("right_wrist", (10,)),
+        PartDefinition("right_wrist", (10, *range(112, 133))),
         PartDefinition("left_knee", (13,)),
-        PartDefinition("left_ankle", (15,)),
+        PartDefinition("left_ankle", (15, 17, 18, 19)),
         PartDefinition("right_knee", (14,)),
-        PartDefinition("right_ankle", (16,)),
+        PartDefinition("right_ankle", (16, 20, 21, 22)),
     )
 
 
@@ -75,9 +63,7 @@ def anatomical_edges(
     return edges
 
 
-def part_membership_matrix(
-    parts: tuple[PartDefinition, ...], num_joints: int
-) -> torch.Tensor:
+def part_membership_matrix(parts: tuple[PartDefinition, ...], num_joints: int) -> torch.Tensor:
     matrix = torch.zeros(len(parts), num_joints)
     seen: set[int] = set()
     for part_index, part in enumerate(parts):

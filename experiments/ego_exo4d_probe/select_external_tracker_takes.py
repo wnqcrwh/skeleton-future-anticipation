@@ -526,6 +526,9 @@ def select_external_tracker_takes(inputs: SelectionInputs) -> dict[str, object]:
     )
     selected_train_uids = {group.segment.take_uid for group in train_selected}
     selected_val_uids = {group.segment.take_uid for group in val_selected}
+    overlapping_uids = selected_train_uids & selected_val_uids
+    if overlapping_uids:
+        raise ValueError(f"train and validation take sets overlap: {sorted(overlapping_uids)[:5]}")
     selected_uids = selected_train_uids | selected_val_uids
     selected_train_counts = Counter(group.segment.step_unique_id for group in train_selected)
     selected_val_counts = Counter(group.segment.step_unique_id for group in val_selected)
@@ -605,7 +608,6 @@ def select_external_tracker_takes(inputs: SelectionInputs) -> dict[str, object]:
             "tracker_warmup_seconds": inputs.tracker_warmup_seconds,
             "requires_lab22_best_exo_448": True,
             "requires_lab22_gopro_calibration": True,
-            "requires_official_egopose": False,
             "validation_may_not_change_vocabulary": True,
         },
         "candidate_mapping_classes": len(mapping),

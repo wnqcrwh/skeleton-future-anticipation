@@ -25,14 +25,10 @@ def test_training_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> 
             "train_manifest.json",
             "--val-usable-manifest",
             "val_manifest.json",
-            "--train-body-pose-dir",
-            "train_body",
-            "--train-camera-pose-dir",
-            "train_camera",
-            "--val-body-pose-dir",
-            "val_body",
-            "--val-camera-pose-dir",
-            "val_camera",
+            "--train-tracked-pose-dir",
+            "train_tracks",
+            "--val-tracked-pose-dir",
+            "val_tracks",
             "--prototypes",
             "prototypes.pt",
             "--dinov2-revision",
@@ -46,11 +42,22 @@ def test_training_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> 
 
 def test_prepare_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> None:
     data_root = tmp_path / "data/ego_exo4d"
-    artifacts_dir = tmp_path / "artifacts"
     monkeypatch.setenv("EGOEXO_DATA_ROOT", str(data_root))
-    monkeypatch.setenv("SFA_ARTIFACTS_DIR", str(artifacts_dir))
 
-    args = prepare.parse_args(["select-takes", "--label-mapping", "labels.csv"])
+    args = prepare.parse_args(
+        [
+            "final-mapping",
+            "--takes",
+            "takes.json",
+            "--candidate-label-mapping",
+            "candidate.csv",
+            "--train-annotations",
+            "train.json",
+            "--tracked-pose-dir",
+            "tracks",
+            "--output",
+            "final.csv",
+        ]
+    )
 
     assert args.data_root == data_root
-    assert args.output_dir == artifacts_dir

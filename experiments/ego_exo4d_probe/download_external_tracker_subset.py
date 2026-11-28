@@ -6,6 +6,8 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from experiments.ego_exo4d_probe.lab22_route import configure_r2_route
+
 DATASET = "egoexo4d"
 RELEASE = "v2"
 
@@ -35,17 +37,16 @@ def load_exact_paths(path: Path) -> tuple[str, ...]:
         suffix = "/".join(parsed.parts[2:])
         if suffix == "trajectory/gopro_calibs.csv":
             kind = "calibration"
-        elif (
-            suffix.startswith("frame_aligned_videos/downscaled/448/")
-            and parsed.suffix == ".mp4"
-        ):
+        elif suffix.startswith("frame_aligned_videos/downscaled/448/") and parsed.suffix == ".mp4":
             kind = "video"
         else:
             raise ValueError(f"path is not a best-exo video or calibration: {item}")
         if kind in by_take.setdefault(take_name, set()):
             raise ValueError(f"take has more than one {kind} path: {take_name}")
         by_take[take_name].add(kind)
-    incomplete = sorted(take for take, kinds in by_take.items() if kinds != {"video", "calibration"})
+    incomplete = sorted(
+        take for take, kinds in by_take.items() if kinds != {"video", "calibration"}
+    )
     if incomplete:
         raise ValueError(f"takes without one video and one calibration: {incomplete[:5]}")
     return paths
@@ -98,6 +99,7 @@ def download_exact_subset(
 ) -> dict[str, int | str]:
     if workers < 1:
         raise ValueError("workers must be positive")
+    configure_r2_route()
     exact_paths = load_exact_paths(exact_paths_file)
     lab22 = _lab22()
     run_id = lab22["new_run_id"]()
@@ -114,7 +116,9 @@ def download_exact_subset(
     rows_by_path = {row.path: row for row in manifest_rows}
     missing = sorted(set(exact_paths) - rows_by_path.keys())
     if missing:
-        raise ValueError(f"{len(missing)} exact paths are absent from the saved manifest: {missing[:3]}")
+        raise ValueError(
+            f"{len(missing)} exact paths are absent from the saved manifest: {missing[:3]}"
+        )
     selected = [rows_by_path[path] for path in exact_paths]
 
     client = None
@@ -145,7 +149,9 @@ def download_exact_subset(
         f"{len(pending)} files, {human_bytes(pending_bytes)} still to fetch"
     )
     if to_check:
-        print(f"existing files to verify first: {len(to_check)}, {human_bytes(report['checksum_bytes'])}")
+        print(
+            f"existing files to verify first: {len(to_check)}, {human_bytes(report['checksum_bytes'])}"
+        )
     if not download:
         print("dry run only; add --download to fetch these exact files")
         return report

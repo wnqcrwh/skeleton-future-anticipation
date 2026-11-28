@@ -9,7 +9,7 @@ import socket
 import subprocess
 import time
 import warnings
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -30,8 +30,6 @@ from .ego_exo4d import (
     build_annotation_groups,
     build_annotation_sample_manifest,
     build_anticipation_windows,
-    build_observation_timestamps,
-    build_sample_manifest,
     calibration_manifest_sha256,
     file_sha256,
     interaction_target_key,
@@ -40,13 +38,9 @@ from .ego_exo4d import (
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
-    load_observation_pose,
     load_prototype_metadata,
     load_take_streams,
     load_usable_annotation_manifest,
-    observation_pose_coverage,
-    observation_pose_passes,
-    read_video_frames,
 )
 from .losses import SkeletonFutureLoss
 from .model import (
@@ -230,19 +224,6 @@ def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[st
     }
 
 
-def _parse_part_thresholds(values: list[str]) -> dict[str, float] | None:
-    if not values:
-        return None
-    result = {}
-    for value in values:
-        name, separator, raw = value.partition("=")
-        threshold = float(raw) if separator else float("nan")
-        if not name or not math.isfinite(threshold) or not 0 <= threshold <= 1:
-            raise ValueError("part thresholds must use METRIC=VALUE with VALUE in [0,1]")
-        result[name] = threshold
-    return result
-
-
 def _class_counts(label_ids: list[int], num_classes: int) -> torch.Tensor:
     labels = torch.tensor(label_ids, dtype=torch.long)
     if (
@@ -321,13 +302,7 @@ def _forward_loss(
     criterion: SkeletonFutureLoss,
     batch: dict[str, Any],
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    model_args = (
-        batch["exo_video"],
-        batch["tracked_pose"],
-        batch["horizon"],
-        batch["future_ego_video"],
-        batch["future_ego_valid"],
-    )
+    model_args = (batch["exo_video"], batch["tracked_pose"], batch["horizon"])
     outputs = (
         model(*model_args, scene_patch_valid=batch["scene_patch_valid"])
         if "scene_patch_valid" in batch
@@ -336,13 +311,6 @@ def _forward_loss(
     losses = criterion(
         outputs,
         batch["target"],
-        future_pose3d=batch["future_pose3d"],
-        future_pose3d_valid=batch["future_pose3d_valid"],
-        future_pose3d_boundary_index=batch["future_pose3d_boundary_index"],
-        future_pose3d_search_start_index=batch["future_pose3d_search_start_index"],
-        future_pose2d=batch["future_pose2d"],
-        future_pose2d_valid=batch["future_pose2d_valid"],
-        future_pose2d_search_start_index=batch["future_pose2d_search_start_index"],
         interaction_object_mask=batch.get("interaction_object_mask"),
         interaction_object_valid=batch.get("interaction_object_valid"),
         interaction_object_confidence=batch.get("interaction_object_confidence"),
@@ -384,21 +352,12 @@ def run_epoch(
         if max_batches is not None and batch_index >= max_batches:
             break
         batch = move_batch_to_device(raw_batch, device)
-        hand_gradient_norm = None
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
             outputs, losses = _forward_loss(model, criterion, batch)
             if training:
                 losses["loss"].backward()
-                hand_gradients = [
-                    parameter.grad.detach().square().sum()
-                    for name, parameter in model.named_parameters()
-                    if parameter.grad is not None
-                    and any(token in name for token in ("hand_", "hoi_"))
-                ]
-                if hand_gradients:
-                    hand_gradient_norm = torch.stack(hand_gradients).sum().sqrt()
                 for parameter in frozen_parameters:
                     parameter.grad = None
                 if grad_clip > 0:
@@ -445,8 +404,6 @@ def run_epoch(
             if value.ndim == 0:
                 scale = 1 if name.endswith(("_sum", "_count")) else batch_size
                 loss_sums[name] += float(value.detach()) * scale
-        if hand_gradient_norm is not None:
-            loss_sums["hand_gradient_norm"] += float(hand_gradient_norm) * batch_size
 
     counts = torch.tensor([annotations, examples, top1, top5], device=device, dtype=torch.float64)
     if dist.is_initialized():
@@ -473,13 +430,11 @@ def run_epoch(
         name: value if name.endswith(("_sum", "_count")) else value / annotations
         for name, value in loss_sums.items()
     }
-    raw_prefixes = {
-        name[: -len("_sum")] for name in loss_sums if name.endswith("_sum")
-    } & {name[: -len("_count")] for name in loss_sums if name.endswith("_count")}
+    raw_prefixes = {name[: -len("_sum")] for name in loss_sums if name.endswith("_sum")} & {
+        name[: -len("_count")] for name in loss_sums if name.endswith("_count")
+    }
     for prefix in raw_prefixes:
-        metrics[prefix] = loss_sums[f"{prefix}_sum"] / max(
-            loss_sums[f"{prefix}_count"], 1
-        )
+        metrics[prefix] = loss_sums[f"{prefix}_sum"] / max(loss_sums[f"{prefix}_count"], 1)
     metrics.update(
         {
             "top1": top1 / examples,
@@ -503,111 +458,6 @@ def run_epoch(
     return metrics
 
 
-def _build_samples(
-    annotations: Path,
-    mapping: dict[int, int],
-    streams: dict,
-    *,
-    data_root: Path,
-    body_pose_dir: Path,
-    camera_pose_dir: Path,
-    horizons: tuple[float, ...],
-    observation_frames: int,
-    model_fps: float,
-    source_pose_fps: float,
-    min_observation_frame_coverage: float,
-    min_observation_joint_coverage: float,
-    limit: int | None,
-    pose_filter_mode: str = "legacy",
-    part_thresholds: dict[str, float] | None = None,
-    video_reader=read_video_frames,
-) -> tuple[list, dict[str, int]]:
-    segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
-    windows = build_anticipation_windows(segments, observation_seconds=4.0, horizons=horizons)
-    production_groups = tuple(sorted(horizons)) == REQUIRED_HORIZONS
-    if production_groups:
-        samples = build_annotation_sample_manifest(
-            build_annotation_groups(windows),
-            streams,
-            data_root=data_root,
-            body_pose_dir=body_pose_dir,
-            camera_pose_dir=camera_pose_dir,
-            require_pose=False,
-        )
-    else:
-        # Retained only for narrow single-window diagnostics; main() rejects this mode.
-        samples = build_sample_manifest(
-            windows,
-            streams,
-            data_root=data_root,
-            body_pose_dir=body_pose_dir,
-            camera_pose_dir=camera_pose_dir,
-            require_pose=False,
-        )
-    usable = []
-    rejected: Counter[str] = Counter()
-    for item in samples:
-        horizon_samples = item.horizons if production_groups else (item,)
-        passed = []
-        reason = ""
-        for sample in horizon_samples:
-            if not sample.exo_video.is_file():
-                reason = "missing_exo_video"
-                passed.append(False)
-                continue
-            try:
-                pose = load_observation_pose(
-                    sample,
-                    num_frames=observation_frames,
-                    model_fps=model_fps,
-                    source_pose_fps=source_pose_fps,
-                )
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                reason = "invalid_pose_or_camera"
-                passed.append(False)
-                continue
-            if not observation_pose_passes(
-                pose,
-                mode=pose_filter_mode,
-                min_frame_coverage=min_observation_frame_coverage,
-                min_joint_coverage=min_observation_joint_coverage,
-                part_thresholds=part_thresholds,
-            ):
-                if pose_filter_mode == "legacy":
-                    frame_coverage, joint_coverage = observation_pose_coverage(pose)
-                    reason = (
-                        "insufficient_observation_frames"
-                        if frame_coverage < min_observation_frame_coverage
-                        else "insufficient_observation_joints"
-                        if joint_coverage < min_observation_joint_coverage
-                        else "legacy_pose_filter"
-                    )
-                else:
-                    reason = "part_aware_pose_filter"
-                passed.append(False)
-                continue
-            if production_groups:
-                try:
-                    timestamps = build_observation_timestamps(
-                        sample.window, num_frames=observation_frames, fps=model_fps
-                    )
-                    _, rgb_valid = video_reader(sample.exo_video, timestamps)
-                except (OSError, RuntimeError, ValueError):
-                    rgb_valid = torch.zeros(1, dtype=torch.bool)
-                if not bool(rgb_valid.all()):
-                    reason = "invalid_causal_exo_rgb"
-                    passed.append(False)
-                    continue
-            passed.append(True)
-        if len(passed) == len(horizon_samples) and all(passed):
-            usable.append(item)
-        else:
-            rejected[reason or "not_4_of_4_core_usable"] += 1
-    if limit is not None:
-        usable = usable[:limit]
-    return usable, dict(rejected)
-
-
 def _build_samples_from_manifest(
     manifest_path: Path,
     annotations: Path,
@@ -619,9 +469,7 @@ def _build_samples_from_manifest(
     split: str,
     contract: CorePreflightContract,
     data_root: Path,
-    body_pose_dir: Path,
-    camera_pose_dir: Path,
-    tracked_pose_dir: Path | None,
+    tracked_pose_dir: Path,
     limit: int | None,
     expected_calibration_manifest_sha256: str | None = None,
 ) -> list:
@@ -637,11 +485,13 @@ def _build_samples_from_manifest(
         expected_contract=contract,
         expected_spatial_contract=DEFAULT_SPATIAL_FRAME_CONTRACT,
     )
-    external_entries = [entry for entry in entries if entry.tracked_pose_path is not None]
-    if external_entries and len(external_entries) != len(entries):
-        raise ValueError(f"{split} manifest cannot mix official and external past pose")
-    if bool(external_entries) != (tracked_pose_dir is not None):
-        raise ValueError(f"{split} tracked-pose directory does not match its manifest")
+    if any(
+        entry.tracked_pose_path is None
+        or entry.pose_track_key is None
+        or entry.tracked_pose_sha256 is None
+        for entry in entries
+    ):
+        raise ValueError(f"{split} manifest must freeze a WholeBody133 track for every item")
     segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
     groups = build_annotation_groups(
         build_anticipation_windows(
@@ -654,16 +504,15 @@ def _build_samples_from_manifest(
         groups,
         streams,
         data_root=data_root,
-        body_pose_dir=body_pose_dir,
-        camera_pose_dir=camera_pose_dir,
-        require_pose=tracked_pose_dir is None,
     )
     by_key = {annotation_key(item.group.segment): item for item in materialized}
     selected = []
     for entry in entries:
         item = by_key.get(entry.annotation_key)
         if item is None:
-            raise ValueError(f"{split} manifest annotation cannot materialize: {entry.annotation_key}")
+            raise ValueError(
+                f"{split} manifest annotation cannot materialize: {entry.annotation_key}"
+            )
         segment = item.group.segment
         if (
             segment.take_uid != entry.take_uid
@@ -671,25 +520,24 @@ def _build_samples_from_manifest(
             or segment.target_id != entry.label_id
         ):
             raise ValueError(f"{split} manifest entry does not match the source annotation")
-        if tracked_pose_dir is not None:
-            relative_pose = Path(entry.tracked_pose_path or "")
-            tracked_pose = tracked_pose_dir / relative_pose
-            if not tracked_pose.is_file():
-                raise ValueError(f"{split} external pose is unavailable: {tracked_pose}")
-            if file_sha256(tracked_pose) != entry.tracked_pose_sha256:
-                raise ValueError(f"{split} external pose provenance has drifted")
-            item = replace(
-                item,
-                horizons=tuple(
-                    replace(
-                        sample,
-                        tracked_pose=tracked_pose,
-                        pose_track_key=entry.pose_track_key,
-                        tracked_pose_sha256=entry.tracked_pose_sha256,
-                    )
-                    for sample in item.horizons
-                ),
-            )
+        relative_pose = Path(entry.tracked_pose_path or "")
+        tracked_pose = tracked_pose_dir / relative_pose
+        if not tracked_pose.is_file():
+            raise ValueError(f"{split} external pose is unavailable: {tracked_pose}")
+        if file_sha256(tracked_pose) != entry.tracked_pose_sha256:
+            raise ValueError(f"{split} external pose provenance has drifted")
+        item = replace(
+            item,
+            horizons=tuple(
+                replace(
+                    sample,
+                    tracked_pose=tracked_pose,
+                    pose_track_key=entry.pose_track_key,
+                    tracked_pose_sha256=entry.tracked_pose_sha256,
+                )
+                for sample in item.horizons
+            ),
+        )
         missing_video = next(
             (sample.exo_video for sample in item.horizons if not sample.exo_video.is_file()), None
         )
@@ -764,10 +612,13 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "train_interaction_targets_sha256",
         "val_interaction_targets_sha256",
         "horizons",
-        "teacher_fps",
         "source_pose_fps",
         "min_observation_frame_coverage",
         "min_observation_joint_coverage",
+        "min_root_coverage",
+        "min_median_confidence",
+        "min_active_hand_coverage",
+        "max_missing_frame_gap",
         "epochs",
         "lr",
         "x3d_lr",
@@ -785,17 +636,12 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "sampling_unit",
         "base_seed",
         "required_horizons",
-        "hand_refinement",
         "ddp",
         "execution_mode",
         "train_usable_manifest_sha256",
         "val_usable_manifest_sha256",
         "preflight_contract",
         "seed",
-        "hand_select_weight",
-        "hand_wrist_weight",
-        "hand_semantic_weight",
-        "hand_pose_teacher_weight",
     )
     mismatched = [key for key in invariant_keys if previous.get(key) != current.get(key)]
     if mismatched:
@@ -906,12 +752,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-annotations", type=Path, required=True)
     parser.add_argument("--train-usable-manifest", type=Path, required=True)
     parser.add_argument("--val-usable-manifest", type=Path, required=True)
-    parser.add_argument("--train-body-pose-dir", type=Path, required=True)
-    parser.add_argument("--train-camera-pose-dir", type=Path, required=True)
-    parser.add_argument("--val-body-pose-dir", type=Path, required=True)
-    parser.add_argument("--val-camera-pose-dir", type=Path, required=True)
-    parser.add_argument("--train-tracked-pose-dir", type=Path)
-    parser.add_argument("--val-tracked-pose-dir", type=Path)
+    parser.add_argument("--train-tracked-pose-dir", type=Path, required=True)
+    parser.add_argument("--val-tracked-pose-dir", type=Path, required=True)
     parser.add_argument("--prototypes", type=Path, required=True)
     parser.add_argument("--train-interaction-targets", type=Path)
     parser.add_argument("--val-interaction-targets", type=Path)
@@ -921,7 +763,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--annotations-per-gpu", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, dest="legacy_batch_size")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--x3d-lr", type=float, default=3e-5)
@@ -929,19 +770,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grounding-weight", type=float, default=0.0)
-    parser.add_argument("--hand-refinement", choices=("none", "rgb-forecast"), default="none")
-    parser.add_argument("--hand-select-weight", type=float, default=0.1)
-    parser.add_argument("--hand-wrist-weight", type=float, default=0.2)
-    parser.add_argument("--hand-semantic-weight", type=float, default=0.2)
-    parser.add_argument("--train-hand-pose-dir", type=Path)
-    parser.add_argument("--val-hand-pose-dir", type=Path)
-    parser.add_argument("--hand-pose-teacher-weight", type=float, default=0.0)
-    parser.add_argument("--teacher-fps", type=float, default=10.0)
-    parser.add_argument("--source-pose-fps", type=float, default=30.0)
+    parser.add_argument("--source-pose-fps", type=float, default=15.0)
     parser.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
     parser.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
-    parser.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
-    parser.add_argument("--part-threshold", action="append", default=[])
+    parser.add_argument("--min-root-coverage", type=float, default=0.5)
+    parser.add_argument("--min-median-confidence", type=float, default=0.3)
+    parser.add_argument("--min-active-hand-coverage", type=float, default=0.1)
+    parser.add_argument("--max-missing-frame-gap", type=int, default=6)
     parser.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
     parser.add_argument("--limit-train-samples", type=int)
     parser.add_argument("--limit-val-samples", type=int)
@@ -970,12 +805,16 @@ def _resolve_pinned_dinov2_repo(repo: str, source: str, revision: str) -> str:
     if source != "local":
         raise ValueError("dinov2 source must be github or local")
     try:
-        local_revision = subprocess.run(
-            ["git", "-C", repo, "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip().lower()
+        local_revision = (
+            subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            .stdout.strip()
+            .lower()
+        )
     except (OSError, subprocess.CalledProcessError) as error:
         raise ValueError("local DINOv2 repository must expose a Git commit") from error
     if local_revision != normalized_revision:
@@ -984,44 +823,27 @@ def _resolve_pinned_dinov2_repo(repo: str, source: str, revision: str) -> str:
 
 
 def _train_worker(args: argparse.Namespace) -> None:
-    if args.legacy_batch_size is not None:
-        if args.annotations_per_gpu != 1:
-            raise ValueError("use only --annotations-per-gpu")
-        args.annotations_per_gpu = args.legacy_batch_size
     if (
         min(args.epochs, args.annotations_per_gpu) < 1
         or args.workers < 0
         or args.freeze_x3d_epochs < 0
     ):
-        raise ValueError("epochs and batch size must be positive; workers must be non-negative")
+        raise ValueError(
+            "epochs and annotations-per-gpu must be positive; workers must be non-negative"
+        )
     if (
-        min(args.lr, args.x3d_lr, args.teacher_fps, args.source_pose_fps) <= 0
+        min(args.lr, args.x3d_lr, args.source_pose_fps) <= 0
         or min(args.weight_decay, args.grad_clip) < 0
     ):
         raise ValueError("optimizer options are invalid")
     if args.grounding_weight > 0 and args.train_interaction_targets is None:
         raise ValueError("positive grounding weight requires train interaction targets")
-    if (
-        min(
-            args.hand_select_weight,
-            args.hand_wrist_weight,
-            args.hand_semantic_weight,
-            args.hand_pose_teacher_weight,
-        )
-        < 0
-    ):
-        raise ValueError("hand loss weights must be non-negative")
-    if args.train_hand_pose_dir is not None or args.val_hand_pose_dir is not None:
-        raise ValueError(
-            "hand pose directories were supplied, but the optional HandPose loader is not implemented"
-        )
-    if args.hand_pose_teacher_weight:
-        raise ValueError(
-            "the optional 42-point HandPose API is reserved but its teacher encoder is not enabled"
-        )
     pose_coverage = (
         args.min_observation_frame_coverage,
         args.min_observation_joint_coverage,
+        args.min_root_coverage,
+        args.min_median_confidence,
+        args.min_active_hand_coverage,
     )
     if any(not 0 <= value <= 1 for value in pose_coverage):
         raise ValueError("observation pose coverage thresholds must be in [0, 1]")
@@ -1029,15 +851,14 @@ def _train_worker(args: argparse.Namespace) -> None:
     horizons = tuple(sorted(float(value) for value in args.horizons))
     if horizons != REQUIRED_HORIZONS:
         raise ValueError(f"training requires exactly the four horizons {REQUIRED_HORIZONS}")
-    part_thresholds = _parse_part_thresholds(args.part_threshold)
-    if args.pose_filter_mode == "part-aware" and not part_thresholds:
-        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
+    if args.max_missing_frame_gap < 0:
+        raise ValueError("max_missing_frame_gap must be non-negative")
     distributed = initialize_distributed(args.device)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = distributed.device
     mapping = load_label_mapping(args.label_mapping)
-    config = SkeletonFutureConfig(num_classes=len(mapping), hand_refinement=args.hand_refinement)
+    config = SkeletonFutureConfig(num_classes=len(mapping))
     mapping_sha256 = file_sha256(args.label_mapping)
     mapping_metadata_path = args.label_mapping.with_suffix(
         args.label_mapping.suffix + ".metadata.json"
@@ -1049,8 +870,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         mapping_metadata.get("stage") != "final_usable_vocabulary"
         or mapping_metadata.get("source_split") != "train"
         or mapping_metadata.get("mapping_sha256") != mapping_sha256
-        or mapping_metadata.get("train_annotations_sha256")
-        != file_sha256(args.train_annotations)
+        or mapping_metadata.get("train_annotations_sha256") != file_sha256(args.train_annotations)
         or mapping_metadata.get("takes_sha256") != file_sha256(args.takes)
         or mapping_metadata.get("num_classes") != len(mapping)
         or not isinstance(mapping_metadata.get("calibration_manifest_sha256"), str)
@@ -1061,8 +881,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         mapping_metadata.get("preflight_contract", {})
     )
     if any(
-        mapping_metadata.get(name) != value
-        for name, value in mapping_contract.to_dict().items()
+        mapping_metadata.get(name) != value for name, value in mapping_contract.to_dict().items()
     ):
         raise ValueError("final mapping contains inconsistent preflight contract metadata")
     mapping_spatial_contract = SpatialFrameContract.from_mapping(
@@ -1075,10 +894,12 @@ def _train_worker(args: argparse.Namespace) -> None:
         observation_frames=config.observation_frames,
         model_fps=float(config.fps),
         source_pose_fps=float(args.source_pose_fps),
-        pose_filter_mode=args.pose_filter_mode,
         min_observation_frame_coverage=float(args.min_observation_frame_coverage),
         min_observation_joint_coverage=float(args.min_observation_joint_coverage),
-        part_thresholds=part_thresholds,
+        min_root_coverage=float(args.min_root_coverage),
+        min_median_confidence=float(args.min_median_confidence),
+        min_active_hand_coverage=float(args.min_active_hand_coverage),
+        max_missing_frame_gap=args.max_missing_frame_gap,
         min_usable_annotation_count=mapping_contract.min_usable_annotation_count,
     )
     if current_contract != mapping_contract:
@@ -1107,13 +928,9 @@ def _train_worker(args: argparse.Namespace) -> None:
         split="train",
         contract=current_contract,
         data_root=args.data_root,
-        body_pose_dir=args.train_body_pose_dir,
-        camera_pose_dir=args.train_camera_pose_dir,
         tracked_pose_dir=args.train_tracked_pose_dir,
         limit=args.limit_train_samples,
-        expected_calibration_manifest_sha256=mapping_metadata[
-            "calibration_manifest_sha256"
-        ],
+        expected_calibration_manifest_sha256=mapping_metadata["calibration_manifest_sha256"],
     )
     val_samples = _build_samples_from_manifest(
         args.val_usable_manifest,
@@ -1125,8 +942,6 @@ def _train_worker(args: argparse.Namespace) -> None:
         split="val",
         contract=current_contract,
         data_root=args.data_root,
-        body_pose_dir=args.val_body_pose_dir,
-        camera_pose_dir=args.val_camera_pose_dir,
         tracked_pose_dir=args.val_tracked_pose_dir,
         limit=args.limit_val_samples,
     )
@@ -1186,11 +1001,9 @@ def _train_worker(args: argparse.Namespace) -> None:
         interaction_targets=train_targets,
         observation_frames=config.observation_frames,
         model_fps=config.fps,
-        teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
         min_pose_confidence=config.min_pose_confidence,
         scout_frames=config.scout_frames,
-        hand_pose_dir=args.train_hand_pose_dir,
     )
     val_dataset = EgoExo4DAnticipationDataset(
         val_samples,
@@ -1200,11 +1013,9 @@ def _train_worker(args: argparse.Namespace) -> None:
         interaction_targets=val_targets,
         observation_frames=config.observation_frames,
         model_fps=config.fps,
-        teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
         min_pose_confidence=config.min_pose_confidence,
         scout_frames=config.scout_frames,
-        hand_pose_dir=args.val_hand_pose_dir,
     )
     loader_options = {
         "batch_size": args.annotations_per_gpu,
@@ -1237,9 +1048,7 @@ def _train_worker(args: argparse.Namespace) -> None:
     if steps_per_epoch < 1:
         raise ValueError("training set is smaller than one complete global annotation batch")
     optimizer_updates_per_epoch = (
-        steps_per_epoch
-        if args.max_batches is None
-        else min(steps_per_epoch, args.max_batches)
+        steps_per_epoch if args.max_batches is None else min(steps_per_epoch, args.max_batches)
     )
     train_loader = DataLoader(
         train_dataset,
@@ -1287,17 +1096,9 @@ def _train_worker(args: argparse.Namespace) -> None:
     ).to(device)
     train_criterion = SkeletonFutureLoss(
         grounding_weight=args.grounding_weight,
-        teacher_fps=args.teacher_fps,
-        hand_select_weight=args.hand_select_weight,
-        hand_wrist_weight=args.hand_wrist_weight,
-        hand_semantic_weight=args.hand_semantic_weight,
     ).to(device)
     val_criterion = SkeletonFutureLoss(
         grounding_weight=args.grounding_weight if val_targets is not None else 0.0,
-        teacher_fps=args.teacher_fps,
-        hand_select_weight=args.hand_select_weight,
-        hand_wrist_weight=args.hand_wrist_weight,
-        hand_semantic_weight=args.hand_semantic_weight,
         distributed_backward=False,
     ).to(device)
 

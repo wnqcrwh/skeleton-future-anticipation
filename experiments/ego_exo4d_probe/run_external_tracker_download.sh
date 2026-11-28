@@ -59,7 +59,8 @@ done
 
 if [[ "$metadata_ready" == "0" ]]; then
   metadata_command=(
-    "$LAB22" download egoexo4d
+    "$DOWNLOAD_PYTHON" experiments/ego_exo4d_probe/lab22_route.py
+    download egoexo4d
     -o "$DATA_ROOT"
     --parts annotations metadata
     --benchmarks keystep

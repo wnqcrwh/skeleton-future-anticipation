@@ -5,13 +5,13 @@ import csv
 import json
 import math
 import os
-import random
-import warnings
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -30,30 +30,27 @@ from .ego_exo4d import (
     build_anticipation_windows,
     build_exo_spatial_transform,
     build_observation_timestamps,
-    build_sample_manifest,
     calibration_manifest_sha256,
     detections_to_patch_targets,
     file_sha256,
     interaction_target_key,
-    load_egopose_2d,
     load_interaction_target_artifact,
     load_keystep_segments,
     load_label_descriptions,
     load_label_mapping,
-    load_observation_pose,
-    load_observation_pose_coverage,
     load_take_streams,
     load_usable_annotation_manifest,
-    observation_pose_passes,
-    observation_pose_quality,
     read_video_frames,
     stable_text_detections,
 )
+from .external_pose import (
+    EXTERNAL_POSE_FORMAT_VERSION,
+    external_pose_passes,
+    load_wholebody_track,
+)
 from .spatial import (
     DEFAULT_SPATIAL_FRAME_CONTRACT,
-    ExoSpatialTransform,
     SpatialFrameContract,
-    load_exo_camera_calibration,
     patch_valid_mask,
 )
 from .temporal import scout_frame_indices
@@ -105,9 +102,7 @@ def _validate_final_mapping(path: Path) -> dict[str, Any]:
     calibration_hash = metadata.get("calibration_manifest_sha256")
     if not isinstance(calibration_hash, str) or len(calibration_hash) != 64:
         raise ValueError("final mapping calibration provenance is missing")
-    spatial_contract = SpatialFrameContract.from_mapping(
-        metadata.get("spatial_frame_contract", {})
-    )
+    spatial_contract = SpatialFrameContract.from_mapping(metadata.get("spatial_frame_contract", {}))
     if spatial_contract != DEFAULT_SPATIAL_FRAME_CONTRACT:
         raise ValueError("final mapping spatial frame contract is unsupported")
     contract_dict = contract.to_dict()
@@ -126,10 +121,12 @@ def _preflight_contract(
         observation_frames=config.observation_frames,
         model_fps=float(config.fps),
         source_pose_fps=float(args.source_pose_fps),
-        pose_filter_mode=args.pose_filter_mode,
         min_observation_frame_coverage=float(args.min_observation_frame_coverage),
         min_observation_joint_coverage=float(args.min_observation_joint_coverage),
-        part_thresholds=_parse_part_thresholds(args.part_threshold),
+        min_root_coverage=float(args.min_root_coverage),
+        min_median_confidence=float(args.min_median_confidence),
+        min_active_hand_coverage=float(args.min_active_hand_coverage),
+        max_missing_frame_gap=int(args.max_missing_frame_gap),
         min_usable_annotation_count=args.min_count,
     )
 
@@ -145,6 +142,14 @@ def _write_usable_manifest(
     samples: Sequence[EgoExo4DAnnotationSample],
     step_to_label: dict[int, int] | None = None,
 ) -> None:
+    if any(
+        not item.horizons
+        or item.horizons[0].tracked_pose is None
+        or item.horizons[0].pose_track_key is None
+        or item.horizons[0].tracked_pose_sha256 is None
+        for item in samples
+    ):
+        raise ValueError("usable manifests require a frozen WholeBody133 artifact per annotation")
     entries = [
         {
             "annotation_key": annotation_key(item.group.segment),
@@ -155,9 +160,9 @@ def _write_usable_manifest(
                 if step_to_label is None
                 else step_to_label[item.group.segment.step_unique_id]
             ),
-            "tracked_pose_path": None,
-            "pose_track_key": None,
-            "tracked_pose_sha256": None,
+            "tracked_pose_path": item.horizons[0].tracked_pose.name,
+            "pose_track_key": item.horizons[0].pose_track_key,
+            "tracked_pose_sha256": item.horizons[0].tracked_pose_sha256,
         }
         for item in sorted(samples, key=lambda item: annotation_key(item.group.segment))
     ]
@@ -178,38 +183,6 @@ def _write_usable_manifest(
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def _require_visual_inputs_for_samples(
-    samples: Sequence[EgoExo4DAnnotationSample],
-) -> None:
-    """Require visual inputs only after pose-qualified class pruning."""
-
-    samples_by_take = {
-        item.group.segment.take_uid: item.horizons[0]
-        for item in samples
-        if item.horizons
-    }
-    missing: list[str] = []
-    for take_uid, sample in sorted(samples_by_take.items()):
-        required = [("exo RGB", sample.exo_video)]
-        if sample.exo_calibration is None:
-            missing.append(f"{take_uid}: exo calibration path")
-        else:
-            required.append(("exo calibration", sample.exo_calibration))
-        missing.extend(
-            f"{take_uid}: {name} ({path})" for name, path in required if not path.is_file()
-        )
-    if missing:
-        preview = "\n".join(missing[:20])
-        suffix = f"\n... and {len(missing) - 20} more" if len(missing) > 20 else ""
-        raise FileNotFoundError(f"pose-qualified visual inputs are incomplete:\n{preview}{suffix}")
-    for sample in samples_by_take.values():
-        load_exo_camera_calibration(
-            sample.exo_calibration,
-            0,
-            sample.exo_camera,
-        )
 
 
 def _encode_text(
@@ -477,123 +450,71 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
     print(json.dumps({"output": str(args.output), "num_classes": len(selected)}))
 
 
-def _quantile_summary(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, float]]:
-    if not rows:
-        return {}
-    names = [name for name in rows[0] if name.endswith("coverage") or name.startswith("mean_")]
-    quantiles = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90)
-    labels = ("p05", "p10", "p25", "median", "p75", "p90")
-    return {
-        name: {
-            label: float(torch.quantile(torch.tensor([row[name] for row in rows]), quantile))
-            for label, quantile in zip(labels, quantiles, strict=True)
-        }
-        for name in names
-    }
-
-
-def _pose_preflight(
-    samples: Sequence[EgoExo4DAnnotationSample],
-    *,
-    observation_frames: int,
-    model_fps: float,
-    source_pose_fps: float,
-    filter_mode: str,
-    min_frame_coverage: float,
-    min_joint_coverage: float,
-    part_thresholds: dict[str, float] | None,
-) -> tuple[list[EgoExo4DAnnotationSample], list[dict[str, Any]], Counter[str]]:
-    qualified: list[EgoExo4DAnnotationSample] = []
-    audit_rows: list[dict[str, Any]] = []
-    rejected: Counter[str] = Counter()
-    for item in samples:
-        passes = []
-        for sample in item.horizons:
-            try:
-                pose = load_observation_pose_coverage(
-                    sample,
-                    num_frames=observation_frames,
-                    model_fps=model_fps,
-                    source_pose_fps=source_pose_fps,
-                )
-                quality = observation_pose_quality(pose)
-                passed = observation_pose_passes(
-                    pose,
-                    mode=filter_mode,
-                    min_frame_coverage=min_frame_coverage,
-                    min_joint_coverage=min_joint_coverage,
-                    part_thresholds=part_thresholds,
-                )
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                quality = {
-                    "frame_any_joint_coverage": 0.0,
-                    "overall_joint_coverage": 0.0,
-                    "bilateral_hip_coverage": 0.0,
-                    "bilateral_shoulder_coverage": 0.0,
-                    "root_support_coverage": 0.0,
-                    "torso_coverage": 0.0,
-                    "left_arm_chain_coverage": 0.0,
-                    "right_arm_chain_coverage": 0.0,
-                    "left_leg_chain_coverage": 0.0,
-                    "right_leg_chain_coverage": 0.0,
-                    "left_wrist_coverage": 0.0,
-                    "right_wrist_coverage": 0.0,
-                    "mean_valid_parts_per_frame": 0.0,
-                }
-                passed = False
-            audit_rows.append(
-                {
-                    "annotation_key": annotation_key(item.group.segment),
-                    "take_uid": item.group.segment.take_uid,
-                    "step_unique_id": item.group.segment.step_unique_id,
-                    "horizon": sample.window.horizon,
-                    "passed": passed,
-                    **quality,
-                }
-            )
-            passes.append(passed)
-        if len(passes) == len(REQUIRED_HORIZONS) and all(passes):
-            qualified.append(item)
-        else:
-            rejected["not_4_of_4_raw_pose_qualified"] += 1
-    return qualified, audit_rows, rejected
-
-
 def _formal_spatial_preflight(
     samples: Sequence[EgoExo4DAnnotationSample],
     contract: CorePreflightContract,
-) -> tuple[list[EgoExo4DAnnotationSample], Counter[str]]:
-    """Require formal model-space pose and exact RGB for all four horizons."""
+    tracked_pose_dir: Path,
+) -> tuple[list[EgoExo4DAnnotationSample], Counter[str], list[dict[str, Any]]]:
+    """Require one provenance-frozen WholeBody133 track and RGB for all horizons."""
 
     usable: list[EgoExo4DAnnotationSample] = []
     rejected: Counter[str] = Counter()
+    audit_rows: list[dict[str, Any]] = []
+    track_cache: dict[str, tuple[dict[str, Any], tuple[int, int], float] | None] = {}
     for item in samples:
-        spatial_pose_passes = []
-        for sample in item.horizons:
-            try:
-                pose = load_observation_pose(
-                    sample,
-                    num_frames=contract.observation_frames,
-                    model_fps=contract.model_fps,
-                    source_pose_fps=contract.source_pose_fps,
-                )
-                passed = observation_pose_passes(
-                    pose,
-                    mode=contract.pose_filter_mode,
-                    min_frame_coverage=contract.min_observation_frame_coverage,
-                    min_joint_coverage=contract.min_observation_joint_coverage,
-                    part_thresholds=contract.part_thresholds,
-                )
-            except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
-                passed = False
-            spatial_pose_passes.append(passed)
-        if len(spatial_pose_passes) != len(REQUIRED_HORIZONS) or not all(
-            spatial_pose_passes
-        ):
-            rejected["not_4_of_4_spatial_pose_usable"] += 1
+        segment = item.group.segment
+        base_row = {
+            "annotation_key": annotation_key(segment),
+            "take_uid": segment.take_uid,
+            "step_unique_id": segment.step_unique_id,
+        }
+        take_uid = item.group.segment.take_uid
+        tracked_pose = tracked_pose_dir / f"{take_uid}.npz"
+        sidecar = tracked_pose.with_suffix(tracked_pose.suffix + ".json")
+        if not tracked_pose.is_file() or not sidecar.is_file():
+            rejected["missing_wholebody133_track"] += 1
+            audit_rows.append({**base_row, "usable": False, "reason": "missing_wholebody133_track"})
             continue
+        if take_uid not in track_cache:
+            try:
+                provenance = json.loads(sidecar.read_text(encoding="utf-8"))
+                model = provenance.get("model")
+                source_video = item.horizons[0].exo_video
+                if (
+                    provenance.get("take_uid") != take_uid
+                    or provenance.get("format_version") != EXTERNAL_POSE_FORMAT_VERSION
+                    or provenance.get("artifact_sha256") != file_sha256(tracked_pose)
+                    or provenance.get("video_sha256") != file_sha256(source_video)
+                    or provenance.get("execution_provider") != "CUDAExecutionProvider"
+                    or provenance.get("passed") is not True
+                    or not isinstance(provenance.get("track_key"), str)
+                    or not provenance["track_key"]
+                    or not isinstance(model, dict)
+                    or model.get("keypoints") != 133
+                ):
+                    raise ValueError("tracker provenance does not match the formal input contract")
+                with np.load(tracked_pose, allow_pickle=False) as artifact:
+                    image_size = tuple(int(value) for value in artifact["image_size"].tolist())
+                    source_fps = float(artifact["source_fps"])
+                if not math.isclose(source_fps, contract.source_pose_fps, abs_tol=1e-6):
+                    raise ValueError("tracker FPS differs from the frozen contract")
+                track_cache[take_uid] = (provenance, image_size, source_fps)
+            except (IndexError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                track_cache[take_uid] = None
+        track_state = track_cache[take_uid]
+        if track_state is None:
+            rejected["invalid_wholebody133_provenance"] += 1
+            audit_rows.append(
+                {
+                    **base_row,
+                    "usable": False,
+                    "reason": "invalid_wholebody133_provenance",
+                }
+            )
+            continue
+        provenance, image_size, source_fps = track_state
 
-        decoded = []
+        horizon_passes = []
         for sample in item.horizons:
             try:
                 timestamps = build_observation_timestamps(
@@ -601,21 +522,56 @@ def _formal_spatial_preflight(
                     num_frames=contract.observation_frames,
                     fps=contract.model_fps,
                 )
-                frames, valid = read_video_frames(sample.exo_video, timestamps)
-                build_exo_spatial_transform(
-                    sample,
-                    timestamps[0],
+                frames, rgb_valid = read_video_frames(sample.exo_video, timestamps)
+                spatial_transform = build_exo_spatial_transform(
+                    sample, timestamps[0], source_fps=contract.source_pose_fps
+                )
+                spatial_transform.transform_frames(frames)
+                pose = load_wholebody_track(
+                    tracked_pose,
+                    timestamps,
                     source_fps=contract.source_pose_fps,
-                ).transform_frames(frames)
-                passed = bool(valid.all())
-            except (OSError, RuntimeError, TypeError, ValueError):
+                    spatial_transform=spatial_transform,
+                    image_size=image_size,
+                )
+                passed = bool(rgb_valid.all()) and external_pose_passes(
+                    pose,
+                    min_frame_coverage=contract.min_observation_frame_coverage,
+                    min_joint_coverage=contract.min_observation_joint_coverage,
+                    min_root_coverage=contract.min_root_coverage,
+                    min_median_confidence=contract.min_median_confidence,
+                    min_active_hand_coverage=contract.min_active_hand_coverage,
+                    max_missing_frame_gap=contract.max_missing_frame_gap,
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
                 passed = False
-            decoded.append(passed)
-        if len(decoded) == len(REQUIRED_HORIZONS) and all(decoded):
-            usable.append(item)
-        else:
-            rejected["not_4_of_4_rgb_decodable"] += 1
-    return usable, rejected
+            horizon_passes.append(passed)
+        if len(horizon_passes) != len(REQUIRED_HORIZONS) or not all(horizon_passes):
+            rejected["not_4_of_4_wholebody133_rgb_usable"] += 1
+            audit_rows.append(
+                {
+                    **base_row,
+                    "usable": False,
+                    "reason": "not_4_of_4_wholebody133_rgb_usable",
+                }
+            )
+            continue
+        usable.append(
+            replace(
+                item,
+                horizons=tuple(
+                    replace(
+                        sample,
+                        tracked_pose=tracked_pose,
+                        pose_track_key=provenance["track_key"],
+                        tracked_pose_sha256=provenance["artifact_sha256"],
+                    )
+                    for sample in item.horizons
+                ),
+            )
+        )
+        audit_rows.append({**base_row, "usable": True, "reason": "passed"})
+    return usable, rejected, audit_rows
 
 
 def _write_csv(path: Path, rows: Sequence[dict[str, Any]], fieldnames: Sequence[str]) -> None:
@@ -626,200 +582,8 @@ def _write_csv(path: Path, rows: Sequence[dict[str, Any]], fieldnames: Sequence[
         writer.writerows(rows)
 
 
-def _parse_part_thresholds(values: Sequence[str]) -> dict[str, float] | None:
-    if not values:
-        return None
-    thresholds: dict[str, float] = {}
-    for value in values:
-        name, separator, raw_threshold = value.partition("=")
-        if not separator or not name:
-            raise ValueError("part thresholds must use METRIC=VALUE")
-        threshold = float(raw_threshold)
-        if not math.isfinite(threshold) or not 0 <= threshold <= 1:
-            raise ValueError("part thresholds must be finite values in [0,1]")
-        thresholds[name] = threshold
-    return thresholds
-
-
-def _select_takes_command(args: argparse.Namespace) -> None:
-    """Run pose-only 4/4 preflight and emit audit-driven candidate takes."""
-
-    _validate_candidate_mapping(
-        args.label_mapping,
-        train_annotations=args.data_root / "annotations/keystep_train.json",
-    )
-    mapping = load_label_mapping(args.label_mapping)
-    config = SkeletonFutureConfig(num_classes=len(mapping))
-    streams = load_take_streams(args.data_root / "takes.json")
-    horizons = tuple(sorted(float(value) for value in args.horizons))
-    if horizons != REQUIRED_HORIZONS:
-        warnings.warn(
-            "non-production diagnostic selection does not create a usable vocabulary; "
-            f"production requires {REQUIRED_HORIZONS}",
-            stacklevel=2,
-        )
-        diagnostic_report: dict[str, Any] = {"splits": {}}
-        for split in args.splits:
-            annotations = args.data_root / f"annotations/keystep_{split}.json"
-            segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
-            samples = build_sample_manifest(
-                build_anticipation_windows(
-                    segments,
-                    observation_seconds=config.observation_frames / config.fps,
-                    horizons=horizons,
-                ),
-                streams,
-                data_root=args.data_root,
-                body_pose_dir=args.data_root / f"annotations/ego_pose/{split}/body/annotation",
-                camera_pose_dir=args.data_root / f"annotations/ego_pose/{split}/camera_pose",
-                require_pose=True,
-            )
-            selected = set()
-            for sample in samples:
-                try:
-                    pose = load_observation_pose_coverage(
-                        sample,
-                        num_frames=config.observation_frames,
-                        model_fps=config.fps,
-                        source_pose_fps=args.source_pose_fps,
-                    )
-                    if observation_pose_passes(
-                        pose,
-                        min_frame_coverage=args.min_observation_frame_coverage,
-                        min_joint_coverage=args.min_observation_joint_coverage,
-                    ):
-                        selected.add(sample.window.segment.take_uid)
-                except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                    pass
-            args.output_dir.mkdir(parents=True, exist_ok=True)
-            (args.output_dir / f"{split}_take_uids.txt").write_text(
-                "\n".join(sorted(selected)) + "\n", encoding="utf-8"
-            )
-            diagnostic_report["splits"][split] = {
-                "takes_with_pose_files": len(
-                    {sample.window.segment.take_uid for sample in samples}
-                ),
-                "selected_takes": len(selected),
-            }
-        (args.output_dir / "take_selection.json").write_text(
-            json.dumps(diagnostic_report, indent=2), encoding="utf-8"
-        )
-        return
-    part_thresholds = _parse_part_thresholds(args.part_threshold)
-    if args.pose_filter_mode == "part-aware" and not part_thresholds:
-        raise ValueError("part-aware mode requires audit-derived --part-threshold values")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    report: dict[str, Any] = {
-        "mapping_sha256": file_sha256(args.label_mapping),
-        "takes_sha256": file_sha256(args.data_root / "takes.json"),
-        "horizons": list(REQUIRED_HORIZONS),
-        "observation_frames": config.observation_frames,
-        "model_fps": float(config.fps),
-        "source_pose_fps": float(args.source_pose_fps),
-        "min_observation_frame_coverage": float(args.min_observation_frame_coverage),
-        "min_observation_joint_coverage": float(args.min_observation_joint_coverage),
-        "pose_filter_mode": args.pose_filter_mode,
-        "part_thresholds": part_thresholds,
-        "splits": {},
-    }
-
-    if "train" not in args.splits:
-        raise ValueError("pose preflight must include train so validation cannot select classes")
-    ordered_splits = ("train", *(split for split in args.splits if split != "train"))
-    train_allowed_step_ids: set[int] | None = None
-    for split in ordered_splits:
-        annotations = args.data_root / f"annotations/keystep_{split}.json"
-        body_pose_dir = args.data_root / f"annotations/ego_pose/{split}/body/annotation"
-        camera_pose_dir = args.data_root / f"annotations/ego_pose/{split}/camera_pose"
-        segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
-        windows = build_anticipation_windows(
-            segments,
-            observation_seconds=config.observation_frames / config.fps,
-            horizons=REQUIRED_HORIZONS,
-        )
-        groups = build_annotation_groups(windows)
-        samples = build_annotation_sample_manifest(
-            groups,
-            streams,
-            data_root=args.data_root,
-            body_pose_dir=body_pose_dir,
-            camera_pose_dir=camera_pose_dir,
-            require_pose=True,
-        )
-        candidate_takes = {sample.group.segment.take_uid for sample in samples}
-        qualified, audit_rows, rejected = _pose_preflight(
-            samples,
-            observation_frames=config.observation_frames,
-            model_fps=config.fps,
-            source_pose_fps=args.source_pose_fps,
-            filter_mode=args.pose_filter_mode,
-            min_frame_coverage=args.min_observation_frame_coverage,
-            min_joint_coverage=args.min_observation_joint_coverage,
-            part_thresholds=part_thresholds,
-        )
-        if split == "train":
-            pose_counts = Counter(item.group.segment.step_unique_id for item in qualified)
-            train_allowed_step_ids = {
-                step_id for step_id, count in pose_counts.items() if count >= args.min_count
-            }
-        if train_allowed_step_ids is None:
-            raise ValueError("train must be processed before validation")
-        qualified = [
-            item
-            for item in qualified
-            if item.group.segment.step_unique_id in train_allowed_step_ids
-        ]
-        selected_takes = {item.group.segment.take_uid for item in qualified}
-
-        selected = sorted(selected_takes)
-        if not selected:
-            raise ValueError(f"no {split} take passes the observation-pose preflight")
-        output = args.output_dir / (
-            "candidate_take_uids.txt" if split == "train" else "val_candidate_take_uids.txt"
-        )
-        output.write_text("\n".join(selected) + "\n", encoding="utf-8")
-        audit_output = args.output_dir / f"pose_quality_audit_{split}.csv"
-        _write_csv(audit_output, audit_rows, tuple(audit_rows[0]) if audit_rows else ())
-        summary_output = args.output_dir / f"pose_quality_summary_{split}.json"
-        summary_output.write_text(
-            json.dumps(_quantile_summary(audit_rows), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        if split == "train":
-            stats_rows = [
-                {
-                    "step_unique_id": step_id,
-                    "pose_qualified_count": count,
-                    "retained": step_id in train_allowed_step_ids,
-                }
-                for step_id, count in sorted(pose_counts.items())
-            ]
-            _write_csv(
-                args.output_dir / "pose_qualified_class_stats.csv",
-                stats_rows,
-                ("step_unique_id", "pose_qualified_count", "retained"),
-            )
-        report["splits"][split] = {
-            "annotations_sha256": file_sha256(annotations),
-            "mapped_segments": len(segments),
-            "candidate_windows": len(windows),
-            "candidate_annotation_groups": len(groups),
-            "takes_with_pose_files": len(candidate_takes),
-            "pose_qualified_annotations": len(qualified),
-            "selected_takes": len(selected),
-            "rejected": dict(rejected),
-            "audit": str(audit_output),
-            "summary": str(summary_output),
-            "output": str(output),
-        }
-
-    metadata = args.output_dir / "take_selection.json"
-    metadata.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps({"metadata": str(metadata), **report["splits"]}, ensure_ascii=False))
-
-
 def _final_mapping_command(args: argparse.Namespace) -> None:
-    """Build the train-only vocabulary from exact 4/4 RGB+pose usable annotations."""
+    """Build the train vocabulary from 4/4 RGB + WholeBody133 usable annotations."""
 
     _validate_candidate_mapping(
         args.candidate_label_mapping, train_annotations=args.train_annotations
@@ -845,36 +609,12 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         groups,
         streams,
         data_root=args.data_root,
-        body_pose_dir=args.train_body_pose_dir,
-        camera_pose_dir=args.train_camera_pose_dir,
-        require_pose=True,
     )
-    pose_qualified, _, rejected = _pose_preflight(
-        samples,
-        observation_frames=contract.observation_frames,
-        model_fps=contract.model_fps,
-        source_pose_fps=contract.source_pose_fps,
-        filter_mode=contract.pose_filter_mode,
-        min_frame_coverage=contract.min_observation_frame_coverage,
-        min_joint_coverage=contract.min_observation_joint_coverage,
-        part_thresholds=contract.part_thresholds,
+    usable, rejected, audit_rows = _formal_spatial_preflight(
+        samples, contract, args.tracked_pose_dir
     )
-    pose_counts = Counter(item.group.segment.step_unique_id for item in pose_qualified)
-    retained_pose_step_ids = {
-        step_id
-        for step_id, count in pose_counts.items()
-        if count >= contract.min_usable_annotation_count
-    }
-    if not retained_pose_step_ids:
-        raise ValueError("no class has enough 4/4 pose-qualified train annotations")
-    pose_qualified = [
-        item
-        for item in pose_qualified
-        if item.group.segment.step_unique_id in retained_pose_step_ids
-    ]
-    _require_visual_inputs_for_samples(pose_qualified)
-    usable, formal_rejected = _formal_spatial_preflight(pose_qualified, contract)
-    rejected.update(formal_rejected)
+    audit_path = args.output.parent / "final_train_qc.csv"
+    _write_csv(audit_path, audit_rows, tuple(audit_rows[0]) if audit_rows else ())
 
     usable_counts = Counter(item.group.segment.step_unique_id for item in usable)
     selected = sorted(
@@ -899,7 +639,7 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
             "step_name": names[step_id].most_common(1)[0][0],
             "scenario_name": scenarios[step_id].most_common(1)[0][0],
             "raw_count": raw_counts[step_id],
-            "pose_qualified_count": pose_counts[step_id],
+            "wholebody133_qualified_count": usable_counts[step_id],
             "usable_annotation_count": usable_counts[step_id],
             "unique_train_takes": len(takes[step_id]),
         }
@@ -907,9 +647,7 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
     ]
     _write_csv(args.output, rows, tuple(rows[0]))
     selected_set = set(selected)
-    final_usable = [
-        item for item in usable if item.group.segment.step_unique_id in selected_set
-    ]
+    final_usable = [item for item in usable if item.group.segment.step_unique_id in selected_set]
     final_step_to_label = {step_id: label_id for label_id, step_id in enumerate(selected)}
     metadata = {
         "stage": "final_usable_vocabulary",
@@ -923,6 +661,8 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         **contract.to_dict(),
         "mapping_sha256": file_sha256(args.output),
         "num_classes": len(rows),
+        "tracked_pose_dir": str(args.tracked_pose_dir),
+        "qc_audit": str(audit_path),
         "rejected": dict(rejected),
     }
     args.output.with_suffix(args.output.suffix + ".metadata.json").write_text(
@@ -967,9 +707,7 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
         or float(config.fps) != contract.model_fps
     ):
         raise ValueError("current model geometry does not match the final mapping contract")
-    segments = load_keystep_segments(
-        args.val_annotations, label_mapping=mapping, skip_invalid=True
-    )
+    segments = load_keystep_segments(args.val_annotations, label_mapping=mapping, skip_invalid=True)
     groups = build_annotation_groups(
         build_anticipation_windows(
             segments,
@@ -982,23 +720,12 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
         groups,
         streams,
         data_root=args.data_root,
-        body_pose_dir=args.val_body_pose_dir,
-        camera_pose_dir=args.val_camera_pose_dir,
-        require_pose=True,
     )
-    pose_qualified, _, rejected = _pose_preflight(
-        samples,
-        observation_frames=contract.observation_frames,
-        model_fps=contract.model_fps,
-        source_pose_fps=contract.source_pose_fps,
-        filter_mode=contract.pose_filter_mode,
-        min_frame_coverage=contract.min_observation_frame_coverage,
-        min_joint_coverage=contract.min_observation_joint_coverage,
-        part_thresholds=contract.part_thresholds,
+    usable, rejected, audit_rows = _formal_spatial_preflight(
+        samples, contract, args.tracked_pose_dir
     )
-    _require_visual_inputs_for_samples(pose_qualified)
-    usable, formal_rejected = _formal_spatial_preflight(pose_qualified, contract)
-    rejected.update(formal_rejected)
+    audit_path = args.output.with_suffix(args.output.suffix + ".qc.csv")
+    _write_csv(audit_path, audit_rows, tuple(audit_rows[0]) if audit_rows else ())
     if not usable:
         raise ValueError("no validation annotation satisfies the final preflight contract")
     _write_usable_manifest(
@@ -1016,6 +743,7 @@ def _validation_manifest_command(args: argparse.Namespace) -> None:
                 "output": str(args.output),
                 "usable_annotations": len(usable),
                 "rejected": dict(rejected),
+                "qc_audit": str(audit_path),
             }
         )
     )
@@ -1081,13 +809,8 @@ def _target_command(args: argparse.Namespace) -> None:
         groups,
         load_take_streams(args.takes),
         data_root=args.data_root,
-        body_pose_dir=args.data_root,
-        camera_pose_dir=args.data_root,
-        require_pose=False,
     )
-    samples_by_key = {
-        annotation_key(item.group.segment): item for item in annotation_samples
-    }
+    samples_by_key = {annotation_key(item.group.segment): item for item in annotation_samples}
     usable_groups: list[EgoExo4DAnnotationSample] = []
     for entry in usable_entries:
         item = samples_by_key.get(entry.annotation_key)
@@ -1180,9 +903,7 @@ def _target_command(args: argparse.Namespace) -> None:
             source_fps=contract.source_pose_fps,
         )
         frames = spatial_transform.transform_frames(frames)
-        valid_patches = patch_valid_mask(
-            spatial_transform.valid_pixel_mask(source_image_size), 14
-        )
+        valid_patches = patch_valid_mask(spatial_transform.valid_pixel_mask(source_image_size), 14)
         sample_prompts = prompts.get(sample.label_id, ())
         if sample_prompts:
             try:
@@ -1243,96 +964,9 @@ def _target_command(args: argparse.Namespace) -> None:
     )
 
 
-def _spatial_overlay_audit_command(args: argparse.Namespace) -> None:
-    streams = load_take_streams(args.takes)
-    body_dir = args.data_root / f"annotations/ego_pose/{args.split}/body/annotation"
-    camera_dir = args.data_root / f"annotations/ego_pose/{args.split}/camera_pose"
-    candidates: list[tuple[str, int]] = []
-    for take_uid, stream in streams.items():
-        body_path = body_dir / f"{take_uid}.json"
-        camera_path = camera_dir / f"{take_uid}.json"
-        calibration = (
-            args.data_root / stream.exo_calibration
-            if stream.exo_calibration is not None
-            else None
-        )
-        if not (
-            body_path.is_file()
-            and camera_path.is_file()
-            and calibration is not None
-            and calibration.is_file()
-            and (args.data_root / stream.exo_video).is_file()
-        ):
-            continue
-        payload = json.loads(body_path.read_text(encoding="utf-8"))
-        candidates.extend(
-            (take_uid, int(frame))
-            for frame in payload
-            if str(frame).isdigit()
-        )
-    random.Random(args.seed).shuffle(candidates)
-    if not candidates:
-        raise FileNotFoundError(
-            "no take has complete exo RGB, body/camera pose, and gopro_calibs.csv"
-        )
-    from torchvision.io import write_png
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    written = 0
-    for take_uid, frame_id in candidates:
-        if written >= args.max_frames:
-            break
-        stream = streams[take_uid]
-        timestamp = frame_id / args.source_pose_fps
-        frames, valid = read_video_frames(
-            args.data_root / stream.exo_video,
-            (timestamp,),
-        )
-        if not bool(valid[0]):
-            continue
-        calibration = load_exo_camera_calibration(
-            args.data_root / stream.exo_calibration,
-            frame_id,
-            stream.best_exo_camera,
-        )
-        transform = ExoSpatialTransform(calibration)
-        frame = transform.transform_frames(frames)[0]
-        pose = load_egopose_2d(
-            body_dir / f"{take_uid}.json",
-            camera_dir / f"{take_uid}.json",
-            (timestamp,),
-            camera=stream.best_exo_camera,
-            source_fps=args.source_pose_fps,
-            spatial_transform=transform,
-        )
-        image = frame.mul(255).round().clamp(0, 255).to(torch.uint8)
-        height, width = image.shape[-2:]
-        for point in pose.values[0, pose.valid[0], :2]:
-            x = round(float((point[0] + 1) * (width - 1) / 2))
-            y = round(float((point[1] + 1) * (height - 1) / 2))
-            image[:, max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] = image.new_tensor(
-                [[[255]], [[32]], [[32]]]
-            )
-        write_png(image, args.output_dir / f"{take_uid}_{frame_id:06d}.png")
-        written += 1
-    if written == 0:
-        raise ValueError("no complete real frame is available for spatial overlay audit")
-    report = {
-        "frames": written,
-        "seed": args.seed,
-        "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
-        "manual_review_required": True,
-    }
-    (args.output_dir / "audit.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
-    print(json.dumps({"output_dir": str(args.output_dir), **report}))
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     data_root = os.environ.get("EGOEXO_DATA_ROOT")
     data_root_default = Path(data_root) if data_root else None
-    artifacts_dir = Path(os.environ.get("SFA_ARTIFACTS_DIR", "artifacts"))
     parser = argparse.ArgumentParser(description="Prepare fixed training artifacts")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1364,32 +998,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mapping.add_argument("--min-count", type=int, default=10)
     mapping.set_defaults(handler=_label_mapping_command)
 
-    selection = subparsers.add_parser(
-        "select-takes",
-        help="select train/val take UIDs with usable causal body pose before video download",
-    )
-    selection.add_argument(
-        "--data-root",
-        type=Path,
-        default=data_root_default,
-        required=data_root_default is None,
-    )
-    selection.add_argument("--label-mapping", type=Path, required=True)
-    selection.add_argument("--output-dir", type=Path, default=artifacts_dir)
-    selection.add_argument(
-        "--splits", nargs="+", choices=("train", "val"), default=("train", "val")
-    )
-    selection.add_argument("--horizons", type=float, nargs="+", default=(0.5, 1.0, 2.0, 4.0))
-    selection.add_argument("--source-pose-fps", type=float, default=30.0)
-    selection.add_argument("--min-count", type=int, default=10)
-    selection.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
-    selection.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
-    selection.add_argument("--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy")
-    selection.add_argument("--part-threshold", action="append", default=[])
-    selection.set_defaults(handler=_select_takes_command)
-
     final_mapping = subparsers.add_parser(
-        "final-mapping", help="build the final train vocabulary after exact RGB+pose preflight"
+        "final-mapping", help="build the final train vocabulary after RGB+WholeBody133 QC"
     )
     final_mapping.add_argument(
         "--data-root",
@@ -1400,18 +1010,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     final_mapping.add_argument("--takes", type=Path, required=True)
     final_mapping.add_argument("--candidate-label-mapping", type=Path, required=True)
     final_mapping.add_argument("--train-annotations", type=Path, required=True)
-    final_mapping.add_argument("--train-body-pose-dir", type=Path, required=True)
-    final_mapping.add_argument("--train-camera-pose-dir", type=Path, required=True)
+    final_mapping.add_argument("--tracked-pose-dir", type=Path, required=True)
     final_mapping.add_argument("--output", type=Path, required=True)
     final_mapping.add_argument("--train-usable-manifest-output", type=Path)
-    final_mapping.add_argument("--min-count", type=int, default=10)
-    final_mapping.add_argument("--source-pose-fps", type=float, default=30.0)
+    final_mapping.add_argument("--min-count", type=int, default=30)
+    final_mapping.add_argument("--source-pose-fps", type=float, default=15.0)
     final_mapping.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
     final_mapping.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
-    final_mapping.add_argument(
-        "--pose-filter-mode", choices=("legacy", "part-aware"), default="legacy"
-    )
-    final_mapping.add_argument("--part-threshold", action="append", default=[])
+    final_mapping.add_argument("--min-root-coverage", type=float, default=0.5)
+    final_mapping.add_argument("--min-median-confidence", type=float, default=0.3)
+    final_mapping.add_argument("--min-active-hand-coverage", type=float, default=0.1)
+    final_mapping.add_argument("--max-missing-frame-gap", type=int, default=6)
     final_mapping.set_defaults(handler=_final_mapping_command)
 
     validation_manifest = subparsers.add_parser(
@@ -1427,8 +1036,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     validation_manifest.add_argument("--takes", type=Path, required=True)
     validation_manifest.add_argument("--label-mapping", type=Path, required=True)
     validation_manifest.add_argument("--val-annotations", type=Path, required=True)
-    validation_manifest.add_argument("--val-body-pose-dir", type=Path, required=True)
-    validation_manifest.add_argument("--val-camera-pose-dir", type=Path, required=True)
+    validation_manifest.add_argument("--tracked-pose-dir", type=Path, required=True)
     validation_manifest.add_argument("--output", type=Path, required=True)
     validation_manifest.set_defaults(handler=_validation_manifest_command)
 
@@ -1463,23 +1071,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets.add_argument("--resume", action="store_true")
     targets.set_defaults(handler=_target_command)
 
-    overlay = subparsers.add_parser(
-        "spatial-overlay-audit",
-        help="write deterministic real exo RGB + body-pose overlays for manual review",
-    )
-    overlay.add_argument(
-        "--data-root",
-        type=Path,
-        default=data_root_default,
-        required=data_root_default is None,
-    )
-    overlay.add_argument("--takes", type=Path, required=True)
-    overlay.add_argument("--split", choices=("train", "val"), required=True)
-    overlay.add_argument("--output-dir", type=Path, required=True)
-    overlay.add_argument("--max-frames", type=int, default=50)
-    overlay.add_argument("--source-pose-fps", type=float, default=30.0)
-    overlay.add_argument("--seed", type=int, default=0)
-    overlay.set_defaults(handler=_spatial_overlay_audit_command)
     return parser.parse_args(argv)
 
 
@@ -1489,10 +1080,7 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("batch size and save interval must be positive")
     if (
         getattr(args, "min_count", 1) < 1
-        or (
-            getattr(args, "max_samples", None) is not None
-            and args.max_samples < 1
-        )
+        or (getattr(args, "max_samples", None) is not None and args.max_samples < 1)
         or getattr(args, "max_frames", 1) < 1
     ):
         raise ValueError("count and sample limits must be positive")
@@ -1501,11 +1089,16 @@ def main(argv: list[str] | None = None) -> None:
         for value in (
             getattr(args, "min_observation_frame_coverage", 0.0),
             getattr(args, "min_observation_joint_coverage", 0.0),
+            getattr(args, "min_root_coverage", 0.0),
+            getattr(args, "min_median_confidence", 0.0),
+            getattr(args, "min_active_hand_coverage", 0.0),
         )
     ):
         raise ValueError("observation pose coverage thresholds must be in [0, 1]")
     if getattr(args, "source_pose_fps", 1.0) <= 0:
         raise ValueError("source pose fps must be positive")
+    if getattr(args, "max_missing_frame_gap", 0) < 0:
+        raise ValueError("max missing frame gap must be non-negative")
     for name in ("box_threshold", "text_threshold", "min_confidence", "min_stability_iou"):
         value = getattr(args, name, None)
         if value is not None and not 0 <= value <= 1:
