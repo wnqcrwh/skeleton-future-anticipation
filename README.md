@@ -92,7 +92,10 @@ python experiments/ego_exo4d_probe/run_rtmw_tracker.py \
 
 Each take produces a pickle-free NPZ plus JSON provenance sidecar. The artifact contains 133
 keypoints, confidences, person boxes and temporal identity-link scores. Selection uses temporal
-dynamic programming so the tracked person is not chosen independently in every frame.
+dynamic programming so the tracked person is not chosen independently in every frame. The sidecar
+also freezes SHA-256 hashes of the exact detector and pose ONNX files. Re-running this command
+without `--overwrite` verifies existing NPZ files and upgrades legacy sidecars with those hashes;
+it does not repeat pose inference.
 
 ### Data-quality gates
 
@@ -111,7 +114,8 @@ An annotation reaches training only after all of these checks pass:
    `[0,1]`, matching video hash, model identity, FPS and image size.
 4. At least `0.75` frame coverage, `0.50` joint coverage, `0.50` root support, `0.30` median
    confidence, `0.10` coverage for at least one active hand, no missing run longer than six sampled
-   frames, and temporal identity median link score at least `0.20`.
+   frames. The required take-level RTMW `passed` flag also includes a `0.20` median over non-zero
+   temporal link scores; annotation preflight does not recompute identity links per window.
 5. All four horizons (`0.5, 1, 2, 4` seconds) pass together. A partial annotation is rejected, and
    the final train vocabulary retains only classes with at least 30 usable annotations.
 
@@ -191,6 +195,31 @@ python train.py \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
   --output-dir "$SFA_RUNS_DIR/main" \
+  --dinov2-revision "$DINOV2_REVISION" \
+  --experiment-variant full \
+  --precision bf16 \
+  --workers 4 \
+  --device cuda
+```
+
+Evaluate any frozen checkpoint without starting another training epoch. Use the same immutable
+arguments as its training run; the command writes `evaluation.json` with per-horizon and aggregate
+metrics:
+
+```bash
+python evaluate.py \
+  --data-root "$EGOEXO_DATA_ROOT" \
+  --takes "$EGOEXO_DATA_ROOT/takes.json" \
+  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
+  --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
+  --train-usable-manifest "$SFA_ARTIFACTS_DIR/train_usable.json" \
+  --val-usable-manifest "$SFA_ARTIFACTS_DIR/val_usable.json" \
+  --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
+  --output-dir "$SFA_RUNS_DIR/main" \
+  --resume "$SFA_RUNS_DIR/main/best.pt" \
   --dinov2-revision "$DINOV2_REVISION" \
   --experiment-variant full \
   --precision bf16 \

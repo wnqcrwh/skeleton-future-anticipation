@@ -141,6 +141,34 @@ def test_official_x3d_s_adapter_uses_the_checkpoint_training_crop() -> None:
     assert backbone.blocks[-1].activation is None
 
 
+def test_x3d_preprocessing_center_crops_without_distorting_aspect_ratio() -> None:
+    class CapturingBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input = None
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            self.input = value.detach()
+            return torch.ones(value.shape[0], 4)
+
+    backbone = CapturingBackbone()
+    encoder = X3DFeatureEncoder(
+        backbone,
+        output_dim=4,
+        feature_dim=4,
+        clip_length=2,
+        input_size=4,
+        temporal_stride=1,
+    )
+    video = torch.zeros(1, 3, 2, 4, 8)
+    video[..., 2:6] = 1
+
+    encoder(video)
+
+    restored = backbone.input * encoder.std + encoder.mean
+    assert torch.allclose(restored, torch.ones_like(restored))
+
+
 def test_model_forward_is_past_only_and_emits_133_point_future_routes() -> None:
     model = small_model().eval()
     video, pose, horizon = past_inputs(model)

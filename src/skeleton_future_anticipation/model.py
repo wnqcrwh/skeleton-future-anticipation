@@ -184,6 +184,11 @@ class X3DFeatureEncoder(nn.Module):
                     f"X3D-S needs at least {required} frames at the configured input_fps"
                 )
             tubes = tubes.index_select(2, frame_ids)
+            height, width = tubes.shape[-2:]
+            crop_size = min(height, width)
+            top = (height - crop_size) // 2
+            left = (width - crop_size) // 2
+            tubes = tubes[..., top : top + crop_size, left : left + crop_size]
             tubes = F.interpolate(
                 tubes,
                 size=(self.clip_length, self.input_size, self.input_size),

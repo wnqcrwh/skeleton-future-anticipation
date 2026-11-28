@@ -29,6 +29,33 @@ RTMW_VISIBILITY = {
 }
 
 
+def _onnx_sha256(component, name: str) -> str:
+    path = Path(str(getattr(component, "onnx_model", "")))
+    if not path.is_file():
+        raise ValueError(f"RTMLib {name} did not expose a local ONNX weight file")
+    return file_sha256(path)
+
+
+def _upgrade_legacy_model_hashes(
+    metadata: dict[str, object], provenance: dict[str, object]
+) -> bool:
+    expected_model = provenance.get("model")
+    actual_model = metadata.get("model")
+    if not isinstance(expected_model, dict) or not isinstance(actual_model, dict):
+        return False
+    hash_fields = {"detector_sha256", "pose_sha256"}
+    if hash_fields & actual_model.keys():
+        return False
+    if {
+        key: value for key, value in expected_model.items() if key not in hash_fields
+    } != actual_model:
+        return False
+    if any(metadata.get(key) != value for key, value in provenance.items() if key != "model"):
+        return False
+    metadata["model"] = expected_model
+    return True
+
+
 def load_intervals(path: Path) -> dict[str, list[tuple[float, float, str]]]:
     grouped: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
     with path.open(encoding="utf-8", newline="") as stream:
@@ -174,12 +201,21 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         take_uids = take_uids[: args.limit_takes]
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    model = Wholebody(
+        mode=args.mode,
+        backend="onnxruntime",
+        device="cuda",
+        to_openpose=False,
+    )
+    _use_official_visibility_scores(model, args.mode)
     model_spec = Wholebody.MODE[args.mode]
     model_provenance = {
         "detector": model_spec["det"],
         "detector_input_size": list(model_spec["det_input_size"]),
         "pose": model_spec["pose"],
         "pose_input_size": list(model_spec["pose_input_size"]),
+        "detector_sha256": _onnx_sha256(model.det_model, "detector"),
+        "pose_sha256": _onnx_sha256(model.pose_model, "pose estimator"),
         "keypoints": 133,
         "confidence_decoder": {
             "name": "mmpose_simcc_visibility",
@@ -194,13 +230,6 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "execution_provider": "CUDAExecutionProvider",
     }
 
-    model = Wholebody(
-        mode=args.mode,
-        backend="onnxruntime",
-        device="cuda",
-        to_openpose=False,
-    )
-    _use_official_visibility_scores(model, args.mode)
     started = time.perf_counter()
     records = []
     for position, take_uid in enumerate(take_uids, start=1):
@@ -224,6 +253,10 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             metadata = json.loads(sidecar.read_text(encoding="utf-8"))
             if metadata.get("artifact_sha256") != file_sha256(destination):
                 raise ValueError(f"existing tracker artifact has drifted: {destination}")
+            if _upgrade_legacy_model_hashes(metadata, provenance):
+                sidecar.write_text(
+                    json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
             if any(metadata.get(key) != value for key, value in provenance.items()):
                 raise ValueError(
                     f"existing tracker provenance is stale; rerun with --overwrite: {destination}"

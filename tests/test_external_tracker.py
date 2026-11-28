@@ -5,6 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
+from experiments.ego_exo4d_probe.run_rtmw_tracker import (
+    _onnx_sha256,
+    _upgrade_legacy_model_hashes,
+)
 from skeleton_future_anticipation.external_pose import EXTERNAL_POSE_FORMAT_VERSION
 from skeleton_future_anticipation.external_tracker import (
     PoseCandidates,
@@ -114,3 +118,25 @@ def test_artifact_and_sidecar_freeze_model_and_video_provenance(tmp_path: Path) 
     assert sidecar == metadata
     assert metadata["track_key"] == "rtmw:take"
     assert metadata["model"]["keypoints"] == 133
+
+
+def test_rtmw_model_hashes_are_frozen_and_legacy_sidecars_upgrade(tmp_path: Path) -> None:
+    weight = tmp_path / "model.onnx"
+    weight.write_bytes(b"weights")
+    component = type("Component", (), {"onnx_model": str(weight)})()
+    digest = _onnx_sha256(component, "pose")
+    assert len(digest) == 64
+
+    metadata = {"take_uid": "take", "model": {"pose": "official", "keypoints": 133}}
+    provenance = {
+        "take_uid": "take",
+        "model": {
+            "pose": "official",
+            "keypoints": 133,
+            "detector_sha256": "a" * 64,
+            "pose_sha256": digest,
+        },
+    }
+    assert _upgrade_legacy_model_hashes(metadata, provenance)
+    assert metadata["model"] == provenance["model"]
+    assert not _upgrade_legacy_model_hashes(metadata, provenance)

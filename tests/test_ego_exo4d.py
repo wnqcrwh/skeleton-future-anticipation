@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -9,6 +11,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     REQUIRED_HORIZONS,
     AnticipationWindow,
     CorePreflightContract,
+    EgoExo4DAnticipationDataset,
     KeystepSegment,
     TakeStreams,
     annotation_key,
@@ -21,6 +24,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     build_sample_manifest,
     detections_to_patch_targets,
     load_label_mapping,
+    merge_timestamp_groups,
     timestamp_to_frame,
 )
 
@@ -111,6 +115,12 @@ def test_observation_timestamps_end_before_the_action_horizon() -> None:
     assert timestamps[0] >= window.observation_start
 
 
+def test_timestamp_groups_deduplicate_shared_horizon_frames() -> None:
+    merged, indices = merge_timestamp_groups(((1.0, 2.0), (2.0, 3.0)))
+    assert merged == (1.0, 2.0, 3.0)
+    assert [value.tolist() for value in indices] == [[0, 1], [1, 2]]
+
+
 def test_sample_manifest_materializes_only_exo_inputs(tmp_path: Path) -> None:
     stream = TakeStreams(
         take_uid="take",
@@ -199,3 +209,56 @@ def test_contract_rejects_invalid_hand_and_gap_thresholds() -> None:
     payload["max_missing_frame_gap"] = -1
     with pytest.raises(ValueError, match="non-negative"):
         CorePreflightContract.from_mapping(payload)
+
+
+def test_grouped_dataset_decodes_rgb_and_pose_once_per_annotation(tmp_path: Path) -> None:
+    windows = build_anticipation_windows(
+        [segment()], observation_seconds=2, horizons=REQUIRED_HORIZONS
+    )
+    group = build_annotation_groups(windows)[0]
+    pose_path = tmp_path / "take.npz"
+    frame_ids = np.arange(11, dtype=np.int64)
+    keypoints = np.ones((11, 133, 2), dtype=np.float32)
+    np.savez_compressed(
+        pose_path,
+        format_version=np.asarray(2, dtype=np.int64),
+        frame_ids=frame_ids,
+        source_fps=np.asarray(1.0),
+        image_size=np.asarray((4, 4)),
+        keypoints=keypoints,
+        scores=np.ones((11, 133), dtype=np.float32),
+        bboxes=np.ones((11, 4), dtype=np.float32),
+        bbox_scores=np.ones(11, dtype=np.float32),
+        link_scores=np.ones(11, dtype=np.float32),
+    )
+    stream = TakeStreams(
+        "take", "take", "cam01", "aria01", tmp_path / "video.mp4", tmp_path / "ego.mp4"
+    )
+    item = build_annotation_sample_manifest([group], {"take": stream}, data_root=tmp_path)[0]
+    item = replace(
+        item,
+        horizons=tuple(replace(sample, tracked_pose=pose_path) for sample in item.horizons),
+    )
+    calls = []
+
+    def video_reader(_path, timestamps):
+        calls.append(tuple(timestamps))
+        return torch.ones(len(timestamps), 3, 4, 4), torch.ones(len(timestamps), dtype=torch.bool)
+
+    dataset = EgoExo4DAnticipationDataset(
+        [item],
+        label_mapping={7: 0},
+        class_text_embeddings=torch.ones(1, 2),
+        num_classes=1,
+        observation_frames=2,
+        model_fps=1,
+        source_pose_fps=1,
+        interaction_patch_size=2,
+        video_reader=video_reader,
+    )
+
+    value = dataset[0]
+
+    assert len(calls) == 1
+    assert value["exo_video"].shape == (4, 2, 3, 4, 4)
+    assert value["tracked_pose"].shape == (4, 2, 133, 3)

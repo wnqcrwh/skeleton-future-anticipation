@@ -63,6 +63,14 @@ def select_device(name: str) -> torch.device:
     return torch.device("cpu")
 
 
+def backbone_requirements(experiment_variant: str) -> tuple[bool, bool]:
+    if experiment_variant not in EXPERIMENT_VARIANTS:
+        raise ValueError(f"unknown experiment variant: {experiment_variant}")
+    needs_dinov2 = experiment_variant not in {"rgb-only", "skeleton-only"}
+    needs_x3d = experiment_variant != "skeleton-only"
+    return needs_dinov2, needs_x3d
+
+
 def deterministic_seed(base_seed: int, epoch: int, rank: int, purpose: str) -> int:
     """Stable domain-separated seed; never relies on Python's randomized hash."""
 
@@ -626,9 +634,12 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "epochs",
         "lr",
         "x3d_lr",
+        "freeze_x3d_epochs",
         "weight_decay",
+        "grad_clip",
         "grounding_weight",
         "train_sampling",
+        "dinov2_repo",
         "dinov2_model",
         "dinov2_source",
         "dinov2_revision",
@@ -639,6 +650,9 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "val_calibration_manifest_sha256",
         "world_size",
         "annotations_per_gpu",
+        "limit_train_samples",
+        "limit_val_samples",
+        "max_batches",
         "optimizer_updates_per_epoch",
         "sampling_unit",
         "base_seed",
@@ -767,6 +781,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-interaction-targets", type=Path)
     parser.add_argument("--output-dir", type=Path, default=runs_dir / "default")
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--epochs", type=int, default=20)
@@ -807,7 +822,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dinov2-revision",
         default=dinov2_revision,
-        required=dinov2_revision is None,
     )
     return parser.parse_args(argv)
 
@@ -925,6 +939,11 @@ def _train_worker(args: argparse.Namespace) -> None:
         raise ValueError("optimizer options are invalid")
     if args.grounding_weight > 0 and args.train_interaction_targets is None:
         raise ValueError("positive grounding weight requires train interaction targets")
+    if args.evaluate_only and args.resume is None:
+        raise ValueError("--evaluate-only requires --resume")
+    needs_dinov2, needs_x3d = backbone_requirements(args.experiment_variant)
+    if needs_dinov2 and not args.dinov2_revision:
+        raise ValueError("DINOv2 variants require --dinov2-revision or DINOV2_REVISION")
     pose_coverage = (
         args.min_observation_frame_coverage,
         args.min_observation_joint_coverage,
@@ -1159,35 +1178,50 @@ def _train_worker(args: argparse.Namespace) -> None:
         **loader_options,
     )
 
-    pinned_dinov2_repo = _resolve_pinned_dinov2_repo(
-        args.dinov2_repo,
-        args.dinov2_source,
-        args.dinov2_revision,
+    pinned_dinov2_repo = (
+        _resolve_pinned_dinov2_repo(
+            args.dinov2_repo,
+            args.dinov2_source,
+            args.dinov2_revision,
+        )
+        if needs_dinov2
+        else None
     )
 
     def load_pretrained_backbones():
-        dinov2_model = torch.hub.load(
-            pinned_dinov2_repo,
-            args.dinov2_model,
-            source=args.dinov2_source,
-            trust_repo=True,
+        scene_encoder = (
+            DINOv2Encoder(
+                torch.hub.load(
+                    pinned_dinov2_repo,
+                    args.dinov2_model,
+                    source=args.dinov2_source,
+                    trust_repo=True,
+                )
+            )
+            if needs_dinov2
+            else torch.nn.Identity()
         )
-        x3d_model = X3DFeatureEncoder.load_pretrained_x3d_s(
-            output_dim=config.video_dim, input_fps=config.fps
+        local_video_encoder = (
+            X3DFeatureEncoder.load_pretrained_x3d_s(
+                output_dim=config.video_dim, input_fps=config.fps
+            )
+            if needs_x3d
+            else torch.nn.Identity()
         )
-        return dinov2_model, x3d_model, _verify_x3d_s_checkpoint()
+        checkpoint_hash = _verify_x3d_s_checkpoint() if needs_x3d else None
+        return scene_encoder, local_video_encoder, checkpoint_hash
 
     if distributed.is_rank0:
-        dinov2, x3d, x3d_checkpoint_sha256 = load_pretrained_backbones()
+        scene_encoder, local_video_encoder, x3d_checkpoint_sha256 = load_pretrained_backbones()
         if dist.is_initialized():
             dist.barrier()
     else:
         dist.barrier()
-        dinov2, x3d, x3d_checkpoint_sha256 = load_pretrained_backbones()
+        scene_encoder, local_video_encoder, x3d_checkpoint_sha256 = load_pretrained_backbones()
     model = SkeletonFutureAnticipator(
         config,
-        scene_encoder=DINOv2Encoder(dinov2),
-        local_video_encoder=x3d,
+        scene_encoder=scene_encoder,
+        local_video_encoder=local_video_encoder,
         class_text_embeddings=prototypes,
     ).to(device)
     train_loss_options = _loss_options(args.experiment_variant, args.grounding_weight)
@@ -1210,13 +1244,10 @@ def _train_worker(args: argparse.Namespace) -> None:
         for parameter in model.parameters()
         if parameter.requires_grad and id(parameter) not in x3d_ids
     ]
-    optimizer = torch.optim.AdamW(
-        (
-            {"params": main_parameters, "lr": args.lr},
-            {"params": x3d_parameters, "lr": args.x3d_lr},
-        ),
-        weight_decay=args.weight_decay,
-    )
+    parameter_groups = [{"params": main_parameters, "lr": args.lr}]
+    if x3d_parameters:
+        parameter_groups.append({"params": x3d_parameters, "lr": args.x3d_lr})
+    optimizer = torch.optim.AdamW(parameter_groups, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     argument_record = {
@@ -1337,6 +1368,33 @@ def _train_worker(args: argparse.Namespace) -> None:
                 ensure_ascii=False,
             )
         )
+    if args.evaluate_only:
+        eval_model = model.module if isinstance(model, DDP) else model
+        evaluation = {
+            "checkpoint": str(args.resume),
+            "checkpoint_sha256": file_sha256(args.resume),
+            "checkpoint_epoch": start_epoch - 1,
+            "split": "val",
+            "samples": len(val_dataset),
+            "metrics": run_epoch(
+                eval_model,
+                val_criterion,
+                val_loader,
+                device,
+                max_batches=args.max_batches,
+                autocast_dtype=autocast_dtype,
+            ),
+        }
+        if distributed.is_rank0:
+            temporary = args.output_dir / "evaluation.json.tmp"
+            temporary.write_text(
+                json.dumps(evaluation, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            temporary.replace(args.output_dir / "evaluation.json")
+            print(json.dumps(evaluation, ensure_ascii=False))
+        if distributed.initialized_here:
+            dist.destroy_process_group()
+        return
     for epoch in range(start_epoch, args.epochs):
         model = _set_x3d_trainable(
             model,

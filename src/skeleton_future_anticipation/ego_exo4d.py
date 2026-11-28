@@ -992,6 +992,28 @@ def build_observation_timestamps(
     return timestamps
 
 
+def merge_timestamp_groups(
+    groups: Sequence[Sequence[float]],
+) -> tuple[tuple[float, ...], tuple[torch.Tensor, ...]]:
+    """Deduplicate timestamp groups and return gather indices into one ordered decode."""
+
+    if not groups or any(not group for group in groups):
+        raise ValueError("timestamp groups must be non-empty")
+    by_key: dict[float, float] = {}
+    for group in groups:
+        for value in group:
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("timestamps must be finite and non-negative")
+            by_key.setdefault(round(float(value), 9), float(value))
+    keys = sorted(by_key)
+    key_to_index = {key: index for index, key in enumerate(keys)}
+    indices = tuple(
+        torch.tensor([key_to_index[round(float(value), 9)] for value in group], dtype=torch.long)
+        for group in groups
+    )
+    return tuple(by_key[key] for key in keys), indices
+
+
 def build_exo_spatial_transform(
     sample: EgoExo4DSample,
     timestamp: float,
@@ -1379,7 +1401,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         if not isinstance(item, EgoExo4DAnnotationSample):
             # Compatibility for callers materializing a single diagnostic window.
             return self._materialize_sample(item)
-        horizons = [self._materialize_sample(sample) for sample in item.horizons]
+        horizons = self._materialize_annotation(item)
         result: dict[str, Any] = {
             "annotation_key": annotation_key(item.group.segment),
             "sample_key": [horizon["sample_key"] for horizon in horizons],
@@ -1392,6 +1414,80 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             values = [horizon[name] for horizon in horizons]
             result[name] = torch.stack(values) if isinstance(values[0], torch.Tensor) else values
         return result
+
+    def _materialize_annotation(self, item: EgoExo4DAnnotationSample) -> list[dict[str, Any]]:
+        first = item.horizons[0]
+        shared_dependencies = (
+            first.exo_video,
+            first.exo_camera,
+            first.exo_calibration,
+            first.tracked_pose,
+        )
+        if any(
+            (sample.exo_video, sample.exo_camera, sample.exo_calibration, sample.tracked_pose)
+            != shared_dependencies
+            for sample in item.horizons[1:]
+        ):
+            raise ValueError("one annotation must share RGB, calibration, and pose dependencies")
+        observation_groups = tuple(
+            build_observation_timestamps(
+                sample.window,
+                num_frames=self.observation_frames,
+                fps=self.model_fps,
+            )
+            for sample in item.horizons
+        )
+        merged_times, gather_indices = merge_timestamp_groups(observation_groups)
+        exo_video, exo_valid = self.video_reader(first.exo_video, merged_times)
+        if not exo_valid.all():
+            raise ValueError("the causal exo observation windows have missing RGB frames")
+        source_image_size = tuple(exo_video.shape[-2:])
+        spatial_transform = None
+        if first.exo_calibration is not None:
+            spatial_transform = build_exo_spatial_transform(
+                first,
+                merged_times[0],
+                source_fps=self.source_pose_fps,
+            )
+            exo_video = spatial_transform.transform_frames(exo_video)
+            scene_patch_valid = patch_valid_mask(
+                spatial_transform.valid_pixel_mask(source_image_size),
+                self.interaction_patch_size,
+            )
+        else:
+            scene_patch_valid = patch_valid_mask(
+                torch.ones(exo_video.shape[-2:], dtype=torch.bool),
+                self.interaction_patch_size,
+            )
+        if first.tracked_pose is None:
+            raise ValueError("every training sample requires an external WholeBody133 track")
+        from .external_pose import load_wholebody_track
+
+        merged_pose = load_wholebody_track(
+            first.tracked_pose,
+            merged_times,
+            source_fps=self.source_pose_fps,
+            spatial_transform=spatial_transform,
+            image_size=source_image_size,
+            min_confidence=self.min_pose_confidence,
+        )
+        results = []
+        for sample, times, indices in zip(item.horizons, observation_groups, gather_indices):
+            pose = SampledPose(
+                values=merged_pose.values.index_select(0, indices),
+                valid=merged_pose.valid.index_select(0, indices),
+                source_frames=tuple(merged_pose.source_frames[index] for index in indices.tolist()),
+            )
+            results.append(
+                self._assemble_sample(
+                    sample,
+                    times,
+                    exo_video.index_select(0, indices),
+                    pose,
+                    scene_patch_valid,
+                )
+            )
+        return results
 
     def _materialize_sample(self, sample: EgoExo4DSample) -> dict[str, Any]:
         observation_times = build_observation_timestamps(
@@ -1431,6 +1527,22 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             min_confidence=self.min_pose_confidence,
         )
 
+        return self._assemble_sample(
+            sample,
+            observation_times,
+            exo_video,
+            tracked_pose,
+            scene_patch_valid,
+        )
+
+    def _assemble_sample(
+        self,
+        sample: EgoExo4DSample,
+        observation_times: Sequence[float],
+        exo_video: torch.Tensor,
+        tracked_pose: SampledPose,
+        scene_patch_valid: torch.Tensor,
+    ) -> dict[str, Any]:
         result = {
             "sample_key": interaction_target_key(sample),
             "exo_video": exo_video,

@@ -156,9 +156,11 @@ def test_vertical_letterbox_padding_is_invalid() -> None:
     )
     pixel_valid = transform.valid_pixel_mask()
     patches = patch_valid_mask(pixel_valid, 8)
+    transformed_support = transform.transform_frames(torch.ones(1, 3, 64, 48))[0, 0] > 0.5
 
     assert pixel_valid[:, :8].sum() == 0
-    assert pixel_valid[:, 8:56].all()
+    assert torch.equal(pixel_valid, transformed_support)
+    assert not pixel_valid[:, 8:56].all()
     assert pixel_valid[:, 56:].sum() == 0
     assert not patches[:, 0].any()
     assert patches[:, 1:7].all()

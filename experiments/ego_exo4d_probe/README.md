@@ -16,7 +16,8 @@ WholeBody133 is always 17 body + 6 feet + 68 face + 42 hands. The hand points ar
 skeleton inputs, not an optional branch. No official EgoPose or future teacher is used.
 
 The formal quality gate verifies file checksums, RGB decoding, calibration, tracker provenance,
-coverage, confidence, root/hand support, missing gaps, temporal identity and all four horizons.
+coverage, confidence, root/hand support, missing gaps and all four horizons. Temporal identity is a
+take-level RTMW gate over non-zero link scores and is not recomputed per annotation window.
 Train and validation take sets must be disjoint. Use the root [README](../../README.md) for the
 numeric thresholds, model design and complete commands. Keep API keys in an ignored environment
 file; never put them in scripts, manifests or Git.

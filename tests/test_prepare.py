@@ -162,7 +162,7 @@ def test_formal_preflight_requires_passed_cuda_rtmw_provenance(
     tracks = tmp_path / "tracks"
     tracks.mkdir()
     track = tracks / "take.npz"
-    np.savez(track, image_size=np.asarray((100, 200)), source_fps=np.asarray(15.0))
+    np.savez(track, image_size=np.asarray((2, 2)), source_fps=np.asarray(15.0))
     sidecar = track.with_suffix(".npz.json")
     provenance = {
         "take_uid": "take",
@@ -171,42 +171,67 @@ def test_formal_preflight_requires_passed_cuda_rtmw_provenance(
         "artifact_sha256": file_sha256(track),
         "video_sha256": file_sha256(video),
         "execution_provider": "CUDAExecutionProvider",
-        "model": {"keypoints": 133},
+        "model": {
+            "keypoints": 133,
+            "detector_sha256": "a" * 64,
+            "pose_sha256": "b" * 64,
+        },
         "passed": True,
     }
     sidecar.write_text(json.dumps(provenance), encoding="utf-8")
 
     class FakeTransform:
-        def transform_frames(self, frames: torch.Tensor) -> torch.Tensor:
-            return frames
+        def valid_pixel_mask(self, image_size: tuple[int, int]) -> torch.Tensor:
+            return torch.ones(image_size, dtype=torch.bool)
 
     monkeypatch.setattr(
         "skeleton_future_anticipation.prepare.build_observation_timestamps",
         lambda *_args, **_kwargs: [0.0],
     )
-    monkeypatch.setattr(
-        "skeleton_future_anticipation.prepare.read_video_frames",
-        lambda *_args, **_kwargs: (torch.zeros(1, 3, 2, 2), torch.ones(1, dtype=torch.bool)),
-    )
+    decode_calls = []
+
+    def fake_video_reader(*_args, **_kwargs):
+        decode_calls.append(True)
+        return torch.zeros(1, 3, 2, 2), torch.ones(1, dtype=torch.bool)
+
+    monkeypatch.setattr("skeleton_future_anticipation.prepare.read_video_frames", fake_video_reader)
     monkeypatch.setattr(
         "skeleton_future_anticipation.prepare.build_exo_spatial_transform",
         lambda *_args, **_kwargs: FakeTransform(),
     )
     pose = SampledPose(torch.ones(1, 133, 3), torch.ones(1, 133, dtype=torch.bool), (0,))
+    pose_calls = []
+
+    def fake_pose_reader(*_args, **kwargs):
+        pose_calls.append(True)
+        assert kwargs["image_size"] == (2, 2)
+        return pose
+
     monkeypatch.setattr(
-        "skeleton_future_anticipation.prepare.load_wholebody_track",
-        lambda *_args, **_kwargs: pose,
+        "skeleton_future_anticipation.prepare.load_wholebody_track", fake_pose_reader
     )
 
     usable, rejected, audit = _formal_spatial_preflight([item], contract(), tracks)
     assert len(usable) == 1
     assert not rejected
     assert audit[0]["usable"] is True
+    assert len(decode_calls) == len(pose_calls) == 1
 
     sidecar.write_text(json.dumps({**provenance, "passed": False}), encoding="utf-8")
     usable, rejected, audit = _formal_spatial_preflight([item], contract(), tracks)
     assert not usable
     assert rejected == {"invalid_wholebody133_provenance": 1}
+    assert audit[0]["usable"] is False
+
+    np.savez(track, image_size=np.asarray((100, 200)), source_fps=np.asarray(15.0))
+    mismatched_size_provenance = {
+        **provenance,
+        "artifact_sha256": file_sha256(track),
+    }
+    sidecar.write_text(json.dumps(mismatched_size_provenance), encoding="utf-8")
+    usable, rejected, audit = _formal_spatial_preflight([item], contract(), tracks)
+    assert not usable
+    assert rejected == {"not_4_of_4_wholebody133_rgb_usable": 1}
     assert audit[0]["usable"] is False
 
 

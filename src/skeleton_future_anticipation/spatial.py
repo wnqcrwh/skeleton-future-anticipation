@@ -99,6 +99,74 @@ class ExoCameraCalibration:
     image_size: tuple[int, int]
 
 
+@lru_cache(maxsize=128)
+def _cached_valid_pixel_mask(
+    source_image_size: tuple[int, int],
+    calibration_image_size: tuple[int, int],
+    intrinsics_values: tuple[float, ...],
+    distortion_values: tuple[float, ...],
+    contract: SpatialFrameContract,
+) -> torch.Tensor:
+    """Transform source support through the exact rectification and letterbox path."""
+
+    height, width = source_image_size
+    source_height, source_width = calibration_image_size
+    if min(height, width, source_height, source_width) < 1:
+        raise ValueError("source and calibration image dimensions must be positive")
+    support = torch.ones(1, 1, height, width, dtype=torch.float32)
+    if distortion_values and max(abs(value) for value in distortion_values) > 0:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as error:
+            raise RuntimeError(
+                "Install opencv-python-headless for formal exo frame undistortion"
+            ) from error
+        intrinsics = np.asarray(intrinsics_values, dtype=np.float64).reshape(3, 3).copy()
+        intrinsics[0] *= width / source_width
+        intrinsics[1] *= height / source_height
+        intrinsics[2, 2] = 1
+        distortion = np.asarray(distortion_values, dtype=np.float64)
+        new_intrinsics = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
+            intrinsics,
+            distortion,
+            (width, height),
+            np.eye(3),
+            balance=contract.undistort_balance,
+        )
+        maps = cv2.fisheye.initUndistortRectifyMap(
+            intrinsics,
+            distortion,
+            np.eye(3),
+            new_intrinsics,
+            (width, height),
+            cv2.CV_32FC1,
+        )
+        rectified = cv2.remap(
+            np.ones((height, width), dtype=np.float32),
+            *maps,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        support = torch.from_numpy(rectified)[None, None]
+
+    scale = min(contract.output_height / height, contract.output_width / width)
+    resized_height = min(contract.output_height, round(height * scale))
+    resized_width = min(contract.output_width, round(width * scale))
+    top = (contract.output_height - resized_height) // 2
+    left = (contract.output_width - resized_width) // 2
+    support = F.interpolate(
+        support,
+        size=(resized_height, resized_width),
+        mode="bilinear",
+        align_corners=False,
+    )
+    canvas = torch.zeros(contract.output_height, contract.output_width)
+    canvas[top : top + resized_height, left : left + resized_width] = support[0, 0]
+    return canvas > 0.5
+
+
 def _matrix(value: Any, *, name: str) -> torch.Tensor:
     result = torch.as_tensor(value, dtype=torch.float64)
     if result.shape != (3, 3) or not torch.isfinite(result).all():
@@ -232,14 +300,13 @@ class ExoSpatialTransform:
         source_image_size: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         source_image_size = source_image_size or self.calibration.image_size
-        _, top, left, resized_height, resized_width = self.letterbox_parameters(source_image_size)
-        mask = torch.zeros(
-            self.contract.output_height,
-            self.contract.output_width,
-            dtype=torch.bool,
-        )
-        mask[top : top + resized_height, left : left + resized_width] = True
-        return mask
+        return _cached_valid_pixel_mask(
+            source_image_size,
+            self.calibration.image_size,
+            tuple(float(value) for value in self.calibration.intrinsics.flatten()),
+            tuple(float(value) for value in self.calibration.distortion_coeffs),
+            self.contract,
+        ).clone()
 
     def transform_distorted_points(self, points: torch.Tensor) -> torch.Tensor:
         """Undistort raw image points, then map them onto the model canvas."""

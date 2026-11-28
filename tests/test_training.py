@@ -26,6 +26,7 @@ from skeleton_future_anticipation.training import (
     _validate_resume_arguments,
     _validate_target_metadata,
     _validate_train_class_coverage,
+    backbone_requirements,
     deterministic_seed,
     move_batch_to_device,
     resolve_execution_mode,
@@ -143,6 +144,11 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
         "train_sampling": "sqrt-balanced",
         "dinov2_revision": "a" * 40,
         "x3d_checkpoint_sha256": "x3d",
+        "freeze_x3d_epochs": 3,
+        "grad_clip": 1.0,
+        "limit_train_samples": None,
+        "limit_val_samples": None,
+        "max_batches": None,
         "precision": "bf16",
         "experiment_variant": "full",
         "data_root": "/new/data",
@@ -155,6 +161,15 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
         )
     with pytest.raises(ValueError, match="precision"):
         _validate_resume_arguments({"arguments": previous}, dict(contract, precision="fp32"))
+    for key, value in (
+        ("freeze_x3d_epochs", 4),
+        ("grad_clip", 0.5),
+        ("limit_train_samples", 10),
+        ("limit_val_samples", 10),
+        ("max_batches", 1),
+    ):
+        with pytest.raises(ValueError, match=key):
+            _validate_resume_arguments({"arguments": previous}, dict(contract, **{key: value}))
 
 
 def test_github_dinov2_repo_is_pinned_to_full_commit() -> None:
@@ -175,6 +190,14 @@ def test_precision_and_baseline_loss_contracts() -> None:
     assert options["smoothness_weight"] == 0
     with pytest.raises(ValueError, match="does not support grounding"):
         _loss_options("skeleton-only", 0.1)
+
+
+def test_ablation_variants_only_load_backbones_they_use() -> None:
+    assert backbone_requirements("full") == (True, True)
+    assert backbone_requirements("static-routing") == (True, True)
+    assert backbone_requirements("body-only") == (True, True)
+    assert backbone_requirements("rgb-only") == (False, True)
+    assert backbone_requirements("skeleton-only") == (False, False)
 
 
 def test_x3d_freeze_changes_requires_grad_instead_of_discarding_gradients() -> None:

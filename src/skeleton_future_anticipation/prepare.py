@@ -23,6 +23,7 @@ from .ego_exo4d import (
     USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION,
     CorePreflightContract,
     EgoExo4DAnnotationSample,
+    SampledPose,
     annotation_key,
     build_action_text_prototypes,
     build_annotation_groups,
@@ -40,6 +41,7 @@ from .ego_exo4d import (
     load_label_mapping,
     load_take_streams,
     load_usable_annotation_manifest,
+    merge_timestamp_groups,
     read_video_frames,
     stable_text_detections,
 )
@@ -491,6 +493,12 @@ def _formal_spatial_preflight(
                     or not provenance["track_key"]
                     or not isinstance(model, dict)
                     or model.get("keypoints") != 133
+                    or not all(
+                        isinstance(model.get(name), str)
+                        and len(model[name]) == 64
+                        and all(character in "0123456789abcdef" for character in model[name])
+                        for name in ("detector_sha256", "pose_sha256")
+                    )
                 ):
                     raise ValueError("tracker provenance does not match the formal input contract")
                 with np.load(tracked_pose, allow_pickle=False) as artifact:
@@ -514,38 +522,61 @@ def _formal_spatial_preflight(
             continue
         provenance, image_size, source_fps = track_state
 
-        horizon_passes = []
-        for sample in item.horizons:
-            try:
-                timestamps = build_observation_timestamps(
+        try:
+            first = item.horizons[0]
+            if any(
+                (sample.exo_video, sample.exo_camera, sample.exo_calibration)
+                != (first.exo_video, first.exo_camera, first.exo_calibration)
+                for sample in item.horizons[1:]
+            ):
+                raise ValueError("annotation horizons do not share spatial dependencies")
+            observation_groups = tuple(
+                build_observation_timestamps(
                     sample.window,
                     num_frames=contract.observation_frames,
                     fps=contract.model_fps,
                 )
-                frames, rgb_valid = read_video_frames(sample.exo_video, timestamps)
-                spatial_transform = build_exo_spatial_transform(
-                    sample, timestamps[0], source_fps=contract.source_pose_fps
+                for sample in item.horizons
+            )
+            merged_times, gather_indices = merge_timestamp_groups(observation_groups)
+            frames, rgb_valid = read_video_frames(first.exo_video, merged_times)
+            decoded_image_size = tuple(frames.shape[-2:])
+            if decoded_image_size != image_size:
+                raise ValueError("tracker image_size differs from decoded RGB")
+            spatial_transform = build_exo_spatial_transform(
+                first, merged_times[0], source_fps=contract.source_pose_fps
+            )
+            spatial_transform.valid_pixel_mask(decoded_image_size)
+            merged_pose = load_wholebody_track(
+                tracked_pose,
+                merged_times,
+                source_fps=contract.source_pose_fps,
+                spatial_transform=spatial_transform,
+                image_size=decoded_image_size,
+            )
+            horizon_passes = []
+            for indices in gather_indices:
+                pose = SampledPose(
+                    values=merged_pose.values.index_select(0, indices),
+                    valid=merged_pose.valid.index_select(0, indices),
+                    source_frames=tuple(
+                        merged_pose.source_frames[index] for index in indices.tolist()
+                    ),
                 )
-                spatial_transform.transform_frames(frames)
-                pose = load_wholebody_track(
-                    tracked_pose,
-                    timestamps,
-                    source_fps=contract.source_pose_fps,
-                    spatial_transform=spatial_transform,
-                    image_size=image_size,
+                horizon_passes.append(
+                    bool(rgb_valid.index_select(0, indices).all())
+                    and external_pose_passes(
+                        pose,
+                        min_frame_coverage=contract.min_observation_frame_coverage,
+                        min_joint_coverage=contract.min_observation_joint_coverage,
+                        min_root_coverage=contract.min_root_coverage,
+                        min_median_confidence=contract.min_median_confidence,
+                        min_active_hand_coverage=contract.min_active_hand_coverage,
+                        max_missing_frame_gap=contract.max_missing_frame_gap,
+                    )
                 )
-                passed = bool(rgb_valid.all()) and external_pose_passes(
-                    pose,
-                    min_frame_coverage=contract.min_observation_frame_coverage,
-                    min_joint_coverage=contract.min_observation_joint_coverage,
-                    min_root_coverage=contract.min_root_coverage,
-                    min_median_confidence=contract.min_median_confidence,
-                    min_active_hand_coverage=contract.min_active_hand_coverage,
-                    max_missing_frame_gap=contract.max_missing_frame_gap,
-                )
-            except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
-                passed = False
-            horizon_passes.append(passed)
+        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
+            horizon_passes = []
         if len(horizon_passes) != len(REQUIRED_HORIZONS) or not all(horizon_passes):
             rejected["not_4_of_4_wholebody133_rgb_usable"] += 1
             audit_rows.append(
@@ -915,8 +946,11 @@ def _target_command(args: argparse.Namespace) -> None:
                     brightness_scale=args.brightness_scale,
                     min_stability_iou=args.min_stability_iou,
                 )
-            except (OSError, RuntimeError, ValueError):
-                detections = tuple(torch.empty(0, 5) for _ in range(frames.shape[0]))
+            except (OSError, RuntimeError, ValueError) as error:
+                save_targets()
+                raise RuntimeError(
+                    f"Grounding DINO failed for {sample_key}; partial targets were saved"
+                ) from error
         else:
             detections = tuple(torch.empty(0, 5) for _ in range(frames.shape[0]))
         target = detections_to_patch_targets(
