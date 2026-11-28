@@ -1,5 +1,7 @@
 __pycache__/
 *.py[cod]
+.DS_Store
+.cache/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -13,8 +15,12 @@ dist/
 *.egg-info/
 checkpoints/
 runs/
+artifacts/
 wandb/
 data/
+*.ses
+lab22_probe.json
+conversation-export-*.md
 *.pt
 *.pth
 experiments/ikea_asm_probe/data/*
