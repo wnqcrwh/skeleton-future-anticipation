@@ -190,6 +190,7 @@ python train.py \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
   --output-dir "$SFA_RUNS_DIR/main" \
+  --workers 4 \
   --device cuda
 ```
 

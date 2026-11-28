@@ -38,6 +38,7 @@ def test_training_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> 
 
     assert args.data_root == data_root
     assert args.output_dir == runs_dir / "default"
+    assert args.workers == 4
 
 
 def test_prepare_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> None:

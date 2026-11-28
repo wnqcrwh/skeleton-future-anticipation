@@ -763,7 +763,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--annotations-per-gpu", type=int, default=1)
-    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--x3d-lr", type=float, default=3e-5)
     parser.add_argument("--freeze-x3d-epochs", type=int, default=3)
@@ -1022,6 +1022,11 @@ def _train_worker(args: argparse.Namespace) -> None:
         "num_workers": args.workers,
         "pin_memory": device.type == "cuda",
     }
+    if args.workers > 0:
+        loader_options.update(
+            persistent_workers=True,
+            prefetch_factor=1,
+        )
     global_batch_size = distributed.world_size * args.annotations_per_gpu
     if args.train_sampling == "sqrt-balanced":
         steps_per_epoch = math.ceil(len(train_dataset) / global_batch_size)
