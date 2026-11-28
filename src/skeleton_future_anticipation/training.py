@@ -10,7 +10,6 @@ import subprocess
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +20,7 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Sampler
 
-from .config import SkeletonFutureConfig
+from .config import EXPERIMENT_VARIANTS, SkeletonFutureConfig
 from .ego_exo4d import (
     REQUIRED_HORIZONS,
     CorePreflightContract,
@@ -50,6 +49,8 @@ from .model import (
     freeze_batchnorm_running_stats,
 )
 from .spatial import DEFAULT_SPATIAL_FRAME_CONTRACT, SpatialFrameContract
+
+X3D_S_CHECKPOINT_SHA256 = "26b95f1605d49650b54049db40ba3a56e023b86b58c3b3e0e10e0992a9c8682f"
 
 
 def select_device(name: str) -> torch.device:
@@ -327,7 +328,7 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     grad_clip: float = 1.0,
     max_batches: int | None = None,
-    frozen_parameters: Sequence[torch.nn.Parameter] = (),
+    autocast_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -355,11 +356,14 @@ def run_epoch(
         if training:
             optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(training):
-            outputs, losses = _forward_loss(model, criterion, batch)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=autocast_dtype,
+                enabled=autocast_dtype is not None,
+            ):
+                outputs, losses = _forward_loss(model, criterion, batch)
             if training:
                 losses["loss"].backward()
-                for parameter in frozen_parameters:
-                    parameter.grad = None
                 if grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
@@ -628,6 +632,9 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "dinov2_model",
         "dinov2_source",
         "dinov2_revision",
+        "x3d_checkpoint_sha256",
+        "precision",
+        "experiment_variant",
         "train_calibration_manifest_sha256",
         "val_calibration_manifest_sha256",
         "world_size",
@@ -739,6 +746,7 @@ def _persist_epoch_outputs(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     data_root = os.environ.get("EGOEXO_DATA_ROOT")
     runs_dir = Path(os.environ.get("SFA_RUNS_DIR", "runs"))
+    dinov2_revision = os.environ.get("DINOV2_REVISION")
     parser = argparse.ArgumentParser(description="Train the Ego-Exo4D anticipation model")
     parser.add_argument(
         "--data-root",
@@ -767,6 +775,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--x3d-lr", type=float, default=3e-5)
     parser.add_argument("--freeze-x3d-epochs", type=int, default=3)
+    parser.add_argument("--precision", choices=("fp32", "bf16"), default="bf16")
+    parser.add_argument(
+        "--experiment-variant",
+        choices=EXPERIMENT_VARIANTS,
+        default="full",
+    )
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grounding-weight", type=float, default=0.0)
@@ -790,7 +804,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dinov2-repo", default="facebookresearch/dinov2")
     parser.add_argument("--dinov2-model", default="dinov2_vits14")
     parser.add_argument("--dinov2-source", choices=("github", "local"), default="github")
-    parser.add_argument("--dinov2-revision", required=True)
+    parser.add_argument(
+        "--dinov2-revision",
+        default=dinov2_revision,
+        required=dinov2_revision is None,
+    )
     return parser.parse_args(argv)
 
 
@@ -820,6 +838,75 @@ def _resolve_pinned_dinov2_repo(repo: str, source: str, revision: str) -> str:
     if local_revision != normalized_revision:
         raise ValueError("local DINOv2 repository commit differs from --dinov2-revision")
     return repo
+
+
+def _verify_x3d_s_checkpoint() -> str:
+    checkpoint = Path(torch.hub.get_dir()) / "checkpoints" / "X3D_S.pyth"
+    if not checkpoint.is_file():
+        raise ValueError(f"official X3D-S checkpoint is unavailable: {checkpoint}")
+    digest = file_sha256(checkpoint)
+    if digest != X3D_S_CHECKPOINT_SHA256:
+        raise ValueError("official X3D-S checkpoint hash differs from the frozen training contract")
+    return digest
+
+
+def _resolve_autocast_dtype(precision: str, device: torch.device) -> torch.dtype | None:
+    if precision == "fp32":
+        return None
+    if precision != "bf16":
+        raise ValueError("precision must be fp32 or bf16")
+    if device.type == "cuda":
+        if not torch.cuda.is_bf16_supported():
+            raise ValueError("bf16 training requires a CUDA device with BF16 support")
+        return torch.bfloat16
+    if device.type == "cpu":
+        return torch.bfloat16
+    raise ValueError("bf16 training is supported only on CUDA or CPU")
+
+
+def _wrap_distributed_model(
+    model: SkeletonFutureAnticipator,
+    distributed: DistributedContext,
+) -> torch.nn.Module:
+    if distributed.world_size == 1:
+        return model
+    return DDP(
+        model,
+        device_ids=[distributed.local_rank] if distributed.device.type == "cuda" else None,
+        find_unused_parameters=model.config.experiment_variant != "full",
+    )
+
+
+def _set_x3d_trainable(
+    model: torch.nn.Module,
+    trainable: bool,
+    distributed: DistributedContext,
+) -> torch.nn.Module:
+    base_model = model.module if isinstance(model, DDP) else model
+    parameters = tuple(base_model.local_video_encoder.parameters())
+    if all(parameter.requires_grad == trainable for parameter in parameters):
+        return model
+    was_distributed = isinstance(model, DDP)
+    if was_distributed and dist.is_initialized():
+        dist.barrier()
+    base_model.local_video_encoder.requires_grad_(trainable)
+    if was_distributed:
+        return _wrap_distributed_model(base_model, distributed)
+    return base_model
+
+
+def _loss_options(experiment_variant: str, grounding_weight: float) -> dict[str, float]:
+    if experiment_variant in {"rgb-only", "skeleton-only"}:
+        if grounding_weight:
+            raise ValueError(f"{experiment_variant} does not support grounding supervision")
+        return {
+            "semantic_multiscale_weight": 0.0,
+            "skeleton_weight": 0.0,
+            "future_branch_weight": 0.0,
+            "grounding_weight": 0.0,
+            "smoothness_weight": 0.0,
+        }
+    return {"grounding_weight": grounding_weight}
 
 
 def _train_worker(args: argparse.Namespace) -> None:
@@ -857,8 +944,12 @@ def _train_worker(args: argparse.Namespace) -> None:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = distributed.device
+    autocast_dtype = _resolve_autocast_dtype(args.precision, device)
     mapping = load_label_mapping(args.label_mapping)
-    config = SkeletonFutureConfig(num_classes=len(mapping))
+    config = SkeletonFutureConfig(
+        num_classes=len(mapping),
+        experiment_variant=args.experiment_variant,
+    )
     mapping_sha256 = file_sha256(args.label_mapping)
     mapping_metadata_path = args.label_mapping.with_suffix(
         args.label_mapping.suffix + ".metadata.json"
@@ -1084,26 +1175,29 @@ def _train_worker(args: argparse.Namespace) -> None:
         x3d_model = X3DFeatureEncoder.load_pretrained_x3d_s(
             output_dim=config.video_dim, input_fps=config.fps
         )
-        return dinov2_model, x3d_model
+        return dinov2_model, x3d_model, _verify_x3d_s_checkpoint()
 
     if distributed.is_rank0:
-        dinov2, x3d = load_pretrained_backbones()
+        dinov2, x3d, x3d_checkpoint_sha256 = load_pretrained_backbones()
         if dist.is_initialized():
             dist.barrier()
     else:
         dist.barrier()
-        dinov2, x3d = load_pretrained_backbones()
+        dinov2, x3d, x3d_checkpoint_sha256 = load_pretrained_backbones()
     model = SkeletonFutureAnticipator(
         config,
         scene_encoder=DINOv2Encoder(dinov2),
         local_video_encoder=x3d,
         class_text_embeddings=prototypes,
     ).to(device)
-    train_criterion = SkeletonFutureLoss(
-        grounding_weight=args.grounding_weight,
-    ).to(device)
+    train_loss_options = _loss_options(args.experiment_variant, args.grounding_weight)
+    val_loss_options = _loss_options(
+        args.experiment_variant,
+        args.grounding_weight if val_targets is not None else 0.0,
+    )
+    train_criterion = SkeletonFutureLoss(**train_loss_options).to(device)
     val_criterion = SkeletonFutureLoss(
-        grounding_weight=args.grounding_weight if val_targets is not None else 0.0,
+        **val_loss_options,
         distributed_backward=False,
     ).to(device)
 
@@ -1133,6 +1227,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             "label_mapping_sha256": mapping_sha256,
             "prototype_sha256": file_sha256(args.prototypes),
             "prototype_metadata": prototype_metadata,
+            "x3d_checkpoint_sha256": x3d_checkpoint_sha256,
             "train_interaction_targets_sha256": (
                 file_sha256(args.train_interaction_targets)
                 if args.train_interaction_targets is not None
@@ -1184,11 +1279,12 @@ def _train_worker(args: argparse.Namespace) -> None:
             torch.mps.set_rng_state(checkpoint["mps_rng_state"])
         start_epoch = int(checkpoint["epoch"]) + 1
         best_top1 = float(checkpoint["best_top1"])
-    if distributed.world_size > 1:
-        model = DDP(
-            model,
-            device_ids=[distributed.local_rank] if device.type == "cuda" else None,
-        )
+    model = _set_x3d_trainable(
+        model,
+        args.experiment_variant != "skeleton-only" and start_epoch >= args.freeze_x3d_epochs,
+        distributed,
+    )
+    model = _wrap_distributed_model(model, distributed)
     if distributed.is_rank0:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         (args.output_dir / "config.json").write_text(
@@ -1202,6 +1298,8 @@ def _train_worker(args: argparse.Namespace) -> None:
             json.dumps(
                 {
                     "device": str(device),
+                    "precision": args.precision,
+                    "experiment_variant": args.experiment_variant,
                     "world_size": distributed.world_size,
                     "annotations_per_gpu": args.annotations_per_gpu,
                     "horizons_per_annotation": 4,
@@ -1240,6 +1338,11 @@ def _train_worker(args: argparse.Namespace) -> None:
             )
         )
     for epoch in range(start_epoch, args.epochs):
+        model = _set_x3d_trainable(
+            model,
+            args.experiment_variant != "skeleton-only" and epoch >= args.freeze_x3d_epochs,
+            distributed,
+        )
         train_sampler.set_epoch(epoch)
         epoch_seed = deterministic_seed(args.seed, epoch, distributed.rank, "model_rng")
         random.seed(epoch_seed)
@@ -1254,7 +1357,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             optimizer=optimizer,
             grad_clip=args.grad_clip,
             max_batches=args.max_batches,
-            frozen_parameters=(x3d_parameters if epoch < args.freeze_x3d_epochs else ()),
+            autocast_dtype=autocast_dtype,
         )
         sampled_labels = torch.tensor(
             [train_label_ids[index] for index in train_sampler.last_indices],
@@ -1275,6 +1378,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             val_loader,
             device,
             max_batches=args.max_batches,
+            autocast_dtype=autocast_dtype,
         )
         scheduler.step()
         is_best = val_metrics["top1"] > best_top1

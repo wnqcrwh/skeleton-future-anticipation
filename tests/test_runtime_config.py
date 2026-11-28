@@ -10,6 +10,7 @@ def test_training_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> 
     runs_dir = tmp_path / "runs"
     monkeypatch.setenv("EGOEXO_DATA_ROOT", str(data_root))
     monkeypatch.setenv("SFA_RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("DINOV2_REVISION", "0" * 40)
 
     args = training.parse_args(
         [
@@ -31,14 +32,15 @@ def test_training_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> 
             "val_tracks",
             "--prototypes",
             "prototypes.pt",
-            "--dinov2-revision",
-            "0" * 40,
         ]
     )
 
     assert args.data_root == data_root
     assert args.output_dir == runs_dir / "default"
     assert args.workers == 4
+    assert args.dinov2_revision == "0" * 40
+    assert args.precision == "bf16"
+    assert args.experiment_variant == "full"
 
 
 def test_prepare_cli_uses_shared_runtime_roots(monkeypatch, tmp_path: Path) -> None:

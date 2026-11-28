@@ -47,11 +47,12 @@ Large videos, tracker artifacts, model weights, runs and secrets must not be com
 
 ## Install
 
-The production GPU environment is Python 3.12, PyTorch 2.8 and CUDA 12.8. Install the project and
-the RTMW runtime in the active environment:
+The production GPU environment is Python 3.12, PyTorch 2.8 and CUDA 12.8. On AutoDL, use the
+versioned setup script; it installs RTMLib against the pinned GPU ONNX Runtime and headless OpenCV
+without also installing their conflicting CPU/GUI packages:
 
 ```bash
-python -m pip install -e '.[tracker,dev]'
+bash deploy/setup_autodl.sh
 ```
 
 RTMW execution requires `onnxruntime-gpu` to expose `CUDAExecutionProvider`. The production runner
@@ -190,12 +191,51 @@ python train.py \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
   --output-dir "$SFA_RUNS_DIR/main" \
+  --dinov2-revision "$DINOV2_REVISION" \
+  --experiment-variant full \
+  --precision bf16 \
   --workers 4 \
   --device cuda
 ```
 
 For multiple GPUs, launch the same command with `torchrun`; annotations are kept intact across
-ranks. Checkpoints include the frozen manifests, mapping, prototype and runtime invariants.
+ranks. Checkpoints include the frozen manifests, mapping, prototype, DINOv2 revision, verified
+X3D-S weight hash, precision and experiment variant. X3D-S is genuinely frozen for the first three
+epochs and then unfrozen; BF16 autocast is used on supported CUDA GPUs.
+
+The required architecture ablations reuse exactly the same manifests and command. Change only
+`--experiment-variant` and `--output-dir`:
+
+```bash
+common_args=(
+  --data-root "$EGOEXO_DATA_ROOT"
+  --takes "$EGOEXO_DATA_ROOT/takes.json"
+  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv"
+  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json"
+  --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json"
+  --train-usable-manifest "$SFA_ARTIFACTS_DIR/train_usable.json"
+  --val-usable-manifest "$SFA_ARTIFACTS_DIR/val_usable.json"
+  --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
+  --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
+  --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt"
+  --dinov2-revision "$DINOV2_REVISION"
+  --precision bf16
+  --workers 4
+  --device cuda
+)
+for variant in rgb-only skeleton-only static-routing body-only; do
+  python train.py \
+    "${common_args[@]}" \
+    --experiment-variant "$variant" \
+    --output-dir "$SFA_RUNS_DIR/$variant"
+done
+```
+
+`body-only` masks joints 17--132 while preserving the WholeBody133 tensor contract;
+`static-routing` replaces predicted motion paths with the latest observed locations and uniform
+valid-part body routing. `rgb-only` and `skeleton-only` bypass the other modality and disable losses
+that require routed outputs. Grounding supervision is valid only for `full`, `body-only`, and
+`static-routing`.
 
 ## Required evaluation
 

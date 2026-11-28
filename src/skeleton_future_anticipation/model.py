@@ -140,7 +140,7 @@ class X3DFeatureEncoder(nn.Module):
             output_dim,
             feature_dim=feature_dim,
             clip_length=13,
-            input_size=182,
+            input_size=160,
             temporal_stride=6 * input_fps / 30,
         )
 
@@ -1047,6 +1047,14 @@ class SkeletonFutureAnticipator(nn.Module):
             nn.LayerNorm(2 * self.config.video_dim),
             nn.Linear(2 * self.config.video_dim, self.config.semantic_dim),
         )
+        self.rgb_semantic_projector = (
+            nn.Sequential(
+                nn.LayerNorm(self.config.video_dim),
+                nn.Linear(self.config.video_dim, self.config.semantic_dim),
+            )
+            if self.config.experiment_variant == "rgb-only"
+            else None
+        )
         if self.config.freeze_scene_encoder:
             self.scene_encoder.requires_grad_(False)
             self.scene_encoder.eval()
@@ -1136,7 +1144,32 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("horizon must contain one value per sample")
         if not torch.isfinite(horizon).all() or (horizon < 0.5).any():
             raise ValueError("horizon values must be finite and at least 0.5 seconds")
+
+        if self.config.experiment_variant == "rgb-only":
+            if self.rgb_semantic_projector is None:
+                raise RuntimeError("rgb-only projector is unavailable")
+            video_features = self.local_video_encoder(exo_video.permute(0, 2, 1, 3, 4))
+            semantic_embedding = F.normalize(self.rgb_semantic_projector(video_features), dim=-1)
+            return {
+                "class_text_embeddings": self.class_text_embeddings,
+                "logits": semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
+                "semantic_embedding": semantic_embedding,
+            }
+
+        if self.config.experiment_variant == "body-only":
+            tracked_pose = tracked_pose.clone()
+            tracked_pose[:, :, 17:] = 0
         skeleton = self.skeleton_encoder(tracked_pose, horizon)
+        if self.config.experiment_variant == "skeleton-only":
+            semantic_embedding = skeleton["skeleton_semantic_embedding"]
+            logits = semantic_embedding @ self.class_text_embeddings.transpose(0, 1)
+            return {
+                "class_text_embeddings": self.class_text_embeddings,
+                "logits": logits,
+                "semantic_embedding": semantic_embedding,
+                "skeleton_logits": logits,
+                "skeleton_semantic_embedding": semantic_embedding,
+            }
         future_transition = self.future_transition(
             skeleton["tokens"],
             skeleton["intention"],
@@ -1154,15 +1187,18 @@ class SkeletonFutureAnticipator(nn.Module):
         route_query = (
             skeleton["intention"] + self.body_route_horizon(horizon) + transition_embedding
         )
-        route_logits = torch.einsum(
-            "bd,btpd->btp", route_query, skeleton["part_features"]
-        ) / math.sqrt(self.config.skeleton_dim)
-        route_logits = route_logits + self.config.transition_prior_weight * torch.log(
-            future_transition["part_activity"][
-                :, None, : self.skeleton_encoder.num_parts
-            ].clamp_min(1e-6)
-        )
         part_valid = skeleton["part_valid"]
+        if self.config.experiment_variant == "static-routing":
+            route_logits = torch.zeros_like(part_valid, dtype=skeleton["part_features"].dtype)
+        else:
+            route_logits = torch.einsum(
+                "bd,btpd->btp", route_query, skeleton["part_features"]
+            ) / math.sqrt(self.config.skeleton_dim)
+            route_logits = route_logits + self.config.transition_prior_weight * torch.log(
+                future_transition["part_activity"][
+                    :, None, : self.skeleton_encoder.num_parts
+                ].clamp_min(1e-6)
+            )
         route_logits = route_logits.masked_fill(~part_valid, torch.finfo(route_logits.dtype).min)
         route_valid = part_valid.any(dim=-1)
         route_logits = torch.where(
@@ -1224,15 +1260,32 @@ class SkeletonFutureAnticipator(nn.Module):
             last_joint_positions,
             torch.zeros_like(last_joint_positions),
         )
-        future_pose2d = last_joint_positions[:, None] + future_transition["future_pose_offsets"]
+        if self.config.experiment_variant == "static-routing":
+            future_pose2d = last_joint_positions[:, None].expand(
+                -1, self.config.future_transition_steps, -1, -1
+            )
+        else:
+            future_pose2d = last_joint_positions[:, None] + future_transition["future_pose_offsets"]
         membership = self.skeleton_encoder.membership.to(dtype=future_pose2d.dtype)
         future_part_paths = (
             torch.einsum("pj,bkjc->bkpc", membership, future_pose2d)
             / membership.sum(dim=-1)[None, None, :, None]
         )
-        future_path_activity = future_transition["onset_probabilities"][
-            :, :, : self.skeleton_encoder.num_parts
-        ].cumsum(dim=1)
+        if self.config.experiment_variant == "static-routing":
+            observed_parts = torch.einsum(
+                "pj,bj->bp",
+                membership,
+                (last_valid_index >= 0).to(membership.dtype),
+            ).gt(0)
+            future_path_activity = (
+                observed_parts[:, None]
+                .expand(-1, self.config.future_transition_steps, -1)
+                .to(future_pose2d.dtype)
+            )
+        else:
+            future_path_activity = future_transition["onset_probabilities"][
+                :, :, : self.skeleton_encoder.num_parts
+            ].cumsum(dim=1)
 
         scout_indices = scout_frame_indices(
             exo_video.shape[1], self.config.scout_frames, device=exo_video.device

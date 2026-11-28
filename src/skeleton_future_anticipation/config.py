@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+EXPERIMENT_VARIANTS = ("full", "rgb-only", "skeleton-only", "static-routing", "body-only")
+
 
 @dataclass(frozen=True)
 class TemporalSlice:
@@ -31,6 +33,7 @@ def default_slices() -> tuple[TemporalSlice, ...]:
 @dataclass(frozen=True)
 class SkeletonFutureConfig:
     num_classes: int
+    experiment_variant: str = "full"
     num_joints: int = 133
     pose_channels: int = 3
     fps: int = 15
@@ -59,6 +62,8 @@ class SkeletonFutureConfig:
     def __post_init__(self) -> None:
         if self.num_classes <= 0:
             raise ValueError("num_classes must be positive")
+        if self.experiment_variant not in EXPERIMENT_VARIANTS:
+            raise ValueError(f"experiment_variant must be one of {EXPERIMENT_VARIANTS}")
         if self.num_joints != 133:
             raise ValueError("num_joints must be 133 for the WholeBody133 skeleton layout")
         if self.pose_channels != 3:

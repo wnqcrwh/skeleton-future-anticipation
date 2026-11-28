@@ -11,12 +11,16 @@ from torch.utils.data import DataLoader
 
 from skeleton_future_anticipation.spatial import DEFAULT_SPATIAL_FRAME_CONTRACT
 from skeleton_future_anticipation.training import (
+    DistributedContext,
     EpochWeightedAnnotationSampler,
     NaturalDistributedAnnotationSampler,
     StridedDistributedSampler,
     _class_counts,
+    _loss_options,
     _persist_epoch_outputs,
+    _resolve_autocast_dtype,
     _resolve_pinned_dinov2_repo,
+    _set_x3d_trainable,
     _sqrt_inverse_frequency_weights,
     _validate_prototype_collisions,
     _validate_resume_arguments,
@@ -138,6 +142,9 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
         "max_missing_frame_gap": 6,
         "train_sampling": "sqrt-balanced",
         "dinov2_revision": "a" * 40,
+        "x3d_checkpoint_sha256": "x3d",
+        "precision": "bf16",
+        "experiment_variant": "full",
         "data_root": "/new/data",
     }
     previous = dict(contract, data_root="/old/data")
@@ -146,6 +153,8 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
         _validate_resume_arguments(
             {"arguments": previous}, dict(contract, prototype_sha256="different")
         )
+    with pytest.raises(ValueError, match="precision"):
+        _validate_resume_arguments({"arguments": previous}, dict(contract, precision="fp32"))
 
 
 def test_github_dinov2_repo_is_pinned_to_full_commit() -> None:
@@ -156,6 +165,26 @@ def test_github_dinov2_repo_is_pinned_to_full_commit() -> None:
     )
     with pytest.raises(ValueError, match="full 40-character"):
         _resolve_pinned_dinov2_repo("facebookresearch/dinov2", "github", "main")
+
+
+def test_precision_and_baseline_loss_contracts() -> None:
+    assert _resolve_autocast_dtype("fp32", torch.device("cpu")) is None
+    assert _resolve_autocast_dtype("bf16", torch.device("cpu")) is torch.bfloat16
+    options = _loss_options("rgb-only", 0.0)
+    assert options["future_branch_weight"] == 0
+    assert options["smoothness_weight"] == 0
+    with pytest.raises(ValueError, match="does not support grounding"):
+        _loss_options("skeleton-only", 0.1)
+
+
+def test_x3d_freeze_changes_requires_grad_instead_of_discarding_gradients() -> None:
+    model = nn.Module()
+    model.local_video_encoder = nn.Linear(2, 2)
+    context = DistributedContext(0, 0, 1, torch.device("cpu"), False)
+    model = _set_x3d_trainable(model, False, context)
+    assert not any(parameter.requires_grad for parameter in model.local_video_encoder.parameters())
+    model = _set_x3d_trainable(model, True, context)
+    assert all(parameter.requires_grad for parameter in model.local_video_encoder.parameters())
 
 
 def test_validation_grounding_metadata_uses_frozen_split_and_contract() -> None:

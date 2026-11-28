@@ -191,12 +191,16 @@ class SkeletonFutureLoss(nn.Module):
             outputs["logits"] / self.semantic_temperature, targets, reduction="none"
         )
         semantic = masked_mean("semantic", semantic_values.sum(), count)
-        skeleton_values = F.cross_entropy(
-            outputs["skeleton_logits"] / self.semantic_temperature,
-            targets,
-            reduction="none",
-        )
-        skeleton = masked_mean("skeleton", skeleton_values.sum(), count)
+        skeleton = zero
+        if self.skeleton_weight:
+            if "skeleton_logits" not in outputs:
+                raise ValueError("skeleton_logits are required for the skeleton branch")
+            skeleton_values = F.cross_entropy(
+                outputs["skeleton_logits"] / self.semantic_temperature,
+                targets,
+                reduction="none",
+            )
+            skeleton = masked_mean("skeleton", skeleton_values.sum(), count)
 
         future_branch = zero
         if self.future_branch_weight:
@@ -378,15 +382,25 @@ class SkeletonFutureLoss(nn.Module):
                 )
             grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
 
-        body_sum, body_count = canonical_curve_statistics(
-            outputs["past_body_centers"], outputs["past_body_route_valid"]
-        )
-        object_sum, object_count = canonical_curve_statistics(outputs["object_centers"])
-        future_sum, future_count = canonical_curve_statistics(outputs["future_pose2d"])
-        body_smooth = masked_mean("body_smooth", body_sum, body_count)
-        object_smooth = masked_mean("object_smooth", object_sum, object_count)
-        future_smooth = masked_mean("future_smooth", future_sum, future_count)
-        smoothness = body_smooth + object_smooth + future_smooth
+        smoothness = zero
+        if self.smoothness_weight:
+            required = (
+                "past_body_centers",
+                "past_body_route_valid",
+                "object_centers",
+                "future_pose2d",
+            )
+            if any(name not in outputs for name in required):
+                raise ValueError("route outputs are required for smoothness")
+            body_sum, body_count = canonical_curve_statistics(
+                outputs["past_body_centers"], outputs["past_body_route_valid"]
+            )
+            object_sum, object_count = canonical_curve_statistics(outputs["object_centers"])
+            future_sum, future_count = canonical_curve_statistics(outputs["future_pose2d"])
+            body_smooth = masked_mean("body_smooth", body_sum, body_count)
+            object_smooth = masked_mean("object_smooth", object_sum, object_count)
+            future_smooth = masked_mean("future_smooth", future_sum, future_count)
+            smoothness = body_smooth + object_smooth + future_smooth
 
         statistics["final_sum"] = statistics["semantic_sum"]
         statistics["final_count"] = statistics["semantic_count"]

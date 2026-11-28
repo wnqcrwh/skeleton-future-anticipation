@@ -44,9 +44,24 @@ def fake_x3d() -> nn.Module:
     )
 
 
-def small_model() -> SkeletonFutureAnticipator:
+class FakeX3DHead(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.output_pool = nn.AdaptiveAvgPool3d(1)
+        self.proj = nn.Linear(192, 400)
+        self.activation = nn.Softmax(dim=-1)
+
+
+class FakeOfficialX3D(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList((nn.Identity(), FakeX3DHead()))
+
+
+def small_model(experiment_variant: str = "full") -> SkeletonFutureAnticipator:
     config = SkeletonFutureConfig(
         num_classes=7,
+        experiment_variant=experiment_variant,
         fps=4,
         skeleton_dim=32,
         visual_dim=32,
@@ -108,6 +123,22 @@ def test_config_freezes_wholebody133_and_has_no_independent_hand_branch() -> Non
     assert not hasattr(config, "hand_refinement")
     with pytest.raises(ValueError, match="WholeBody133"):
         SkeletonFutureConfig(num_classes=2, num_joints=17)
+    with pytest.raises(ValueError, match="experiment_variant"):
+        SkeletonFutureConfig(num_classes=2, experiment_variant="unknown")
+
+
+def test_official_x3d_s_adapter_uses_the_checkpoint_training_crop() -> None:
+    backbone = FakeOfficialX3D()
+    encoder = X3DFeatureEncoder.from_pytorchvideo_x3d_s(
+        backbone,
+        output_dim=24,
+        input_fps=15,
+    )
+    assert encoder.clip_length == 13
+    assert encoder.input_size == 160
+    assert encoder.temporal_stride == 3
+    assert isinstance(backbone.blocks[-1].proj, nn.Identity)
+    assert backbone.blocks[-1].activation is None
 
 
 def test_model_forward_is_past_only_and_emits_133_point_future_routes() -> None:
@@ -138,6 +169,36 @@ def test_model_rejects_old_17_point_inputs() -> None:
     video, _pose, horizon = past_inputs(model, batch=1)
     with pytest.raises(ValueError, match="133"):
         model(video, torch.zeros(1, 12, 17, 3), horizon)
+
+
+def test_rgb_and_skeleton_baselines_ignore_the_excluded_modality() -> None:
+    rgb_model = small_model("rgb-only").eval()
+    video, pose, horizon = past_inputs(rgb_model, batch=1)
+    skeleton_model = small_model("skeleton-only").eval()
+    with torch.no_grad():
+        rgb_reference = rgb_model(video, pose, horizon)["logits"]
+        rgb_changed_pose = rgb_model(video, torch.zeros_like(pose), horizon)["logits"]
+        skeleton_reference = skeleton_model(video, pose, horizon)["logits"]
+        skeleton_changed_video = skeleton_model(torch.zeros_like(video), pose, horizon)["logits"]
+    assert torch.equal(rgb_reference, rgb_changed_pose)
+    assert torch.equal(skeleton_reference, skeleton_changed_video)
+
+
+def test_body_only_and_static_routing_have_frozen_ablation_semantics() -> None:
+    body_model = small_model("body-only").eval()
+    video, pose, horizon = past_inputs(body_model, batch=1)
+    changed_non_body = pose.clone()
+    changed_non_body[:, :, 17:, :2] = torch.rand_like(changed_non_body[:, :, 17:, :2])
+    static_model = small_model("static-routing").eval()
+    with torch.no_grad():
+        body_reference = body_model(video, pose, horizon)["logits"]
+        body_changed = body_model(video, changed_non_body, horizon)["logits"]
+        static_outputs = static_model(video, pose, horizon)
+    assert torch.equal(body_reference, body_changed)
+    assert torch.equal(
+        static_outputs["future_pose2d"],
+        static_outputs["future_pose2d"][:, :1].expand_as(static_outputs["future_pose2d"]),
+    )
 
 
 def test_four_horizons_remain_grouped_without_future_inputs() -> None:
