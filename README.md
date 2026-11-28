@@ -359,9 +359,9 @@ conda activate skeleton-future-anticipation
 
 python -m pip install --upgrade pip
 
-# Formal training host: fixed CUDA 12.4 stack
-python -m pip install torch==2.6.0 torchvision==0.21.0 \
-  --index-url https://download.pytorch.org/whl/cu124
+# Formal training host: fixed CUDA 12.8 stack
+python -m pip install torch==2.8.0 torchvision==0.23.0 \
+  --index-url https://download.pytorch.org/whl/cu128
 
 python -m pip install -r requirements.txt
 python -m pip install -e . --no-deps
@@ -372,8 +372,8 @@ and test tools. PyTorchVideo is pinned to the Git commit tested with this Python
 machines do not silently receive different implementations. Installing the project editable with
 `--no-deps` prevents pip from resolving the same dependencies a second time.
 
-The formal training machine is fixed to CUDA 12.4. Its tested target stack is Python 3.12,
-PyTorch `2.6.0`, torchvision `0.21.0`, and the official `cu124` wheels. These versions are pinned
+The formal training machine is fixed to CUDA 12.8. Its tested target stack is Python 3.12,
+PyTorch `2.8.0`, torchvision `0.23.0`, and the official `cu128` wheels. These versions are pinned
 identically in both dependency files. On CPU or Apple Silicon, omit the explicit CUDA-wheel
 command and let `requirements.txt` install the platform wheels. CUDA and Apple MPS use ordinary
 PyTorch device placement with no hard-coded CUDA path. CPU and MPS are suitable for tests and
@@ -392,6 +392,34 @@ python -m pytest -q
 
 The first explicit call to `X3DFeatureEncoder.load_pretrained_x3d_s(...)` downloads the roughly
 30 MB Kinetics-400 checkpoint into the normal PyTorch cache. Imports and tests do not download it.
+
+### AutoDL RTX 5090 image layout
+
+On the current AutoDL image, keep portable code and the installed Python environment on the 30 GB
+system disk, and all growing files on the 150 GB data disk:
+
+```text
+/root/sfa/repo                         code; included when the system image is saved
+/root/miniconda3                       Python environment; included in the system image
+/root/autodl-tmp/sfa/data              downloaded datasets
+/root/autodl-tmp/sfa/artifacts         manifests, prototypes, tracker outputs
+/root/autodl-tmp/sfa/runs              checkpoints and metrics
+/root/autodl-tmp/sfa/cache             pip, Torch and Hugging Face caches
+```
+
+The tracked, non-secret [`deploy/autodl.env`](deploy/autodl.env) is the single path configuration.
+Install and verify the complete environment with:
+
+```bash
+cd /root/sfa/repo
+bash deploy/setup_autodl.sh
+set -a; source deploy/autodl.env; set +a
+```
+
+The training and preparation CLIs then use `EGOEXO_DATA_ROOT`, `SFA_ARTIFACTS_DIR`, and
+`SFA_RUNS_DIR` as their defaults. To make the Lab22 Python pipeline load the same file directly,
+set `SFA_ENV_FILE=/root/sfa/repo/deploy/autodl.env`. Keep `LAB22_API_KEY` outside the repository and
+outside the saved image; export it only in the active shell when a download is required.
 
 ## Usage guide
 

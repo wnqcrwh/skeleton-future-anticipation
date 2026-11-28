@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
 import warnings
 from collections import Counter, defaultdict
@@ -154,6 +155,9 @@ def _write_usable_manifest(
                 if step_to_label is None
                 else step_to_label[item.group.segment.step_unique_id]
             ),
+            "tracked_pose_path": None,
+            "pose_track_key": None,
+            "tracked_pose_sha256": None,
         }
         for item in sorted(samples, key=lambda item: annotation_key(item.group.segment))
     ]
@@ -1326,6 +1330,9 @@ def _spatial_overlay_audit_command(args: argparse.Namespace) -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    data_root = os.environ.get("EGOEXO_DATA_ROOT")
+    data_root_default = Path(data_root) if data_root else None
+    artifacts_dir = Path(os.environ.get("SFA_ARTIFACTS_DIR", "artifacts"))
     parser = argparse.ArgumentParser(description="Prepare fixed training artifacts")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1361,9 +1368,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "select-takes",
         help="select train/val take UIDs with usable causal body pose before video download",
     )
-    selection.add_argument("--data-root", type=Path, required=True)
+    selection.add_argument(
+        "--data-root",
+        type=Path,
+        default=data_root_default,
+        required=data_root_default is None,
+    )
     selection.add_argument("--label-mapping", type=Path, required=True)
-    selection.add_argument("--output-dir", type=Path, default=Path("artifacts"))
+    selection.add_argument("--output-dir", type=Path, default=artifacts_dir)
     selection.add_argument(
         "--splits", nargs="+", choices=("train", "val"), default=("train", "val")
     )
@@ -1379,7 +1391,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     final_mapping = subparsers.add_parser(
         "final-mapping", help="build the final train vocabulary after exact RGB+pose preflight"
     )
-    final_mapping.add_argument("--data-root", type=Path, required=True)
+    final_mapping.add_argument(
+        "--data-root",
+        type=Path,
+        default=data_root_default,
+        required=data_root_default is None,
+    )
     final_mapping.add_argument("--takes", type=Path, required=True)
     final_mapping.add_argument("--candidate-label-mapping", type=Path, required=True)
     final_mapping.add_argument("--train-annotations", type=Path, required=True)
@@ -1401,7 +1418,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "validation-manifest",
         help="freeze validation annotations under the final train preflight contract",
     )
-    validation_manifest.add_argument("--data-root", type=Path, required=True)
+    validation_manifest.add_argument(
+        "--data-root",
+        type=Path,
+        default=data_root_default,
+        required=data_root_default is None,
+    )
     validation_manifest.add_argument("--takes", type=Path, required=True)
     validation_manifest.add_argument("--label-mapping", type=Path, required=True)
     validation_manifest.add_argument("--val-annotations", type=Path, required=True)
@@ -1413,7 +1435,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets = subparsers.add_parser(
         "interaction-targets", help="generate confidence-weighted offline object targets"
     )
-    targets.add_argument("--data-root", type=Path, required=True)
+    targets.add_argument(
+        "--data-root",
+        type=Path,
+        default=data_root_default,
+        required=data_root_default is None,
+    )
     targets.add_argument("--takes", type=Path, required=True)
     targets.add_argument("--annotations", type=Path, required=True)
     targets.add_argument("--label-mapping", type=Path, required=True)
@@ -1440,7 +1467,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "spatial-overlay-audit",
         help="write deterministic real exo RGB + body-pose overlays for manual review",
     )
-    overlay.add_argument("--data-root", type=Path, required=True)
+    overlay.add_argument(
+        "--data-root",
+        type=Path,
+        default=data_root_default,
+        required=data_root_default is None,
+    )
     overlay.add_argument("--takes", type=Path, required=True)
     overlay.add_argument("--split", choices=("train", "val"), required=True)
     overlay.add_argument("--output-dir", type=Path, required=True)

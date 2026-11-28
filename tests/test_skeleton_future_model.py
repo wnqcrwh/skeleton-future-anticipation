@@ -1637,6 +1637,24 @@ def test_object_router_uses_body_motion_as_a_spatial_prior() -> None:
     assert routed["centers"][1, 0, 0] > 0.5
 
 
+def test_object_router_zero_spread_keeps_gradients_finite() -> None:
+    router = ObjectRouter(visual_dim=2, local_radius=0)
+    patches = torch.ones(1, 1, 1, 2, requires_grad=True)
+    paths = torch.zeros(1, 1, 1, 2, requires_grad=True)
+    routed = router(
+        torch.ones(1, 2),
+        patches,
+        (1, 1),
+        paths,
+        torch.ones(1, 1, 1),
+    )
+
+    routed["spread"].sum().backward()
+
+    assert torch.isfinite(patches.grad).all()
+    assert torch.isfinite(paths.grad).all()
+
+
 def test_object_router_spatial_prior_uses_isotropic_pixel_distance() -> None:
     router = ObjectRouter(visual_dim=2, temperature=0.1)
     with torch.no_grad():

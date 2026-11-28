@@ -4,7 +4,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.venv-lab22/
 venv/
+.env
+!.env.example
 build/
 dist/
 *.egg-info/

@@ -10,8 +10,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "numpy>=1.24,<3.0",
-  "torch==2.6.0",
-  "torchvision==0.21.0",
+  "torch==2.8.0",
+  "torchvision==0.23.0",
   "pytorchvideo @ git+https://github.com/facebookresearch/pytorchvideo.git@f3142bb05cdb56af0704ab6f0adfb0c7bbafe4a0",
   "av>=18,<19",
   "opencv-python-headless>=4.8,<5.0",
@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 data = [
+  "lab22==0.1.4",
   "ego4d>=1.7.1,<2.0",
   "awscli>=1.32,<2.0",
 ]

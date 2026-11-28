@@ -154,13 +154,19 @@ class UsableAnnotationEntry:
     take_uid: str
     step_unique_id: int
     label_id: int
+    tracked_pose_path: str | None = None
+    pose_track_key: str | None = None
+    tracked_pose_sha256: str | None = None
 
-    def to_dict(self) -> dict[str, str | int]:
+    def to_dict(self) -> dict[str, str | int | None]:
         return {
             "annotation_key": self.annotation_key,
             "take_uid": self.take_uid,
             "step_unique_id": self.step_unique_id,
             "label_id": self.label_id,
+            "tracked_pose_path": self.tracked_pose_path,
+            "pose_track_key": self.pose_track_key,
+            "tracked_pose_sha256": self.tracked_pose_sha256,
         }
 
 
@@ -231,6 +237,9 @@ class EgoExo4DSample:
     exo_camera: str
     ego_camera: str | None
     exo_calibration: Path | None = None
+    tracked_pose: Path | None = None
+    pose_track_key: str | None = None
+    tracked_pose_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +278,7 @@ EGOPOSE_PART_JOINTS = {
 
 PROTOTYPE_FORMAT_VERSION = 2
 INTERACTION_TARGET_FORMAT_VERSION = 4
-USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 3
+USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION = 4
 
 
 def file_sha256(path: str | Path) -> str:
@@ -347,7 +356,7 @@ def load_usable_annotation_manifest(
     }
     if not isinstance(metadata, dict) or not required_metadata <= metadata.keys():
         raise ValueError("usable annotation manifest metadata is incomplete")
-    if metadata["format_version"] != USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION:
+    if metadata["format_version"] not in {3, USABLE_ANNOTATION_MANIFEST_FORMAT_VERSION}:
         raise ValueError("unsupported usable annotation manifest format")
     if metadata["stage"] != "fixed_usable_annotation_manifest":
         raise ValueError("usable annotation manifest has the wrong artifact stage")
@@ -371,15 +380,48 @@ def load_usable_annotation_manifest(
         raise TypeError("usable annotation manifest entries must be a list")
     entries: list[UsableAnnotationEntry] = []
     seen: set[str] = set()
-    required_entry = {"annotation_key", "take_uid", "step_unique_id", "label_id"}
+    legacy_entry = {"annotation_key", "take_uid", "step_unique_id", "label_id"}
+    external_entry = legacy_entry | {
+        "tracked_pose_path",
+        "pose_track_key",
+        "tracked_pose_sha256",
+    }
     for raw in raw_entries:
-        if not isinstance(raw, dict) or set(raw) != required_entry:
+        expected_entry = legacy_entry if metadata["format_version"] == 3 else external_entry
+        if not isinstance(raw, dict) or set(raw) != expected_entry:
             raise ValueError("usable annotation manifest entry fields are invalid")
+        tracked_values = (
+            raw.get("tracked_pose_path"),
+            raw.get("pose_track_key"),
+            raw.get("tracked_pose_sha256"),
+        )
+        if any(value is None for value in tracked_values) and not all(
+            value is None for value in tracked_values
+        ):
+            raise ValueError("external pose manifest fields must be all present or all null")
+        if tracked_values[0] is not None:
+            tracked_path = Path(str(tracked_values[0]))
+            digest = str(tracked_values[2])
+            if (
+                tracked_path.is_absolute()
+                or ".." in tracked_path.parts
+                or not str(tracked_values[1])
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest.lower())
+            ):
+                raise ValueError("external pose manifest provenance is invalid")
         entry = UsableAnnotationEntry(
             annotation_key=str(raw["annotation_key"]),
             take_uid=str(raw["take_uid"]),
             step_unique_id=int(raw["step_unique_id"]),
             label_id=int(raw["label_id"]),
+            tracked_pose_path=(
+                None if tracked_values[0] is None else str(tracked_values[0])
+            ),
+            pose_track_key=(None if tracked_values[1] is None else str(tracked_values[1])),
+            tracked_pose_sha256=(
+                None if tracked_values[2] is None else str(tracked_values[2]).lower()
+            ),
         )
         if entry.annotation_key in seen:
             raise ValueError("usable annotation manifest contains duplicate annotation keys")
@@ -1937,6 +1979,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         model_fps: float = 15.0,
         teacher_fps: float = 10.0,
         source_pose_fps: float = 30.0,
+        min_pose_confidence: float = 0.2,
         scout_frames: int = 4,
         interaction_patch_size: int = 14,
         hand_pose_dir: str | Path | None = None,
@@ -1951,6 +1994,8 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             for value in (model_fps, teacher_fps, source_pose_fps)
         ):
             raise ValueError("Dataset frame rates must be finite and positive")
+        if not math.isfinite(min_pose_confidence) or not 0 <= min_pose_confidence <= 1:
+            raise ValueError("min_pose_confidence must be in [0,1]")
         mapped_labels = set(label_mapping.values())
         if mapped_labels != set(range(num_classes)):
             raise ValueError("label mapping must cover every contiguous model class")
@@ -1973,6 +2018,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         self.model_fps = model_fps
         self.teacher_fps = teacher_fps
         self.source_pose_fps = source_pose_fps
+        self.min_pose_confidence = min_pose_confidence
         self.scout_frames = scout_frames
         self.interaction_patch_size = interaction_patch_size
         self.hand_pose_dir = Path(hand_pose_dir) if hand_pose_dir is not None else None
@@ -2025,29 +2071,58 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
                 torch.ones(exo_video.shape[-2:], dtype=torch.bool),
                 self.interaction_patch_size,
             )
-        tracked_pose = load_egopose_2d(
-            sample.body_pose,
-            sample.camera_pose,
-            observation_times,
-            camera=sample.exo_camera,
-            source_fps=self.source_pose_fps,
-            spatial_transform=spatial_transform,
-        )
+        if sample.tracked_pose is None:
+            tracked_pose = load_egopose_2d(
+                sample.body_pose,
+                sample.camera_pose,
+                observation_times,
+                camera=sample.exo_camera,
+                source_fps=self.source_pose_fps,
+                spatial_transform=spatial_transform,
+            )
+        else:
+            from .external_pose import load_wholebody_track
+
+            tracked_pose = load_wholebody_track(
+                sample.tracked_pose,
+                observation_times,
+                source_fps=self.source_pose_fps,
+                spatial_transform=spatial_transform,
+                image_size=source_image_size,
+                min_confidence=self.min_pose_confidence,
+            )
 
         timeline = build_teacher_timeline(sample.window, fps=self.teacher_fps)
         timeline_valid = torch.tensor(timeline.valid, dtype=torch.bool)
-        future_pose2d = load_egopose_2d(
-            sample.body_pose,
-            sample.camera_pose,
-            timeline.timestamps,
-            camera=sample.exo_camera,
-            source_fps=self.source_pose_fps,
-            spatial_transform=spatial_transform,
+        empty_values = torch.zeros(len(timeline.timestamps), len(COCO17_JOINT_NAMES), 3)
+        empty_valid = torch.zeros(
+            len(timeline.timestamps), len(COCO17_JOINT_NAMES), dtype=torch.bool
         )
-        future_pose3d = load_egopose_3d(
-            sample.body_pose,
-            timeline.timestamps,
-            source_fps=self.source_pose_fps,
+        empty_pose = SampledPose(
+            empty_values,
+            empty_valid,
+            tuple(None for _ in timeline.timestamps),
+        )
+        future_pose2d = (
+            load_egopose_2d(
+                sample.body_pose,
+                sample.camera_pose,
+                timeline.timestamps,
+                camera=sample.exo_camera,
+                source_fps=self.source_pose_fps,
+                spatial_transform=spatial_transform,
+            )
+            if sample.body_pose.is_file() and sample.camera_pose.is_file()
+            else empty_pose
+        )
+        future_pose3d = (
+            load_egopose_3d(
+                sample.body_pose,
+                timeline.timestamps,
+                source_fps=self.source_pose_fps,
+            )
+            if sample.body_pose.is_file()
+            else empty_pose
         )
         future_ego_timestamps = timeline.timestamps[timeline.boundary_index :]
         future_ego_timeline_valid = timeline_valid[timeline.boundary_index :]

@@ -10,7 +10,8 @@ import subprocess
 import time
 import warnings
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -358,6 +359,7 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     grad_clip: float = 1.0,
     max_batches: int | None = None,
+    frozen_parameters: Sequence[torch.nn.Parameter] = (),
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -397,6 +399,8 @@ def run_epoch(
                 ]
                 if hand_gradients:
                     hand_gradient_norm = torch.stack(hand_gradients).sum().sqrt()
+                for parameter in frozen_parameters:
+                    parameter.grad = None
                 if grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
@@ -617,6 +621,7 @@ def _build_samples_from_manifest(
     data_root: Path,
     body_pose_dir: Path,
     camera_pose_dir: Path,
+    tracked_pose_dir: Path | None,
     limit: int | None,
     expected_calibration_manifest_sha256: str | None = None,
 ) -> list:
@@ -632,6 +637,11 @@ def _build_samples_from_manifest(
         expected_contract=contract,
         expected_spatial_contract=DEFAULT_SPATIAL_FRAME_CONTRACT,
     )
+    external_entries = [entry for entry in entries if entry.tracked_pose_path is not None]
+    if external_entries and len(external_entries) != len(entries):
+        raise ValueError(f"{split} manifest cannot mix official and external past pose")
+    if bool(external_entries) != (tracked_pose_dir is not None):
+        raise ValueError(f"{split} tracked-pose directory does not match its manifest")
     segments = load_keystep_segments(annotations, label_mapping=mapping, skip_invalid=True)
     groups = build_annotation_groups(
         build_anticipation_windows(
@@ -646,7 +656,7 @@ def _build_samples_from_manifest(
         data_root=data_root,
         body_pose_dir=body_pose_dir,
         camera_pose_dir=camera_pose_dir,
-        require_pose=True,
+        require_pose=tracked_pose_dir is None,
     )
     by_key = {annotation_key(item.group.segment): item for item in materialized}
     selected = []
@@ -661,6 +671,25 @@ def _build_samples_from_manifest(
             or segment.target_id != entry.label_id
         ):
             raise ValueError(f"{split} manifest entry does not match the source annotation")
+        if tracked_pose_dir is not None:
+            relative_pose = Path(entry.tracked_pose_path or "")
+            tracked_pose = tracked_pose_dir / relative_pose
+            if not tracked_pose.is_file():
+                raise ValueError(f"{split} external pose is unavailable: {tracked_pose}")
+            if file_sha256(tracked_pose) != entry.tracked_pose_sha256:
+                raise ValueError(f"{split} external pose provenance has drifted")
+            item = replace(
+                item,
+                horizons=tuple(
+                    replace(
+                        sample,
+                        tracked_pose=tracked_pose,
+                        pose_track_key=entry.pose_track_key,
+                        tracked_pose_sha256=entry.tracked_pose_sha256,
+                    )
+                    for sample in item.horizons
+                ),
+            )
         missing_video = next(
             (sample.exo_video for sample in item.horizons if not sample.exo_video.is_file()), None
         )
@@ -862,8 +891,15 @@ def _persist_epoch_outputs(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    data_root = os.environ.get("EGOEXO_DATA_ROOT")
+    runs_dir = Path(os.environ.get("SFA_RUNS_DIR", "runs"))
     parser = argparse.ArgumentParser(description="Train the Ego-Exo4D anticipation model")
-    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=Path(data_root) if data_root else None,
+        required=data_root is None,
+    )
     parser.add_argument("--takes", type=Path, required=True)
     parser.add_argument("--label-mapping", type=Path, required=True)
     parser.add_argument("--train-annotations", type=Path, required=True)
@@ -874,10 +910,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-camera-pose-dir", type=Path, required=True)
     parser.add_argument("--val-body-pose-dir", type=Path, required=True)
     parser.add_argument("--val-camera-pose-dir", type=Path, required=True)
+    parser.add_argument("--train-tracked-pose-dir", type=Path)
+    parser.add_argument("--val-tracked-pose-dir", type=Path)
     parser.add_argument("--prototypes", type=Path, required=True)
     parser.add_argument("--train-interaction-targets", type=Path)
     parser.add_argument("--val-interaction-targets", type=Path)
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/default"))
+    parser.add_argument("--output-dir", type=Path, default=runs_dir / "default")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
@@ -886,7 +924,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, dest="legacy_batch_size")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--x3d-lr", type=float, default=1e-4)
+    parser.add_argument("--x3d-lr", type=float, default=3e-5)
+    parser.add_argument("--freeze-x3d-epochs", type=int, default=3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grounding-weight", type=float, default=0.0)
@@ -949,7 +988,11 @@ def _train_worker(args: argparse.Namespace) -> None:
         if args.annotations_per_gpu != 1:
             raise ValueError("use only --annotations-per-gpu")
         args.annotations_per_gpu = args.legacy_batch_size
-    if min(args.epochs, args.annotations_per_gpu) < 1 or args.workers < 0:
+    if (
+        min(args.epochs, args.annotations_per_gpu) < 1
+        or args.workers < 0
+        or args.freeze_x3d_epochs < 0
+    ):
         raise ValueError("epochs and batch size must be positive; workers must be non-negative")
     if (
         min(args.lr, args.x3d_lr, args.teacher_fps, args.source_pose_fps) <= 0
@@ -1066,6 +1109,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         data_root=args.data_root,
         body_pose_dir=args.train_body_pose_dir,
         camera_pose_dir=args.train_camera_pose_dir,
+        tracked_pose_dir=args.train_tracked_pose_dir,
         limit=args.limit_train_samples,
         expected_calibration_manifest_sha256=mapping_metadata[
             "calibration_manifest_sha256"
@@ -1083,6 +1127,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         data_root=args.data_root,
         body_pose_dir=args.val_body_pose_dir,
         camera_pose_dir=args.val_camera_pose_dir,
+        tracked_pose_dir=args.val_tracked_pose_dir,
         limit=args.limit_val_samples,
     )
     if not train_samples or not val_samples:
@@ -1143,6 +1188,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         model_fps=config.fps,
         teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
+        min_pose_confidence=config.min_pose_confidence,
         scout_frames=config.scout_frames,
         hand_pose_dir=args.train_hand_pose_dir,
     )
@@ -1156,6 +1202,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         model_fps=config.fps,
         teacher_fps=args.teacher_fps,
         source_pose_fps=args.source_pose_fps,
+        min_pose_confidence=config.min_pose_confidence,
         scout_frames=config.scout_frames,
         hand_pose_dir=args.val_hand_pose_dir,
     )
@@ -1401,6 +1448,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             optimizer=optimizer,
             grad_clip=args.grad_clip,
             max_batches=args.max_batches,
+            frozen_parameters=(x3d_parameters if epoch < args.freeze_x3d_epochs else ()),
         )
         sampled_labels = torch.tensor(
             [train_label_ids[index] for index in train_sampler.last_indices],

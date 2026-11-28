@@ -273,6 +273,13 @@ class ExoSpatialTransform:
     def transform_distorted_points(self, points: torch.Tensor) -> torch.Tensor:
         """Undistort raw image points, then map them onto the model canvas."""
 
+        return self.transform_source_points(points, self.calibration.image_size)
+
+    def transform_source_points(
+        self, points: torch.Tensor, source_image_size: tuple[int, int]
+    ) -> torch.Tensor:
+        """Map raw points from the actual decoded video resolution to the model canvas."""
+
         if points.shape[-1] != 2 or not torch.isfinite(points).all():
             raise ValueError("points must contain finite xy coordinates")
         transformed = points.to(torch.float32)
@@ -280,7 +287,7 @@ class ExoSpatialTransform:
             self.calibration.distortion_coeffs.abs().max() > 0
         ):
             cv2, np, intrinsics, distortion, new_intrinsics = self._rectification(
-                self.calibration.image_size
+                source_image_size
             )
             point_array = points.detach().to(torch.float64).cpu().numpy().reshape(-1, 1, 2)
             undistorted = cv2.fisheye.undistortPoints(
@@ -295,7 +302,7 @@ class ExoSpatialTransform:
                 dtype=torch.float32,
                 device=points.device,
             )
-        scale, top, left, _, _ = self.letterbox_parameters(self.calibration.image_size)
+        scale, top, left, _, _ = self.letterbox_parameters(source_image_size)
         result = transformed * scale
         result = result + result.new_tensor((left, top))
         return result
@@ -317,6 +324,17 @@ class ExoSpatialTransform:
         """Normalize raw distorted image points after undistortion."""
 
         transformed = self.transform_distorted_points(points)
+        size = transformed.new_tensor(
+            (self.contract.output_width - 1, self.contract.output_height - 1)
+        )
+        return 2 * transformed / size - 1
+
+    def normalize_source_points(
+        self, points: torch.Tensor, source_image_size: tuple[int, int]
+    ) -> torch.Tensor:
+        """Normalize raw points expressed in the decoded source video's pixel frame."""
+
+        transformed = self.transform_source_points(points, source_image_size)
         size = transformed.new_tensor(
             (self.contract.output_width - 1, self.contract.output_height - 1)
         )

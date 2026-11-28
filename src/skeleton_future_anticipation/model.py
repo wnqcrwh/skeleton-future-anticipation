@@ -907,7 +907,7 @@ class ObjectRouter(nn.Module):
             .sum(dim=-1)
         )
         spread = torch.sqrt(
-            torch.einsum("ban,ban->ba", local_attention, local_distance_squared).clamp_min(0)
+            torch.einsum("ban,ban->ba", local_attention, local_distance_squared).clamp_min(1e-8)
         )
         return {
             "logits": logits,
@@ -1418,7 +1418,7 @@ class SkeletonFutureAnticipator(nn.Module):
             .sum(dim=-1)
         )
         body_spread = torch.sqrt(
-            (frame_part_weights * body_distance_squared).sum(dim=-1).clamp_min(0)
+            (frame_part_weights * body_distance_squared).sum(dim=-1).clamp_min(1e-8)
         )
         body_crop_scales = (self.config.min_crop_fraction + body_spread).clamp(
             max=self.config.crop_fraction
