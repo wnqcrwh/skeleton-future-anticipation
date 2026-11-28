@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,6 +27,7 @@ from skeleton_future_anticipation.ego_exo4d import (
     detections_to_patch_targets,
     load_label_mapping,
     merge_timestamp_groups,
+    probe_video_frames,
     timestamp_to_frame,
 )
 
@@ -119,6 +122,46 @@ def test_timestamp_groups_deduplicate_shared_horizon_frames() -> None:
     merged, indices = merge_timestamp_groups(((1.0, 2.0), (2.0, 3.0)))
     assert merged == (1.0, 2.0, 3.0)
     assert [value.tolist() for value in indices] == [[0, 1], [1, 2]]
+
+
+def test_probe_video_frames_does_not_materialize_pixels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+
+    class Frame:
+        height = 448
+        width = 796
+        pts = None
+
+        def __init__(self, time: float) -> None:
+            self.time = time
+
+        def to_ndarray(self, **_kwargs):
+            raise AssertionError("the lightweight probe must not convert pixels")
+
+    class Container:
+        streams = SimpleNamespace(video=[SimpleNamespace(average_rate=15, time_base=1 / 15)])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def seek(self, *_args, **_kwargs) -> None:
+            return None
+
+        def decode(self, _stream):
+            return iter((Frame(0.0), Frame(1 / 15), Frame(2 / 15)))
+
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda _path: Container()))
+
+    image_size, valid = probe_video_frames(video, (0.0, 1 / 15))
+
+    assert image_size == (448, 796)
+    assert valid.tolist() == [True, True]
 
 
 def test_sample_manifest_materializes_only_exo_inputs(tmp_path: Path) -> None:

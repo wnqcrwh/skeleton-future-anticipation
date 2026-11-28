@@ -1340,6 +1340,57 @@ def read_video_frames(
     return frames, valid
 
 
+def probe_video_frames(
+    path: str | Path, timestamps: Sequence[float]
+) -> tuple[tuple[int, int], torch.Tensor]:
+    """Check exact frame availability and size without converting decoded pixels to tensors."""
+
+    if not timestamps or any(not math.isfinite(time) or time < 0 for time in timestamps):
+        raise ValueError("video timestamps must be non-empty, finite, and non-negative")
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    try:
+        import av
+    except ImportError as error:
+        raise RuntimeError("Install av to decode Ego-Exo4D videos") from error
+
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        fps = float(stream.average_rate) if stream.average_rate else 30.0
+        tolerance = 0.55 / fps
+        minimum = min(timestamps)
+        container.seek(
+            int(max(0.0, minimum - 1.0) / float(stream.time_base)),
+            stream=stream,
+            any_frame=False,
+            backward=True,
+        )
+        decoded_times: list[float] = []
+        image_size: tuple[int, int] | None = None
+        stop_time = max(timestamps) + 1 / fps
+        for frame in container.decode(stream):
+            frame_time = frame.time
+            if frame_time is None and frame.pts is not None:
+                frame_time = float(frame.pts * stream.time_base)
+            if frame_time is None or frame_time < minimum - 1 / fps:
+                continue
+            current_size = (int(frame.height), int(frame.width))
+            if min(current_size) < 2 or (image_size is not None and current_size != image_size):
+                raise ValueError(f"video frame dimensions are invalid or unstable: {path}")
+            image_size = current_size
+            decoded_times.append(float(frame_time))
+            if frame_time > stop_time:
+                break
+    if not decoded_times or image_size is None:
+        raise ValueError(f"no decodable frames near the requested timestamps: {path}")
+
+    decoded = torch.tensor(decoded_times)
+    target = torch.tensor(timestamps)
+    nearest_distance = (target[:, None] - decoded[None]).abs().amin(dim=1)
+    return image_size, nearest_distance <= tolerance
+
+
 class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
     """Materialize one annotation item, keeping its four horizons together."""
 

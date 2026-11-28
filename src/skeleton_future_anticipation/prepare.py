@@ -42,6 +42,7 @@ from .ego_exo4d import (
     load_take_streams,
     load_usable_annotation_manifest,
     merge_timestamp_groups,
+    probe_video_frames,
     read_video_frames,
     stable_text_detections,
 )
@@ -539,8 +540,7 @@ def _formal_spatial_preflight(
                 for sample in item.horizons
             )
             merged_times, gather_indices = merge_timestamp_groups(observation_groups)
-            frames, rgb_valid = read_video_frames(first.exo_video, merged_times)
-            decoded_image_size = tuple(frames.shape[-2:])
+            decoded_image_size, rgb_valid = probe_video_frames(first.exo_video, merged_times)
             if decoded_image_size != image_size:
                 raise ValueError("tracker image_size differs from decoded RGB")
             spatial_transform = build_exo_spatial_transform(

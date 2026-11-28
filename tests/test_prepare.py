@@ -192,9 +192,11 @@ def test_formal_preflight_requires_passed_cuda_rtmw_provenance(
 
     def fake_video_reader(*_args, **_kwargs):
         decode_calls.append(True)
-        return torch.zeros(1, 3, 2, 2), torch.ones(1, dtype=torch.bool)
+        return (2, 2), torch.ones(1, dtype=torch.bool)
 
-    monkeypatch.setattr("skeleton_future_anticipation.prepare.read_video_frames", fake_video_reader)
+    monkeypatch.setattr(
+        "skeleton_future_anticipation.prepare.probe_video_frames", fake_video_reader
+    )
     monkeypatch.setattr(
         "skeleton_future_anticipation.prepare.build_exo_spatial_transform",
         lambda *_args, **_kwargs: FakeTransform(),
