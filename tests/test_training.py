@@ -404,12 +404,18 @@ def test_epoch_outputs_keep_latest_best_and_append_metrics(tmp_path: Path) -> No
     records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert latest["epoch"] == 1
     assert best["epoch"] == 0
-    assert torch.load(
-        tmp_path / "checkpoints/epoch_001.pt", map_location="cpu", weights_only=True
-    )["epoch"] == 0
-    assert torch.load(
-        tmp_path / "checkpoints/epoch_002.pt", map_location="cpu", weights_only=True
-    )["epoch"] == 1
+    assert (
+        torch.load(tmp_path / "checkpoints/epoch_001.pt", map_location="cpu", weights_only=True)[
+            "epoch"
+        ]
+        == 0
+    )
+    assert (
+        torch.load(tmp_path / "checkpoints/epoch_002.pt", map_location="cpu", weights_only=True)[
+            "epoch"
+        ]
+        == 1
+    )
     assert [record["epoch"] for record in records] == [0, 1]
 
 

@@ -71,6 +71,7 @@ set -a
 source deploy/autodl.env
 set +a
 export LAB22_API_KEY=...  # never commit this value
+export FINAL_ARTIFACTS_DIR="$SFA_ARTIFACTS_DIR/frame_coverage_67"
 ```
 
 Create the balanced metadata plan first. `RUN_DOWNLOAD=0` is a dry run; `RUN_DOWNLOAD=1` downloads
@@ -102,10 +103,13 @@ it does not repeat pose inference.
 
 ### Data-quality gates
 
-The current balanced plan contains 340 unique videos: 247 train takes and 93 validation takes,
-with no take shared between the splits. It selects 3,000 train annotations across 100 classes and
-935 validation annotations. The 680 downloaded paths are 340 best-exo 448p MP4 files plus their
-340 `gopro_calibs.csv` files.
+The initial balanced download plan contains 340 unique videos: 247 train takes and 93 validation
+takes, with no take shared between the splits. It selects 3,000 train annotations across 100
+candidate classes and 935 validation annotations. The 680 initial paths are 340 best-exo 448p MP4
+files plus their 340 `gopro_calibs.csv` files. After formal RTMW QC, reserve refill and the stricter
+`0.90` reliable-body coverage gate, the frozen experiment in `frame_coverage_67/` contains 67
+classes, 2,335 train annotations from 225 takes, and 612 validation annotations from 59 takes.
+The frozen train and validation take sets are disjoint.
 
 An annotation reaches training only after all of these checks pass:
 
@@ -139,20 +143,20 @@ Build the final training mapping only after RGB and tracker QC:
 python prepare.py final-mapping \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --candidate-label-mapping "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_label_mapping.csv" \
+  --candidate-label-mapping "$FINAL_ARTIFACTS_DIR/target_67_candidate_label_mapping.csv" \
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
   --tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
-  --output "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
-  --train-usable-manifest-output "$SFA_ARTIFACTS_DIR/train_usable.json" \
+  --output "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --train-usable-manifest-output "$FINAL_ARTIFACTS_DIR/train_usable.json" \
   --min-count 30
 
 python prepare.py validation-manifest \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
   --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
   --tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
-  --output "$SFA_ARTIFACTS_DIR/val_usable.json"
+  --output "$FINAL_ARTIFACTS_DIR/val_usable.json"
 ```
 
 The manifests freeze source hashes, calibration hashes, tracker artifact hashes, QC thresholds and
@@ -180,9 +184,11 @@ python experiments/ego_exo4d_probe/plan_tracker_refill.py \
 ```
 
 Download `refill_exact_paths.txt`, then run RTMW with `refill_tracker_intervals.csv --overwrite`.
-Repeat final mapping once with `refill_round1/target_candidate_label_mapping.csv`; this freezes the
-recoverable 70-class target before the final 30-sample gate. Do not change QC thresholds to make
-failed samples pass.
+The first refill freezes a recoverable 70-class target. Applying the final `0.90` reliable-body
+gate and removing candidates with no validation examples produces the 69-class
+`frame_coverage_67/target_67_candidate_label_mapping.csv`; two of those candidates fail the final
+30-sample gate, leaving the 67-class frozen experiment above. Do not train against the older
+root-level 70-class artifacts, and do not change QC thresholds to make failed samples pass.
 
 After the train and validation manifests are frozen, build the manual review pack from the
 authoritative per-take RTMW sidecars:
@@ -191,21 +197,21 @@ authoritative per-take RTMW sidecars:
 python experiments/ego_exo4d_probe/build_manual_qc.py \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
   --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
-  --train-manifest "$SFA_ARTIFACTS_DIR/train_usable.json" \
-  --val-manifest "$SFA_ARTIFACTS_DIR/val_usable.json" \
+  --train-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --val-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
   --tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
-  --output-dir "$SFA_ARTIFACTS_DIR/manual_qc_review"
+  --output-dir "$FINAL_ARTIFACTS_DIR/manual_qc_review"
 ```
 
 Generate fixed text prototypes after the final mapping exists:
 
 ```bash
 python prepare.py prototypes \
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
-  --output "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --output "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
   --device cuda
 ```
 
@@ -215,14 +221,14 @@ python prepare.py prototypes \
 python train.py \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
   --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
-  --train-usable-manifest "$SFA_ARTIFACTS_DIR/train_usable.json" \
-  --val-usable-manifest "$SFA_ARTIFACTS_DIR/val_usable.json" \
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
   --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
-  --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
+  --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
   --output-dir "$SFA_RUNS_DIR/main" \
   --dinov2-revision "$DINOV2_REVISION" \
   --experiment-variant full \
@@ -237,9 +243,12 @@ python train.py \
 `latest.pt` is atomically refreshed every 100 optimizer batches and again after every completed
 epoch. Every completed epoch is also retained as `checkpoints/epoch_XXX.pt`, so later metric
 regression cannot erase an earlier model. Resuming an interrupted mid-epoch checkpoint preserves
-its model and optimizer state and restarts that partially completed epoch; at most 100 batches are
-lost, while `best.pt` remains the best completed validation epoch. Use
-`--checkpoint-every-batches 0` only to disable step saves.
+its saved model and optimizer state, then intentionally restarts that partially completed epoch
+from its first batch. A crash discards at most 99 optimizer updates made after the latest step
+checkpoint, but batches already represented by that checkpoint are replayed during the restarted
+epoch. `best.pt` remains the best completed validation epoch. Resume with the original command plus
+`--resume "$SFA_RUNS_DIR/main/latest.pt"`; use `--checkpoint-every-batches 0` only to disable step
+saves.
 
 Evaluate any frozen checkpoint without starting another training epoch. Use the same immutable
 arguments as its training run; the command writes `evaluation.json` with per-horizon and aggregate
@@ -249,14 +258,14 @@ metrics:
 python evaluate.py \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
   --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
-  --train-usable-manifest "$SFA_ARTIFACTS_DIR/train_usable.json" \
-  --val-usable-manifest "$SFA_ARTIFACTS_DIR/val_usable.json" \
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
   --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
-  --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt" \
+  --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
   --output-dir "$SFA_RUNS_DIR/main" \
   --resume "$SFA_RUNS_DIR/main/best.pt" \
   --dinov2-revision "$DINOV2_REVISION" \
@@ -278,14 +287,14 @@ The required architecture ablations reuse exactly the same manifests and command
 common_args=(
   --data-root "$EGOEXO_DATA_ROOT"
   --takes "$EGOEXO_DATA_ROOT/takes.json"
-  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv"
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv"
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json"
   --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json"
-  --train-usable-manifest "$SFA_ARTIFACTS_DIR/train_usable.json"
-  --val-usable-manifest "$SFA_ARTIFACTS_DIR/val_usable.json"
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json"
+  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json"
   --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
-  --prototypes "$SFA_ARTIFACTS_DIR/action_prototypes.pt"
+  --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt"
   --dinov2-revision "$DINOV2_REVISION"
   --precision bf16
   --workers 4

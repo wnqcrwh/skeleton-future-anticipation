@@ -1304,10 +1304,9 @@ class SkeletonFutureAnticipator(nn.Module):
             membership.dtype
         )
         observed_parts = supported_membership.sum(dim=-1).gt(0)
-        future_part_paths = (
-            torch.einsum("bpj,bkjc->bkpc", supported_membership, future_pose2d)
-            / supported_membership.sum(dim=-1)[:, None, :, None].clamp_min(1)
-        )
+        future_part_paths = torch.einsum(
+            "bpj,bkjc->bkpc", supported_membership, future_pose2d
+        ) / supported_membership.sum(dim=-1)[:, None, :, None].clamp_min(1)
         if self.config.experiment_variant == "static-routing":
             future_path_activity = (
                 observed_parts[:, None]
@@ -1315,9 +1314,12 @@ class SkeletonFutureAnticipator(nn.Module):
                 .to(future_pose2d.dtype)
             )
         else:
-            future_path_activity = future_transition["onset_probabilities"][
-                :, :, : self.skeleton_encoder.num_parts
-            ].cumsum(dim=1) * observed_parts[:, None]
+            future_path_activity = (
+                future_transition["onset_probabilities"][
+                    :, :, : self.skeleton_encoder.num_parts
+                ].cumsum(dim=1)
+                * observed_parts[:, None]
+            )
 
         scout_indices = scout_frame_indices(
             exo_video.shape[1], self.config.scout_frames, device=exo_video.device
