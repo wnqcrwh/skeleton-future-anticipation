@@ -8,7 +8,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import SkeletonFutureConfig, TemporalSlice
-from .parts import PartDefinition, anatomical_edges, part_membership_matrix, wholebody133_parts
+from .parts import (
+    WHOLEBODY133_FACE,
+    PartDefinition,
+    anatomical_edges,
+    part_membership_matrix,
+    wholebody133_parts,
+)
 from .spatial import normalized_xy_to_isotropic
 from .temporal import bounded_interpolation_valid, interpolate_missing, scout_frame_indices
 
@@ -229,6 +235,9 @@ class SkeletonTransitionEncoder(nn.Module):
             part_membership_matrix(self.parts, config.num_joints),
             persistent=True,
         )
+        routing_joint_mask = torch.ones(config.num_joints, dtype=torch.bool)
+        routing_joint_mask[WHOLEBODY133_FACE] = False
+        self.register_buffer("routing_joint_mask", routing_joint_mask, persistent=False)
         dim = config.skeleton_dim
         self.joint_projection = nn.Sequential(nn.Linear(7, dim), nn.LayerNorm(dim), nn.GELU())
         self.root_projection = nn.Sequential(nn.Linear(6, dim), nn.LayerNorm(dim), nn.GELU())
@@ -317,6 +326,7 @@ class SkeletonTransitionEncoder(nn.Module):
         joint_valid = (
             joint_valid & confidence_finite & (raw_confidence >= self.config.min_pose_confidence)
         )
+        joint_valid = joint_valid & self.routing_joint_mask[None, None, :, None]
         outside_frame = (input_coordinates.abs() > 1) & joint_valid
         if outside_frame.any():
             raise ValueError("valid tracked_pose coordinates must be in [-1, 1]")
@@ -1125,8 +1135,18 @@ class SkeletonFutureAnticipator(nn.Module):
             raise ValueError("exo_video does not contain enough scout frames")
         if not exo_video.is_floating_point():
             raise ValueError("exo_video must be floating point RGB in [0, 1]")
-        if not torch.isfinite(exo_video).all() or ((exo_video < 0) | (exo_video > 1)).any():
-            raise ValueError("exo_video must contain finite RGB values in [0, 1]")
+        minimum, maximum = torch.aminmax(exo_video)
+        if (
+            not torch.isfinite(minimum)
+            or not torch.isfinite(maximum)
+            or minimum < -1e-6
+            or maximum > 1 + 1e-6
+        ):
+            raise ValueError(
+                "exo_video must contain finite RGB values in [0, 1]; "
+                f"observed min={minimum.item():.8g}, max={maximum.item():.8g}"
+            )
+        exo_video = exo_video.clamp(0, 1)
         if tracked_pose.ndim != 4 or tracked_pose.shape[2:] != (
             self.config.num_joints,
             self.config.pose_channels,
@@ -1250,6 +1270,8 @@ class SkeletonFutureAnticipator(nn.Module):
             & torch.isfinite(observation_pose[..., 2])
             & (observation_pose[..., 2] >= self.config.min_pose_confidence)
         )
+        routing_joint_mask = self.skeleton_encoder.routing_joint_mask
+        observation_valid = observation_valid & routing_joint_mask[None, None]
         observation_times = torch.arange(observation_pose.shape[1], device=observation_pose.device)[
             None, :, None
         ]
@@ -1271,17 +1293,22 @@ class SkeletonFutureAnticipator(nn.Module):
             )
         else:
             future_pose2d = last_joint_positions[:, None] + future_transition["future_pose_offsets"]
+        future_pose2d = torch.where(
+            routing_joint_mask[None, None, :, None],
+            future_pose2d,
+            torch.zeros_like(future_pose2d),
+        )
         membership = self.skeleton_encoder.membership.to(dtype=future_pose2d.dtype)
+        membership = membership * routing_joint_mask.to(dtype=membership.dtype)[None]
+        supported_membership = membership[None] * (last_valid_index >= 0)[:, None].to(
+            membership.dtype
+        )
+        observed_parts = supported_membership.sum(dim=-1).gt(0)
         future_part_paths = (
-            torch.einsum("pj,bkjc->bkpc", membership, future_pose2d)
-            / membership.sum(dim=-1)[None, None, :, None]
+            torch.einsum("bpj,bkjc->bkpc", supported_membership, future_pose2d)
+            / supported_membership.sum(dim=-1)[:, None, :, None].clamp_min(1)
         )
         if self.config.experiment_variant == "static-routing":
-            observed_parts = torch.einsum(
-                "pj,bj->bp",
-                membership,
-                (last_valid_index >= 0).to(membership.dtype),
-            ).gt(0)
             future_path_activity = (
                 observed_parts[:, None]
                 .expand(-1, self.config.future_transition_steps, -1)
@@ -1290,7 +1317,7 @@ class SkeletonFutureAnticipator(nn.Module):
         else:
             future_path_activity = future_transition["onset_probabilities"][
                 :, :, : self.skeleton_encoder.num_parts
-            ].cumsum(dim=1)
+            ].cumsum(dim=1) * observed_parts[:, None]
 
         scout_indices = scout_frame_indices(
             exo_video.shape[1], self.config.scout_frames, device=exo_video.device

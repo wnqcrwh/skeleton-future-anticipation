@@ -200,7 +200,6 @@ def _draw_pose(frame: torch.Tensor, pose: torch.Tensor, cv2) -> np.ndarray:
     draw_edges(_hand_edges(112, 10), (255, 0, 220), 2)
     colors = (
         (0, 23, (40, 220, 40)),
-        (23, 91, (0, 255, 255)),
         (91, 112, (255, 220, 0)),
         (112, 133, (255, 0, 220)),
     )
@@ -325,6 +324,21 @@ def _load_split_samples(
     )
 
 
+def _load_quality_by_take(tracked_pose_dir: Path) -> dict[str, dict[str, object]]:
+    result = {}
+    for sidecar in sorted(tracked_pose_dir.glob("*.npz.json")):
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        take_uid = payload.get("take_uid")
+        quality = payload.get("quality")
+        expected_uid = sidecar.name.removesuffix(".npz.json")
+        if take_uid != expected_uid or not isinstance(quality, dict):
+            raise ValueError(f"invalid tracker sidecar: {sidecar}")
+        result[take_uid] = quality
+    if not result:
+        raise ValueError(f"no tracker sidecars found in {tracked_pose_dir}")
+    return result
+
+
 def run(args: argparse.Namespace) -> dict[str, object]:
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         raise ValueError(f"QC output directory is not empty: {args.output_dir}")
@@ -360,8 +374,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         contract=contract,
         expected_calibration_hash=None,
     )
-    quality_records = json.loads(args.tracker_summary.read_text(encoding="utf-8"))["records"]
-    quality_by_take = {record["take_uid"]: record["quality"] for record in quality_records}
+    quality_by_take = _load_quality_by_take(args.tracked_pose_dir)
     candidates: list[ReviewCandidate] = []
     for split, samples in (("train", train_samples), ("val", val_samples)):
         by_take: defaultdict[str, list[EgoExo4DAnnotationSample]] = defaultdict(list)
@@ -371,7 +384,9 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             take_samples.sort(key=lambda item: annotation_key(item.group.segment))
             sample = take_samples[len(take_samples) // 2]
             segment = sample.group.segment
-            quality = quality_by_take[take_uid]
+            quality = quality_by_take.get(take_uid)
+            if quality is None:
+                raise ValueError(f"tracker quality sidecar is missing for {take_uid}")
             candidates.append(
                 ReviewCandidate(
                     split=split,
@@ -475,7 +490,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-manifest", type=Path, required=True)
     parser.add_argument("--val-manifest", type=Path, required=True)
     parser.add_argument("--tracked-pose-dir", type=Path, required=True)
-    parser.add_argument("--tracker-summary", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--per-risk", type=int, default=8)
     parser.add_argument("--random-count", type=int, default=16)

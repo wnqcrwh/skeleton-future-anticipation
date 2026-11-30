@@ -14,7 +14,12 @@ import numpy as np
 import torch
 
 from .ego_exo4d import SampledPose, file_sha256
-from .external_pose import EXTERNAL_POSE_FORMAT_VERSION, external_pose_passes, external_pose_quality
+from .external_pose import (
+    EXTERNAL_POSE_FORMAT_VERSION,
+    body_geometry_frame_valid,
+    external_pose_passes,
+    external_pose_quality,
+)
 from .parts import WHOLEBODY133_NUM_JOINTS
 
 
@@ -262,6 +267,12 @@ def track_quality(
     min_confidence: float = 0.2,
 ) -> dict[str, float]:
     valid = track.scores >= min_confidence
+    valid &= body_geometry_frame_valid(
+        track.keypoints,
+        track.scores,
+        track.bboxes,
+        min_confidence=min_confidence,
+    )[:, None]
     values = torch.from_numpy(np.concatenate((track.keypoints, track.scores[..., None]), axis=-1))
     pose = SampledPose(
         values=values,
@@ -285,6 +296,11 @@ def track_passes(
     min_identity_link_score: float = 0.2,
 ) -> bool:
     valid = track.scores >= 0.2
+    valid &= body_geometry_frame_valid(
+        track.keypoints,
+        track.scores,
+        track.bboxes,
+    )[:, None]
     pose = SampledPose(
         values=torch.from_numpy(
             np.concatenate((track.keypoints, track.scores[..., None]), axis=-1)

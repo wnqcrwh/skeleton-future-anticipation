@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -144,6 +145,7 @@ def _write_usable_manifest(
     contract: CorePreflightContract,
     samples: Sequence[EgoExo4DAnnotationSample],
     step_to_label: dict[int, int] | None = None,
+    selection_policy: dict[str, Any] | None = None,
 ) -> None:
     if any(
         not item.horizons
@@ -181,6 +183,7 @@ def _write_usable_manifest(
             "preflight_contract": contract.to_dict(),
             "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "num_annotations": len(entries),
+            **({"selection_policy": selection_policy} if selection_policy is not None else {}),
         },
         "entries": entries,
     }
@@ -453,6 +456,25 @@ def _label_mapping_command(args: argparse.Namespace) -> None:
     print(json.dumps({"output": str(args.output), "num_classes": len(selected)}))
 
 
+def _iter_preflight_samples(
+    samples: Sequence[EgoExo4DAnnotationSample],
+):
+    total = len(samples)
+    for processed, item in enumerate(samples, start=1):
+        yield item
+        if processed % 100 == 0 or processed == total:
+            print(
+                json.dumps(
+                    {
+                        "stage": "spatial_preflight",
+                        "processed": processed,
+                        "total": total,
+                    }
+                ),
+                flush=True,
+            )
+
+
 def _formal_spatial_preflight(
     samples: Sequence[EgoExo4DAnnotationSample],
     contract: CorePreflightContract,
@@ -464,7 +486,7 @@ def _formal_spatial_preflight(
     rejected: Counter[str] = Counter()
     audit_rows: list[dict[str, Any]] = []
     track_cache: dict[str, tuple[dict[str, Any], tuple[int, int], float] | None] = {}
-    for item in samples:
+    for item in _iter_preflight_samples(samples):
         segment = item.group.segment
         base_row = {
             "annotation_key": annotation_key(segment),
@@ -613,9 +635,55 @@ def _write_csv(path: Path, rows: Sequence[dict[str, Any]], fieldnames: Sequence[
         writer.writerows(rows)
 
 
+def _select_balanced_class_samples(
+    samples: Sequence[EgoExo4DAnnotationSample],
+    *,
+    max_per_class: int,
+    seed: int,
+) -> list[EgoExo4DAnnotationSample]:
+    """Deterministically cap classes while round-robinning across distinct takes."""
+
+    if max_per_class < 1:
+        raise ValueError("max_per_class must be positive")
+
+    def stable_key(*parts: object) -> bytes:
+        payload = "\0".join((str(seed), *(str(part) for part in parts)))
+        return hashlib.sha256(payload.encode("utf-8")).digest()
+
+    by_class: defaultdict[int, list[EgoExo4DAnnotationSample]] = defaultdict(list)
+    for sample in samples:
+        by_class[sample.group.segment.step_unique_id].append(sample)
+
+    selected: list[EgoExo4DAnnotationSample] = []
+    for step_id in sorted(by_class):
+        by_take: defaultdict[str, list[EgoExo4DAnnotationSample]] = defaultdict(list)
+        for sample in by_class[step_id]:
+            by_take[sample.group.segment.take_uid].append(sample)
+        for take_samples in by_take.values():
+            take_samples.sort(key=lambda item: stable_key(annotation_key(item.group.segment)))
+        take_order = sorted(by_take, key=lambda take_uid: stable_key(step_id, take_uid))
+        class_selection: list[EgoExo4DAnnotationSample] = []
+        while take_order and len(class_selection) < max_per_class:
+            next_round = []
+            for take_uid in take_order:
+                if len(class_selection) == max_per_class:
+                    break
+                class_selection.append(by_take[take_uid].pop(0))
+                if by_take[take_uid]:
+                    next_round.append(take_uid)
+            take_order = next_round
+        selected.extend(class_selection)
+    return selected
+
+
 def _final_mapping_command(args: argparse.Namespace) -> None:
     """Build the train vocabulary from 4/4 RGB + WholeBody133 usable annotations."""
 
+    if (
+        args.max_annotations_per_class is not None
+        and args.max_annotations_per_class < args.min_count
+    ):
+        raise ValueError("max_annotations_per_class must be at least min_count")
     _validate_candidate_mapping(
         args.candidate_label_mapping, train_annotations=args.train_annotations
     )
@@ -641,6 +709,69 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         streams,
         data_root=args.data_root,
     )
+    refreeze_source = None
+    if (args.refreeze_from_manifest is None) != (args.refreeze_from_mapping is None):
+        raise ValueError(
+            "refreeze-from-manifest and refreeze-from-mapping must be supplied together"
+        )
+    if args.refreeze_from_manifest is not None:
+        previous_mapping_metadata = _validate_final_mapping(args.refreeze_from_mapping)
+        if previous_mapping_metadata["candidate_mapping_sha256"] != file_sha256(
+            args.candidate_label_mapping
+        ):
+            raise ValueError("refreeze mapping was built from a different candidate vocabulary")
+        previous_mapping = load_label_mapping(args.refreeze_from_mapping)
+        if set(previous_mapping) != set(candidate_mapping):
+            raise ValueError("refreeze mapping does not cover the current target vocabulary")
+        previous_contract = CorePreflightContract.from_mapping(
+            previous_mapping_metadata["preflight_contract"]
+        )
+        minimum_pairs = (
+            (
+                previous_contract.min_observation_frame_coverage,
+                contract.min_observation_frame_coverage,
+            ),
+            (
+                previous_contract.min_observation_joint_coverage,
+                contract.min_observation_joint_coverage,
+            ),
+            (previous_contract.min_root_coverage, contract.min_root_coverage),
+            (previous_contract.min_median_confidence, contract.min_median_confidence),
+            (previous_contract.min_active_hand_coverage, contract.min_active_hand_coverage),
+        )
+        if (
+            previous_contract.required_horizons != contract.required_horizons
+            or previous_contract.observation_frames != contract.observation_frames
+            or previous_contract.model_fps != contract.model_fps
+            or previous_contract.source_pose_fps != contract.source_pose_fps
+            or any(current < previous for previous, current in minimum_pairs)
+            or contract.max_missing_frame_gap > previous_contract.max_missing_frame_gap
+        ):
+            raise ValueError("refreeze requires an unchanged or stricter numeric QC contract")
+        _, previous_entries = load_usable_annotation_manifest(
+            args.refreeze_from_manifest,
+            expected_split="train",
+            expected_mapping_sha256=file_sha256(args.refreeze_from_mapping),
+            expected_annotations_sha256=file_sha256(args.train_annotations),
+            expected_takes_sha256=file_sha256(args.takes),
+            expected_contract=previous_contract,
+            expected_spatial_contract=DEFAULT_SPATIAL_FRAME_CONTRACT,
+        )
+        samples_by_key = {annotation_key(item.group.segment): item for item in samples}
+        samples = []
+        for entry in previous_entries:
+            item = samples_by_key.get(entry.annotation_key)
+            if item is None:
+                raise ValueError(f"refreeze annotation cannot materialize: {entry.annotation_key}")
+            segment = item.group.segment
+            if segment.take_uid != entry.take_uid or segment.step_unique_id != entry.step_unique_id:
+                raise ValueError("refreeze manifest entry does not match the source annotation")
+            samples.append(item)
+        refreeze_source = {
+            "manifest_sha256": file_sha256(args.refreeze_from_manifest),
+            "mapping_sha256": file_sha256(args.refreeze_from_mapping),
+            "num_annotations": len(previous_entries),
+        }
     usable, rejected, audit_rows = _formal_spatial_preflight(
         samples, contract, args.tracked_pose_dir
     )
@@ -655,10 +786,36 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
     )
     if not selected:
         raise ValueError("no class has enough 4/4 RGB+pose usable train annotations")
+    selected_set = set(selected)
+    qualified_usable = [
+        item for item in usable if item.group.segment.step_unique_id in selected_set
+    ]
+    if args.max_annotations_per_class is None:
+        selection_policy = {
+            "name": "all_qualified_annotations",
+            "max_annotations_per_class": None,
+            "seed": None,
+        }
+        final_usable = sorted(
+            qualified_usable,
+            key=lambda item: annotation_key(item.group.segment),
+        )
+    else:
+        selection_policy = {
+            "name": "deterministic_take_round_robin_cap",
+            "max_annotations_per_class": args.max_annotations_per_class,
+            "seed": args.selection_seed,
+        }
+        final_usable = _select_balanced_class_samples(
+            qualified_usable,
+            max_per_class=args.max_annotations_per_class,
+            seed=args.selection_seed,
+        )
+    selected_counts = Counter(item.group.segment.step_unique_id for item in final_usable)
     names: defaultdict[int, Counter[str]] = defaultdict(Counter)
     scenarios: defaultdict[int, Counter[str]] = defaultdict(Counter)
     takes: defaultdict[int, set[str]] = defaultdict(set)
-    for item in usable:
+    for item in final_usable:
         segment = item.group.segment
         names[segment.step_unique_id][segment.step_name] += 1
         scenarios[segment.step_unique_id][segment.scenario] += 1
@@ -671,14 +828,12 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
             "scenario_name": scenarios[step_id].most_common(1)[0][0],
             "raw_count": raw_counts[step_id],
             "wholebody133_qualified_count": usable_counts[step_id],
-            "usable_annotation_count": usable_counts[step_id],
+            "usable_annotation_count": selected_counts[step_id],
             "unique_train_takes": len(takes[step_id]),
         }
         for label_id, step_id in enumerate(selected)
     ]
     _write_csv(args.output, rows, tuple(rows[0]))
-    selected_set = set(selected)
-    final_usable = [item for item in usable if item.group.segment.step_unique_id in selected_set]
     final_step_to_label = {step_id: label_id for label_id, step_id in enumerate(selected)}
     metadata = {
         "stage": "final_usable_vocabulary",
@@ -695,6 +850,8 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         "tracked_pose_dir": str(args.tracked_pose_dir),
         "qc_audit": str(audit_path),
         "rejected": dict(rejected),
+        "selection_policy": selection_policy,
+        **({"refreeze_source": refreeze_source} if refreeze_source is not None else {}),
     }
     args.output.with_suffix(args.output.suffix + ".metadata.json").write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -713,6 +870,7 @@ def _final_mapping_command(args: argparse.Namespace) -> None:
         contract=contract,
         samples=final_usable,
         step_to_label=final_step_to_label,
+        selection_policy=selection_policy,
     )
     print(
         json.dumps(
@@ -1044,17 +1202,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     final_mapping.add_argument("--takes", type=Path, required=True)
     final_mapping.add_argument("--candidate-label-mapping", type=Path, required=True)
     final_mapping.add_argument("--train-annotations", type=Path, required=True)
+    final_mapping.add_argument("--refreeze-from-manifest", type=Path)
+    final_mapping.add_argument("--refreeze-from-mapping", type=Path)
     final_mapping.add_argument("--tracked-pose-dir", type=Path, required=True)
     final_mapping.add_argument("--output", type=Path, required=True)
     final_mapping.add_argument("--train-usable-manifest-output", type=Path)
     final_mapping.add_argument("--min-count", type=int, default=30)
     final_mapping.add_argument("--source-pose-fps", type=float, default=15.0)
-    final_mapping.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
+    final_mapping.add_argument("--min-observation-frame-coverage", type=float, default=0.9)
     final_mapping.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
     final_mapping.add_argument("--min-root-coverage", type=float, default=0.5)
     final_mapping.add_argument("--min-median-confidence", type=float, default=0.3)
     final_mapping.add_argument("--min-active-hand-coverage", type=float, default=0.1)
     final_mapping.add_argument("--max-missing-frame-gap", type=int, default=6)
+    final_mapping.add_argument(
+        "--max-annotations-per-class",
+        type=int,
+        help="optional deterministic per-class cap; by default all QC-qualified annotations are kept",
+    )
+    final_mapping.add_argument("--selection-seed", type=int, default=20261129)
     final_mapping.set_defaults(handler=_final_mapping_command)
 
     validation_manifest = subparsers.add_parser(

@@ -103,6 +103,28 @@ def test_wholebody_track_rejects_non_finite_artifacts(tmp_path: Path) -> None:
         load_wholebody_track(path, (0.0,), source_fps=15, image_size=(101, 201))
 
 
+def test_wholebody_track_masks_frames_with_multiple_impossible_body_bones(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.npz"
+    _write_track(path)
+    with np.load(path, allow_pickle=False) as artifact:
+        arrays = {name: artifact[name] for name in artifact.files}
+    arrays["keypoints"][0, 9] = (0, 50)
+    arrays["keypoints"][0, 10] = (200, 50)
+    np.savez_compressed(path, **arrays)
+
+    pose = load_wholebody_track(
+        path,
+        (0.0, 1 / 15),
+        source_fps=15,
+        image_size=(101, 201),
+    )
+
+    assert not pose.valid[0].any()
+    assert pose.valid[1].all()
+
+
 def test_external_pose_quality_requires_active_hand_coverage() -> None:
     values = torch.zeros(8, 133, 3)
     values[..., 2] = 0.8
@@ -119,6 +141,44 @@ def test_external_pose_quality_requires_active_hand_coverage() -> None:
     assert external_pose_passes(pose)
     valid[:, 91:133] = False
     assert not external_pose_passes(SampledPose(values, valid, tuple(range(8))))
+
+
+def test_external_pose_quality_ignores_dense_face_landmarks() -> None:
+    values = torch.zeros(8, 133, 3)
+    values[:, 23:91, 2] = 0.9
+    valid = torch.zeros(8, 133, dtype=torch.bool)
+    valid[:, 23:91] = True
+    pose = SampledPose(values, valid, tuple(range(8)))
+
+    metrics = external_pose_quality(pose)
+
+    assert metrics["frame_any_joint_coverage"] == 0
+    assert metrics["reliable_body_frame_coverage"] == 0
+    assert metrics["overall_joint_coverage"] == 0
+    assert metrics["median_confidence"] == 0
+    assert not external_pose_passes(pose)
+
+
+def test_external_pose_frame_coverage_requires_bilateral_body_anchor() -> None:
+    values = torch.zeros(8, 133, 3)
+    values[..., 2] = 0.9
+    valid = torch.zeros(8, 133, dtype=torch.bool)
+    valid[:, 9] = True
+    valid[:, 91:112] = True
+    pose = SampledPose(values, valid, tuple(range(8)))
+
+    metrics = external_pose_quality(pose)
+
+    assert metrics["frame_any_joint_coverage"] == 1
+    assert metrics["reliable_body_frame_coverage"] == 0
+    assert metrics["max_missing_frame_gap"] == 8
+    assert not external_pose_passes(
+        pose,
+        min_joint_coverage=0,
+        min_root_coverage=0,
+        min_active_hand_coverage=0,
+        max_missing_frame_gap=8,
+    )
 
 
 def test_v5_manifest_requires_external_pose_provenance(tmp_path: Path) -> None:

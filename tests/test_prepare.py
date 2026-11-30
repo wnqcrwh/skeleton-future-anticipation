@@ -25,6 +25,8 @@ from skeleton_future_anticipation.external_pose import EXTERNAL_POSE_FORMAT_VERS
 from skeleton_future_anticipation.prepare import (
     GroundingDinoDetector,
     _formal_spatial_preflight,
+    _iter_preflight_samples,
+    _select_balanced_class_samples,
     _validate_candidate_mapping,
     _validate_final_mapping,
     _write_usable_manifest,
@@ -74,6 +76,52 @@ def contract() -> CorePreflightContract:
         max_missing_frame_gap=6,
         min_usable_annotation_count=30,
     )
+
+
+def test_preflight_progress_is_reported_every_100_items(capsys) -> None:
+    samples = list(range(205))
+
+    assert list(_iter_preflight_samples(samples)) == samples
+
+    progress = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [item["processed"] for item in progress] == [100, 200, 205]
+    assert all(item["total"] == 205 for item in progress)
+
+
+def test_class_cap_is_deterministic_and_round_robins_takes() -> None:
+    samples = []
+    for take_index in range(3):
+        for annotation_index in range(3):
+            segment = KeystepSegment(
+                f"take-{take_index}",
+                f"take-{take_index}",
+                "scenario",
+                10.0 + annotation_index,
+                11.0 + annotation_index,
+                10,
+                0,
+                "step",
+            )
+            windows = tuple(
+                AnticipationWindow(segment, horizon, 0, 4) for horizon in REQUIRED_HORIZONS
+            )
+            samples.append(
+                EgoExo4DAnnotationSample(
+                    AnticipationAnnotationGroup(segment, windows),
+                    tuple(
+                        EgoExo4DSample(window, 0, Path("video.mp4"), "cam01") for window in windows
+                    ),
+                )
+            )
+
+    selected = _select_balanced_class_samples(samples, max_per_class=5, seed=7)
+    repeated = _select_balanced_class_samples(samples, max_per_class=5, seed=7)
+
+    assert len(selected) == 5
+    assert len({item.group.segment.take_uid for item in selected}) == 3
+    assert [item.group.segment.start_time for item in selected] == [
+        item.group.segment.start_time for item in repeated
+    ]
 
 
 def test_grounding_dino_does_not_rescale_unit_range_frames_twice() -> None:
@@ -143,6 +191,9 @@ def test_prepare_parser_exposes_only_external_pose_finalization() -> None:
         ]
     )
     assert final.source_pose_fps == 15
+    assert final.min_observation_frame_coverage == 0.9
+    assert final.max_annotations_per_class is None
+    assert final.selection_seed == 20261129
     assert not hasattr(final, "train_body_pose_dir")
     assert not hasattr(final, "teacher_fps")
 

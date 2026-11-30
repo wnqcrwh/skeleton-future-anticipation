@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +10,7 @@ import torch
 from experiments.ego_exo4d_probe.build_manual_qc import (
     ReviewCandidate,
     _draw_pose,
+    _load_quality_by_take,
     select_review_candidates,
 )
 
@@ -62,3 +65,29 @@ def test_manual_qc_overlay_draws_valid_wholebody_points() -> None:
 
     assert overlay.shape == (20, 30, 3)
     assert overlay.sum() > 0
+
+
+def test_manual_qc_overlay_masks_dense_face_points() -> None:
+    cv2 = pytest.importorskip("cv2")
+    frame = torch.zeros(3, 20, 30)
+    pose = torch.zeros(133, 3)
+    pose[23:91, 2] = 1
+
+    overlay = _draw_pose(frame, pose, cv2)
+
+    assert overlay.sum() == 0
+
+
+def test_manual_qc_loads_authoritative_per_take_sidecars(tmp_path: Path) -> None:
+    for take_uid, confidence in (("take-a", 0.7), ("take-b", 0.8)):
+        (tmp_path / f"{take_uid}.npz.json").write_text(
+            json.dumps({"take_uid": take_uid, "quality": {"median_confidence": confidence}}),
+            encoding="utf-8",
+        )
+
+    quality = _load_quality_by_take(tmp_path)
+
+    assert quality == {
+        "take-a": {"median_confidence": 0.7},
+        "take-b": {"median_confidence": 0.8},
+    }

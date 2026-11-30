@@ -1,12 +1,31 @@
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from experiments.ego_exo4d_probe.download_external_tracker_subset import load_exact_paths
 from experiments.ego_exo4d_probe.lab22_route import configure_r2_route
+
+
+def test_download_script_supports_direct_execution() -> None:
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "experiments/ego_exo4d_probe/download_external_tracker_subset.py"
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "--exact-paths" in result.stdout
 
 
 def test_load_exact_paths_requires_one_video_and_calibration_per_take(tmp_path: Path) -> None:

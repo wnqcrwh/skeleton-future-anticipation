@@ -6,7 +6,10 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from experiments.ego_exo4d_probe.lab22_route import configure_r2_route
+if __package__:
+    from .lab22_route import configure_r2_route
+else:
+    from lab22_route import configure_r2_route
 
 DATASET = "egoexo4d"
 RELEASE = "v2"

@@ -5,8 +5,11 @@ from dataclasses import dataclass
 import torch
 
 WHOLEBODY133_NUM_JOINTS = 133
+WHOLEBODY133_FEET = slice(17, 23)
+WHOLEBODY133_FACE = slice(23, 91)
 WHOLEBODY133_LEFT_HAND = slice(91, 112)
 WHOLEBODY133_RIGHT_HAND = slice(112, 133)
+WHOLEBODY133_ROUTING_JOINTS = (*range(23), *range(91, 133))
 
 
 @dataclass(frozen=True)

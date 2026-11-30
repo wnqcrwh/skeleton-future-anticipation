@@ -8,6 +8,7 @@ import numpy as np
 from experiments.ego_exo4d_probe.run_rtmw_tracker import (
     _onnx_sha256,
     _upgrade_legacy_model_hashes,
+    parse_args,
 )
 from skeleton_future_anticipation.external_pose import EXTERNAL_POSE_FORMAT_VERSION
 from skeleton_future_anticipation.external_tracker import (
@@ -140,3 +141,22 @@ def test_rtmw_model_hashes_are_frozen_and_legacy_sidecars_upgrade(tmp_path: Path
     assert _upgrade_legacy_model_hashes(metadata, provenance)
     assert metadata["model"] == provenance["model"]
     assert not _upgrade_legacy_model_hashes(metadata, provenance)
+
+
+def test_rtmw_summary_can_be_written_outside_the_artifact_directory() -> None:
+    args = parse_args(
+        [
+            "--data-root",
+            "data",
+            "--takes",
+            "takes.json",
+            "--intervals",
+            "intervals.csv",
+            "--output-dir",
+            "wholebody133",
+            "--summary-output",
+            "refill/tracker_summary.json",
+        ]
+    )
+
+    assert args.summary_output == Path("refill/tracker_summary.json")

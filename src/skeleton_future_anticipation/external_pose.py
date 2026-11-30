@@ -15,6 +15,7 @@ from .parts import (
     WHOLEBODY133_LEFT_HAND,
     WHOLEBODY133_NUM_JOINTS,
     WHOLEBODY133_RIGHT_HAND,
+    WHOLEBODY133_ROUTING_JOINTS,
 )
 from .spatial import ExoSpatialTransform
 
@@ -22,6 +23,42 @@ WHOLEBODY_NUM_KEYPOINTS = WHOLEBODY133_NUM_JOINTS
 LEFT_HAND_SLICE = WHOLEBODY133_LEFT_HAND
 RIGHT_HAND_SLICE = WHOLEBODY133_RIGHT_HAND
 EXTERNAL_POSE_FORMAT_VERSION = 2
+BODY_BONE_EDGES = np.asarray(
+    (
+        (5, 7),
+        (7, 9),
+        (6, 8),
+        (8, 10),
+        (5, 6),
+        (5, 11),
+        (6, 12),
+        (11, 12),
+        (11, 13),
+        (13, 15),
+        (12, 14),
+        (14, 16),
+    ),
+    dtype=np.int64,
+)
+MAX_BODY_BONE_BOX_DIAGONAL_RATIO = 0.65
+MAX_OVERSIZED_BODY_BONES_PER_FRAME = 1
+
+
+def body_geometry_frame_valid(
+    keypoints: np.ndarray,
+    scores: np.ndarray,
+    bboxes: np.ndarray,
+    *,
+    min_confidence: float = 0.2,
+) -> np.ndarray:
+    """Reject frames with multiple high-confidence, anatomically impossible body bones."""
+
+    box_diagonal = np.linalg.norm(bboxes[:, 2:] - bboxes[:, :2], axis=-1)
+    left, right = BODY_BONE_EDGES.T
+    lengths = np.linalg.norm(keypoints[:, left] - keypoints[:, right], axis=-1)
+    visible = (scores[:, left] >= min_confidence) & (scores[:, right] >= min_confidence)
+    oversized = visible & (lengths > MAX_BODY_BONE_BOX_DIAGONAL_RATIO * box_diagonal[:, None])
+    return (box_diagonal > 0) & (oversized.sum(axis=-1) <= MAX_OVERSIZED_BODY_BONES_PER_FRAME)
 
 
 def _nearest_frame(frame_ids: Sequence[int], target: int, max_delta: int) -> int | None:
@@ -121,6 +158,12 @@ def load_wholebody_track(
     )
     values = torch.zeros(len(timestamps), WHOLEBODY_NUM_KEYPOINTS, 3, dtype=torch.float32)
     valid = torch.zeros(len(timestamps), WHOLEBODY_NUM_KEYPOINTS, dtype=torch.bool)
+    geometry_valid = body_geometry_frame_valid(
+        keypoints,
+        scores,
+        bboxes,
+        min_confidence=min_confidence,
+    )
     for time_index, frame_id in enumerate(matched):
         if frame_id is None:
             continue
@@ -132,7 +175,11 @@ def load_wholebody_track(
             if spatial_transform is not None
             else _normalize_image_points(points, image_size)
         )
-        joint_valid = (confidence >= min_confidence) & (normalized.abs() <= 1).all(dim=-1)
+        joint_valid = (
+            (confidence >= min_confidence)
+            & (normalized.abs() <= 1).all(dim=-1)
+            & bool(geometry_valid[source_index])
+        )
         values[time_index, :, :2] = torch.where(
             joint_valid[:, None], normalized, torch.zeros_like(normalized)
         )
@@ -160,28 +207,38 @@ def external_pose_quality(pose: SampledPose) -> dict[str, float]:
         raise ValueError("external pose values must have shape [T,133,3]")
     if pose.valid.shape != pose.values.shape[:2] or pose.valid.dtype != torch.bool:
         raise ValueError("external pose validity must be boolean [T,133]")
-    frame_valid = pose.valid.any(dim=-1)
+    routing_indices = torch.as_tensor(
+        WHOLEBODY133_ROUTING_JOINTS,
+        device=pose.valid.device,
+    )
+    routing_valid = pose.valid.index_select(1, routing_indices)
+    routing_values = pose.values.index_select(1, routing_indices)
+    any_routing_joint_valid = routing_valid.any(dim=-1)
+    reliable_body_frame = (pose.valid[:, 5] & pose.valid[:, 6]) | (
+        pose.valid[:, 11] & pose.valid[:, 12]
+    )
     root_valid = pose.valid[:, (5, 6, 11, 12)].sum(dim=-1) >= 2
     left_hand_valid = pose.valid[:, LEFT_HAND_SLICE].float().mean(dim=-1)
     right_hand_valid = pose.valid[:, RIGHT_HAND_SLICE].float().mean(dim=-1)
     metrics = {
-        "frame_any_joint_coverage": float(frame_valid.float().mean()),
-        "overall_joint_coverage": float(pose.valid.float().mean()),
+        "frame_any_joint_coverage": float(any_routing_joint_valid.float().mean()),
+        "reliable_body_frame_coverage": float(reliable_body_frame.float().mean()),
+        "overall_joint_coverage": float(routing_valid.float().mean()),
         "root_support_coverage": float(root_valid.float().mean()),
         "left_hand_joint_coverage": float(left_hand_valid.mean()),
         "right_hand_joint_coverage": float(right_hand_valid.mean()),
     }
     gaps: list[int] = []
     current = 0
-    for present in frame_valid.tolist():
+    for present in reliable_body_frame.tolist():
         current = 0 if present else current + 1
         gaps.append(current)
-    confidence = pose.values[..., 2][pose.valid]
+    confidence = routing_values[..., 2][routing_valid]
     metrics["median_confidence"] = float(confidence.median()) if confidence.numel() else 0.0
     metrics["max_missing_frame_gap"] = float(max(gaps, default=0))
 
-    pair_valid = pose.valid[1:] & pose.valid[:-1]
-    displacement = (pose.values[1:, :, :2] - pose.values[:-1, :, :2]).norm(dim=-1)
+    pair_valid = routing_valid[1:] & routing_valid[:-1]
+    displacement = (routing_values[1:, :, :2] - routing_values[:-1, :, :2]).norm(dim=-1)
     root_scales = []
     for left, right in ((5, 6), (11, 12)):
         usable = pose.valid[:, left] & pose.valid[:, right]
@@ -227,7 +284,7 @@ def external_pose_passes(
         metrics["left_hand_joint_coverage"], metrics["right_hand_joint_coverage"]
     )
     return (
-        metrics["frame_any_joint_coverage"] >= min_frame_coverage
+        metrics["reliable_body_frame_coverage"] >= min_frame_coverage
         and metrics["overall_joint_coverage"] >= min_joint_coverage
         and metrics["root_support_coverage"] >= min_root_coverage
         and metrics["median_confidence"] >= min_median_confidence

@@ -11,15 +11,18 @@ horizon. It never reads future frames, future pose, or a privileged teacher.
 - Skeleton: RTMW WholeBody133 at 15 FPS, stored as `[T, 133, 3]` (`x`, `y`, confidence).
 - WholeBody133 order: 17 body + 6 feet + 68 face + 42 hand landmarks (21 per hand).
 - Hand landmarks are part of the unified skeleton. They are not an optional hand branch.
+- The raw artifact preserves all 133 points. Motion routing and QC use the task-relevant 65 body,
+  foot and hand points; the 68 dense face landmarks are masked while the five coarse body head
+  landmarks remain active.
 - Training unit: one annotation containing all four horizons. A sample is accepted only when RGB
   and WholeBody133 pass the same frozen checks at all four horizons.
 - Label vocabulary: built from usable training annotations only; validation cannot create classes.
 
-The 133 joints are routed into ten anatomical groups. Each wrist/hand group contains the body
-wrist joint and its corresponding 21 hand landmarks. The model predicts future part paths from
-past motion, routes visual features along those paths, and classifies with fixed action-text
-prototypes. Optional Grounding DINO masks supervise object routing only; they are never model
-inputs.
+The active body, foot and hand joints are routed into ten anatomical groups. Each wrist/hand group
+contains the body wrist joint and its corresponding 21 hand landmarks. The model predicts future
+part paths from past motion, routes visual features along those paths, and classifies with fixed
+action-text prototypes. Optional Grounding DINO masks supervise object routing only; they are never
+model inputs.
 
 ## Final model design
 
@@ -112,9 +115,12 @@ An annotation reaches training only after all of these checks pass:
    transform for each of the four causal horizons.
 3. A provenance-frozen CUDA RTMW artifact with exactly 133 finite keypoints, probability scores in
    `[0,1]`, matching video hash, model identity, FPS and image size.
-4. At least `0.75` frame coverage, `0.50` joint coverage, `0.50` root support, `0.30` median
+4. At least `0.90` reliable-body frame coverage (a bilateral shoulder or hip pair), `0.50`
+   task-joint coverage, `0.50` root support, `0.30` median
    confidence, `0.10` coverage for at least one active hand, no missing run longer than six sampled
-   frames. The required take-level RTMW `passed` flag also includes a `0.20` median over non-zero
+   frames, and no frame with multiple high-confidence body bones longer than `0.65` of the person
+   box diagonal. Dense face landmarks cannot make a body/hand-deficient sample pass. The required
+   take-level RTMW `passed` flag also includes a `0.20` median over non-zero
    temporal link scores; annotation preflight does not recompute identity links per window.
 5. All four horizons (`0.5, 1, 2, 4` seconds) pass together. A partial annotation is rejected, and
    the final train vocabulary retains only classes with at least 30 usable annotations.
@@ -133,7 +139,7 @@ Build the final training mapping only after RGB and tracker QC:
 python prepare.py final-mapping \
   --data-root "$EGOEXO_DATA_ROOT" \
   --takes "$EGOEXO_DATA_ROOT/takes.json" \
-  --candidate-label-mapping "$SFA_ARTIFACTS_DIR/lab22_external_tracker/candidate_label_mapping.csv" \
+  --candidate-label-mapping "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_label_mapping.csv" \
   --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
   --tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --output "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
@@ -150,7 +156,8 @@ python prepare.py validation-manifest \
 ```
 
 The manifests freeze source hashes, calibration hashes, tracker artifact hashes, QC thresholds and
-the spatial transform. Training refuses incompatible or incomplete manifests.
+the spatial transform. All QC-qualified annotations are retained by default; class imbalance is
+handled by the training sampler. Training refuses incompatible or incomplete manifests.
 
 If formal QC drops any of the 30 planned samples for a class, generate the smallest reserve refill.
 The refill interval file preserves the original intervals for every affected take, so rerunning the
@@ -164,12 +171,34 @@ python experiments/ego_exo4d_probe/plan_tracker_refill.py \
   --reserve-annotations "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_train_reserve.csv" \
   --existing-intervals "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_intervals.csv" \
   --qc-audit "$SFA_ARTIFACTS_DIR/final_train_qc.csv" \
-  --output-dir "$SFA_ARTIFACTS_DIR/refill" \
-  --target-per-class 30
+  --validation-annotations "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_val_annotations.csv" \
+  --candidate-label-mapping "$SFA_ARTIFACTS_DIR/lab22_external_tracker/external_tracker_label_mapping.csv" \
+  --output-dir "$SFA_ARTIFACTS_DIR/refill_round1" \
+  --target-per-class 35 \
+  --max-classes 70 \
+  --min-current-usable 20
 ```
 
 Download `refill_exact_paths.txt`, then run RTMW with `refill_tracker_intervals.csv --overwrite`.
-Repeat final mapping once; do not change QC thresholds to make failed samples pass.
+Repeat final mapping once with `refill_round1/target_candidate_label_mapping.csv`; this freezes the
+recoverable 70-class target before the final 30-sample gate. Do not change QC thresholds to make
+failed samples pass.
+
+After the train and validation manifests are frozen, build the manual review pack from the
+authoritative per-take RTMW sidecars:
+
+```bash
+python experiments/ego_exo4d_probe/build_manual_qc.py \
+  --data-root "$EGOEXO_DATA_ROOT" \
+  --takes "$EGOEXO_DATA_ROOT/takes.json" \
+  --label-mapping "$SFA_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
+  --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
+  --train-manifest "$SFA_ARTIFACTS_DIR/train_usable.json" \
+  --val-manifest "$SFA_ARTIFACTS_DIR/val_usable.json" \
+  --tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --output-dir "$SFA_ARTIFACTS_DIR/manual_qc_review"
+```
 
 Generate fixed text prototypes after the final mapping exists:
 
@@ -198,9 +227,19 @@ python train.py \
   --dinov2-revision "$DINOV2_REVISION" \
   --experiment-variant full \
   --precision bf16 \
+  --epochs 12 \
+  --annotations-per-gpu 8 \
   --workers 4 \
+  --checkpoint-every-batches 100 \
   --device cuda
 ```
+
+`latest.pt` is atomically refreshed every 100 optimizer batches and again after every completed
+epoch. Every completed epoch is also retained as `checkpoints/epoch_XXX.pt`, so later metric
+regression cannot erase an earlier model. Resuming an interrupted mid-epoch checkpoint preserves
+its model and optimizer state and restarts that partially completed epoch; at most 100 batches are
+lost, while `best.pt` remains the best completed validation epoch. Use
+`--checkpoint-every-batches 0` only to disable step saves.
 
 Evaluate any frozen checkpoint without starting another training epoch. Use the same immutable
 arguments as its training run; the command writes `evaluation.json` with per-horizon and aggregate
@@ -269,8 +308,9 @@ that require routed outputs. Grounding supervision is valid only for `full`, `bo
 ## Required evaluation
 
 Report Top-1, Top-5 and class-mean recall for each horizon and their mean. The final ablation table
-must include RGB-only, skeleton-only, static routing, motion-guided routing, WholeBody133 versus
-body-only masking, optional grounding supervision, and efficiency (parameters, FLOPs, throughput).
+must include RGB-only, skeleton-only, static routing, motion-guided routing, routed
+body+feet+hands versus body-only masking, optional grounding supervision, and efficiency
+(parameters, FLOPs, throughput).
 Qualitative results should show successful routing, identity/QC failures and representative error
 cases. External tracker robustness is measured by confidence/coverage perturbations of the frozen
 tracks; it does not change the formal input contract.

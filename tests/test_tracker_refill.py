@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from collections import Counter
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "experiments/ego_exo4d_probe/plan_tracker_refill.py"
@@ -51,7 +52,9 @@ def test_refill_prefers_already_downloaded_take_and_preserves_old_intervals(
     )
     qc = tmp_path / "qc.csv"
     qc.write_text(
-        "annotation_key,usable\na1,True\na2,False\n",
+        "annotation_key,step_unique_id,usable,reason\n"
+        "a1,10,True,passed\n"
+        "a2,10,False,not_4_of_4_wholebody133_rgb_usable\n",
         encoding="utf-8",
     )
     intervals = tmp_path / "intervals.csv"
@@ -92,15 +95,91 @@ def test_refill_prefers_already_downloaded_take_and_preserves_old_intervals(
             str(output),
             "--target-per-class",
             "2",
+            "--expected-pass-rate",
+            "1",
         ]
     )
 
     report = refill.plan_refill(args)
 
     assert report["refill_annotations"] == 1
+    assert report["observed_pass_rate"] == 0.5
     assert report["new_takes"] == 0
     assert "a3,take-a" in (output / "refill_annotations.csv").read_text()
     interval_text = (output / "refill_tracker_intervals.csv").read_text()
     assert "take-a,3.000000,19.500000" in interval_text
     assert "take-a,21.000000,29.500000" in interval_text
     assert "take-b" not in interval_text
+
+
+def test_refill_spreads_a_capped_class_across_the_take_timeline() -> None:
+    rows = [
+        {
+            "annotation_key": f"a{index}",
+            "take_uid": "take-a",
+            "start_time": str(index),
+        }
+        for index in range(10)
+    ]
+
+    chosen, remaining = refill._choose_refill_annotations(
+        {10: rows},
+        {10: 3},
+        {"take-a"},
+    )
+
+    assert [row["start_time"] for row in chosen] == ["0", "4", "9"]
+    assert remaining == {10: 0}
+
+
+def test_refill_drops_unrecoverable_class_without_blocking_others() -> None:
+    selected, dropped = refill._rank_recoverable_step_ids(
+        {10, 20, 30},
+        passed=Counter({10: 32, 20: 20, 30: 34}),
+        reserve_counts=Counter({10: 5, 20: 2, 30: 5}),
+        validation_counts=Counter({10: 8, 20: 10, 30: 3}),
+        target_per_class=35,
+        min_current_usable=20,
+        expected_pass_rate=0.75,
+        max_classes=2,
+    )
+
+    assert selected == [30, 10]
+    assert dropped == [20]
+
+
+def test_target_candidate_mapping_is_reindexed_with_valid_provenance(tmp_path: Path) -> None:
+    source = tmp_path / "candidate.csv"
+    source.write_text(
+        "candidate_label_id,label_id,step_unique_id,step_name,scenario_name,raw_count\n"
+        "0,0,10,first,scenario,40\n"
+        "1,1,20,second,scenario,50\n"
+        "2,2,30,third,scenario,60\n",
+        encoding="utf-8",
+    )
+    source.with_suffix(".csv.metadata.json").write_text(
+        json.dumps(
+            {
+                "stage": "raw_candidate_pruning",
+                "source_split": "train",
+                "train_annotations_sha256": "a" * 64,
+                "mapping_sha256": refill.file_sha256(source),
+                "num_classes": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "target.csv"
+
+    refill._write_target_candidate_mapping(source, output, {30, 10})
+
+    rows = refill._read_csv(output, {"label_id", "step_unique_id"})
+    assert [(row["label_id"], row["step_unique_id"]) for row in rows] == [
+        ("0", "10"),
+        ("1", "30"),
+    ]
+    metadata = json.loads(output.with_suffix(".csv.metadata.json").read_text())
+    assert metadata["stage"] == "raw_candidate_pruning"
+    assert metadata["source_mapping_sha256"] == refill.file_sha256(source)
+    assert metadata["mapping_sha256"] == refill.file_sha256(output)
+    assert metadata["num_classes"] == 2

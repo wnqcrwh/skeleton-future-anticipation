@@ -297,7 +297,9 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "seconds": time.perf_counter() - started,
         "records": records,
     }
-    (args.output_dir / "tracker_summary.json").write_text(
+    summary_output = args.summary_output or (args.output_dir / "tracker_summary.json")
+    summary_output.parent.mkdir(parents=True, exist_ok=True)
+    summary_output.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return summary
@@ -311,6 +313,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--takes", type=Path, required=True)
     parser.add_argument("--intervals", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--summary-output", type=Path)
     parser.add_argument("--mode", choices=RTMW_MODES, default="performance")
     parser.add_argument("--tracker-fps", type=float, default=15.0)
     parser.add_argument("--limit-takes", type=int)
@@ -322,6 +325,8 @@ def main() -> None:
     args = parse_args()
     for name in ("data_root", "takes", "intervals", "output_dir"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+    if args.summary_output is not None:
+        args.summary_output = args.summary_output.expanduser().resolve()
     run(args)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import subprocess
 import time
 import warnings
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -272,12 +274,40 @@ def _validate_train_class_coverage(
             f"training annotations; step_unique_id values: {missing}"
         )
     if missing_step_ids:
+        present_classes = int((class_counts > 0).sum())
+        qualifying_classes = len(mapping) - len(missing_step_ids)
         warnings.warn(
-            f"smoke run covers {len(mapping) - len(missing_step_ids)} of "
-            f"{len(mapping)} mapped classes",
+            f"smoke subset contains {present_classes} of {len(mapping)} mapped classes; "
+            f"{qualifying_classes} meet the formal minimum of {min_count} annotations "
+            "inside this intentionally limited subset",
             stacklevel=2,
         )
     return missing_step_ids
+
+
+def _validate_val_class_coverage(
+    mapping: dict[int, int], class_counts: torch.Tensor, *, smoke_run: bool
+) -> list[int]:
+    missing_label_ids = set((class_counts == 0).nonzero(as_tuple=False).flatten().tolist())
+    missing_step_ids = sorted(
+        step_id for step_id, label_id in mapping.items() if label_id in missing_label_ids
+    )
+    if missing_step_ids and not smoke_run:
+        missing = ", ".join(str(step_id) for step_id in missing_step_ids)
+        raise ValueError(
+            f"{len(missing_step_ids)} mapped classes have no frozen validation annotations; "
+            f"step_unique_id values: {missing}"
+        )
+    return missing_step_ids
+
+
+def _validate_split_take_disjoint(train_samples, val_samples) -> list[str]:
+    train_takes = {sample.group.segment.take_uid for sample in train_samples}
+    val_takes = {sample.group.segment.take_uid for sample in val_samples}
+    overlap = sorted(train_takes & val_takes)
+    if overlap:
+        raise ValueError(f"train/validation take leakage detected: {', '.join(overlap)}")
+    return overlap
 
 
 def _validate_prototype_collisions(
@@ -327,6 +357,71 @@ def _forward_loss(
     return outputs, losses
 
 
+def _make_progress_callback(
+    *,
+    phase: str,
+    epoch: int,
+    epochs: int,
+    total_batches: int,
+    remaining_after_phase_batches: int,
+    is_rank0: bool,
+    every_batches: int = 10,
+    metrics_every_batches: int = 10,
+) -> Callable[[int, dict[str, float]], None] | None:
+    """Emit sparse machine-readable progress without slowing the training loop."""
+
+    if not is_rank0:
+        return None
+    if (
+        total_batches < 1
+        or remaining_after_phase_batches < 0
+        or min(every_batches, metrics_every_batches) < 1
+    ):
+        raise ValueError("progress batch counts and interval must be positive")
+    started = time.perf_counter()
+    print(
+        json.dumps(
+            {
+                "event": "phase_start",
+                "phase": phase,
+                "epoch": epoch + 1,
+                "epochs": epochs,
+                "total_batches": total_batches,
+            }
+        ),
+        flush=True,
+    )
+
+    def report(completed_batches: int, running_metrics: dict[str, float]) -> None:
+        if (
+            completed_batches != 1
+            and completed_batches != total_batches
+            and completed_batches % every_batches
+        ):
+            return
+        elapsed = time.perf_counter() - started
+        seconds_per_batch = elapsed / completed_batches
+        remaining_batches = total_batches - completed_batches + remaining_after_phase_batches
+        eta_seconds = seconds_per_batch * remaining_batches
+        record = {
+            "event": "batch_progress",
+            "phase": phase,
+            "epoch": epoch + 1,
+            "epochs": epochs,
+            "completed_batches": completed_batches,
+            "total_batches": total_batches,
+            "elapsed_seconds": elapsed,
+            "seconds_per_batch": seconds_per_batch,
+            "eta_seconds": eta_seconds,
+            "estimated_completion_unix": time.time() + eta_seconds,
+        }
+        if completed_batches == total_batches or not completed_batches % metrics_every_batches:
+            record.update(running_metrics)
+        print(json.dumps(record), flush=True)
+
+    return report
+
+
 def run_epoch(
     model: torch.nn.Module,
     criterion: SkeletonFutureLoss,
@@ -337,6 +432,7 @@ def run_epoch(
     grad_clip: float = 1.0,
     max_batches: int | None = None,
     autocast_dtype: torch.dtype | None = None,
+    batch_end_callback: Callable[[int, dict[str, float]], None] | None = None,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -416,6 +512,15 @@ def run_epoch(
             if value.ndim == 0:
                 scale = 1 if name.endswith(("_sum", "_count")) else batch_size
                 loss_sums[name] += float(value.detach()) * scale
+        if batch_end_callback is not None:
+            batch_end_callback(
+                batch_index + 1,
+                {
+                    "running_loss": loss_sums["loss"] / annotations,
+                    "running_top1": top1 / examples,
+                    "running_top5": top5 / examples,
+                },
+            )
 
     counts = torch.tensor([annotations, examples, top1, top5], device=device, dtype=torch.float64)
     if dist.is_initialized():
@@ -518,6 +623,7 @@ def _build_samples_from_manifest(
         data_root=data_root,
     )
     by_key = {annotation_key(item.group.segment): item for item in materialized}
+    tracked_pose_sha256 = functools.cache(file_sha256)
     selected = []
     for entry in entries:
         item = by_key.get(entry.annotation_key)
@@ -536,7 +642,7 @@ def _build_samples_from_manifest(
         tracked_pose = tracked_pose_dir / relative_pose
         if not tracked_pose.is_file():
             raise ValueError(f"{split} external pose is unavailable: {tracked_pose}")
-        if file_sha256(tracked_pose) != entry.tracked_pose_sha256:
+        if tracked_pose_sha256(tracked_pose) != entry.tracked_pose_sha256:
             raise ValueError(f"{split} external pose provenance has drifted")
         item = replace(
             item,
@@ -678,6 +784,7 @@ def _save_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     best_top1: float,
     arguments: dict[str, Any],
+    progress: dict[str, int] | None = None,
 ) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(
@@ -688,6 +795,7 @@ def _save_checkpoint(
             "scheduler": scheduler.state_dict(),
             "best_top1": best_top1,
             "arguments": arguments,
+            "progress": progress,
             "torch_rng_state": torch.get_rng_state(),
             "python_random_state": random.getstate(),
             "cuda_rng_states": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
@@ -698,6 +806,46 @@ def _save_checkpoint(
         temporary,
     )
     temporary.replace(path)
+
+
+def _persist_step_checkpoint(
+    output_dir: Path,
+    batch_in_epoch: int,
+    *,
+    is_rank0: bool,
+    epoch: int,
+    every_batches: int,
+    model: SkeletonFutureAnticipator,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    best_top1: float,
+    arguments: dict[str, Any],
+) -> None:
+    """Atomically roll the latest checkpoint during a long epoch."""
+
+    if not is_rank0 or every_batches == 0 or batch_in_epoch % every_batches:
+        return
+    _save_checkpoint(
+        output_dir / "latest.pt",
+        epoch=epoch - 1,
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        best_top1=best_top1,
+        arguments=arguments,
+        progress={"partial_epoch": epoch, "batches_completed": batch_in_epoch},
+    )
+    print(
+        json.dumps(
+            {
+                "event": "step_checkpoint",
+                "epoch": epoch,
+                "batches_completed": batch_in_epoch,
+                "path": str(output_dir / "latest.pt"),
+            }
+        ),
+        flush=True,
+    )
 
 
 def _validate_epoch_metrics_not_present(path: Path, epoch: int) -> None:
@@ -749,10 +897,9 @@ def _persist_epoch_outputs(
     if is_best:
         _save_checkpoint(output_dir / "best.pt", **checkpoint)
     completed_epoch = epoch + 1
-    if completed_epoch % 5 == 0:
-        checkpoint_dir = output_dir / "checkpoints"
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        _save_checkpoint(checkpoint_dir / f"epoch_{completed_epoch:03d}.pt", **checkpoint)
+    checkpoint_dir = output_dir / "checkpoints"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    _save_checkpoint(checkpoint_dir / f"epoch_{completed_epoch:03d}.pt", **checkpoint)
     _append_epoch_metrics(metrics_path, result)
     print(json.dumps(result, ensure_ascii=False))
 
@@ -800,7 +947,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grounding-weight", type=float, default=0.0)
     parser.add_argument("--source-pose-fps", type=float, default=15.0)
-    parser.add_argument("--min-observation-frame-coverage", type=float, default=0.75)
+    parser.add_argument("--min-observation-frame-coverage", type=float, default=0.9)
     parser.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
     parser.add_argument("--min-root-coverage", type=float, default=0.5)
     parser.add_argument("--min-median-confidence", type=float, default=0.3)
@@ -810,6 +957,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-train-samples", type=int)
     parser.add_argument("--limit-val-samples", type=int)
     parser.add_argument("--max-batches", type=int)
+    parser.add_argument("--checkpoint-every-batches", type=int, default=100)
     parser.add_argument(
         "--train-sampling",
         choices=("sqrt-balanced", "natural"),
@@ -897,16 +1045,54 @@ def _set_x3d_trainable(
     distributed: DistributedContext,
 ) -> torch.nn.Module:
     base_model = model.module if isinstance(model, DDP) else model
-    parameters = tuple(base_model.local_video_encoder.parameters())
+    encoder = base_model.local_video_encoder
+    backbone = getattr(encoder, "backbone", encoder)
+    parameters = tuple(backbone.parameters())
     if all(parameter.requires_grad == trainable for parameter in parameters):
         return model
     was_distributed = isinstance(model, DDP)
     if was_distributed and dist.is_initialized():
         dist.barrier()
-    base_model.local_video_encoder.requires_grad_(trainable)
+    backbone.requires_grad_(trainable)
     if was_distributed:
         return _wrap_distributed_model(base_model, distributed)
     return base_model
+
+
+def _x3d_optimizer_parameters(
+    model: SkeletonFutureAnticipator,
+) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    encoder = model.local_video_encoder
+    projection = list(getattr(encoder, "output_projection", torch.nn.Identity()).parameters())
+    projection_ids = {id(parameter) for parameter in projection}
+    backbone = [
+        parameter for parameter in encoder.parameters() if id(parameter) not in projection_ids
+    ]
+    local_ids = {id(parameter) for parameter in encoder.parameters()}
+    main = [
+        parameter
+        for parameter in model.parameters()
+        if parameter.requires_grad and id(parameter) not in local_ids
+    ]
+    return main + projection, backbone
+
+
+def _migrate_legacy_x3d_optimizer_state(
+    state: dict[str, Any], projection_parameter_count: int
+) -> dict[str, Any]:
+    """Move the X3D adapter from the legacy backbone group into the main group."""
+
+    if projection_parameter_count == 0:
+        return state
+    groups = [dict(group) for group in state["param_groups"]]
+    if len(groups) != 2 or projection_parameter_count > len(groups[1]["params"]):
+        raise ValueError("legacy X3D optimizer groups cannot be migrated")
+    groups[0]["params"] = list(groups[0]["params"])
+    groups[1]["params"] = list(groups[1]["params"])
+    if projection_parameter_count:
+        groups[0]["params"].extend(groups[1]["params"][-projection_parameter_count:])
+        groups[1]["params"] = groups[1]["params"][:-projection_parameter_count]
+    return {**state, "param_groups": groups}
 
 
 def _loss_options(experiment_variant: str, grounding_weight: float) -> dict[str, float]:
@@ -928,9 +1114,11 @@ def _train_worker(args: argparse.Namespace) -> None:
         min(args.epochs, args.annotations_per_gpu) < 1
         or args.workers < 0
         or args.freeze_x3d_epochs < 0
+        or args.checkpoint_every_batches < 0
     ):
         raise ValueError(
-            "epochs and annotations-per-gpu must be positive; workers must be non-negative"
+            "epochs and annotations-per-gpu must be positive; workers and "
+            "freeze-x3d-epochs and checkpoint-every-batches must be non-negative"
         )
     if (
         min(args.lr, args.x3d_lr, args.source_pose_fps) <= 0
@@ -1057,16 +1245,23 @@ def _train_worker(args: argparse.Namespace) -> None:
     )
     if not train_samples or not val_samples:
         raise ValueError("no complete train/validation samples match the downloaded takes")
+    train_val_take_overlap = _validate_split_take_disjoint(train_samples, val_samples)
     train_label_ids = [sample.label_id for sample in train_samples]
     val_label_ids = [sample.label_id for sample in val_samples]
     train_class_counts = _class_counts(train_label_ids, config.num_classes)
     val_class_counts = _class_counts(val_label_ids, config.num_classes)
-    smoke_run = args.limit_train_samples is not None or args.max_batches is not None
+    smoke_run = any(
+        value is not None
+        for value in (args.limit_train_samples, args.limit_val_samples, args.max_batches)
+    )
     missing_train_step_ids = _validate_train_class_coverage(
         mapping,
         train_class_counts,
         min_count=current_contract.min_usable_annotation_count,
         smoke_run=smoke_run,
+    )
+    missing_val_step_ids = _validate_val_class_coverage(
+        mapping, val_class_counts, smoke_run=smoke_run
     )
 
     train_targets, train_target_metadata = _load_targets(args.train_interaction_targets)
@@ -1136,6 +1331,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         loader_options.update(
             persistent_workers=True,
             prefetch_factor=1,
+            multiprocessing_context="spawn",
         )
     global_batch_size = distributed.world_size * args.annotations_per_gpu
     if args.train_sampling == "sqrt-balanced":
@@ -1235,15 +1431,7 @@ def _train_worker(args: argparse.Namespace) -> None:
         distributed_backward=False,
     ).to(device)
 
-    x3d_parameters = [
-        parameter for parameter in model.local_video_encoder.parameters() if parameter.requires_grad
-    ]
-    x3d_ids = {id(parameter) for parameter in x3d_parameters}
-    main_parameters = [
-        parameter
-        for parameter in model.parameters()
-        if parameter.requires_grad and id(parameter) not in x3d_ids
-    ]
+    main_parameters, x3d_parameters = _x3d_optimizer_parameters(model)
     parameter_groups = [{"params": main_parameters, "lr": args.lr}]
     if x3d_parameters:
         parameter_groups.append({"params": x3d_parameters, "lr": args.x3d_lr})
@@ -1284,6 +1472,9 @@ def _train_worker(args: argparse.Namespace) -> None:
             "preflight_contract": current_contract.to_dict(),
             "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "optimizer_updates_per_epoch": optimizer_updates_per_epoch,
+            "x3d_projection_optimizer_group": "main",
+            "train_val_take_overlap": train_val_take_overlap,
+            "missing_val_step_unique_ids": missing_val_step_ids,
         }
     )
     start_epoch = 0
@@ -1294,7 +1485,16 @@ def _train_worker(args: argparse.Namespace) -> None:
             raise TypeError("checkpoint must contain a dictionary")
         _validate_resume_arguments(checkpoint, argument_record)
         model.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
+        optimizer_state = checkpoint["optimizer"]
+        if checkpoint["arguments"].get("x3d_projection_optimizer_group") != "main":
+            projection = getattr(model.local_video_encoder, "output_projection", None)
+            projection_parameter_count = (
+                len(tuple(projection.parameters())) if projection is not None else 0
+            )
+            optimizer_state = _migrate_legacy_x3d_optimizer_state(
+                optimizer_state, projection_parameter_count
+            )
+        optimizer.load_state_dict(optimizer_state)
         scheduler.load_state_dict(checkpoint["scheduler"])
         if not isinstance(checkpoint.get("torch_rng_state"), torch.Tensor) or not isinstance(
             checkpoint.get("python_random_state"), tuple
@@ -1350,6 +1550,8 @@ def _train_worker(args: argparse.Namespace) -> None:
                     "train_classes_present": int((train_class_counts > 0).sum()),
                     "val_classes_present": int((val_class_counts > 0).sum()),
                     "missing_train_step_unique_ids": missing_train_step_ids,
+                    "missing_val_step_unique_ids": missing_val_step_ids,
+                    "train_val_take_overlap": train_val_take_overlap,
                     "train_sampling": args.train_sampling,
                     "train_usable_manifest": str(args.train_usable_manifest),
                     "val_usable_manifest": str(args.val_usable_manifest),
@@ -1407,6 +1609,44 @@ def _train_worker(args: argparse.Namespace) -> None:
         torch.manual_seed(epoch_seed)
         if device.type == "cuda":
             torch.cuda.manual_seed_all(epoch_seed)
+        checkpoint_model = model.module if isinstance(model, DDP) else model
+        step_checkpoint = functools.partial(
+            _persist_step_checkpoint,
+            args.output_dir,
+            is_rank0=distributed.is_rank0,
+            epoch=epoch,
+            every_batches=args.checkpoint_every_batches,
+            model=checkpoint_model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            best_top1=best_top1,
+            arguments=argument_record,
+        )
+        train_batches = optimizer_updates_per_epoch
+        val_batches = min(
+            len(val_loader),
+            args.max_batches if args.max_batches is not None else len(val_loader),
+        )
+        later_epoch_batches = (args.epochs - epoch - 1) * (train_batches + val_batches)
+        train_progress = _make_progress_callback(
+            phase="train",
+            epoch=epoch,
+            epochs=args.epochs,
+            total_batches=train_batches,
+            remaining_after_phase_batches=val_batches + later_epoch_batches,
+            is_rank0=distributed.is_rank0,
+        )
+
+        def train_batch_end(
+            batch_in_epoch: int,
+            running_metrics: dict[str, float],
+            checkpoint: Callable[[int], None] = step_checkpoint,
+            progress: Callable[[int, dict[str, float]], None] | None = train_progress,
+        ) -> None:
+            checkpoint(batch_in_epoch)
+            if progress is not None:
+                progress(batch_in_epoch, running_metrics)
+
         train_metrics = run_epoch(
             model,
             train_criterion,
@@ -1416,6 +1656,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             grad_clip=args.grad_clip,
             max_batches=args.max_batches,
             autocast_dtype=autocast_dtype,
+            batch_end_callback=train_batch_end,
         )
         sampled_labels = torch.tensor(
             [train_label_ids[index] for index in train_sampler.last_indices],
@@ -1430,6 +1671,14 @@ def _train_worker(args: argparse.Namespace) -> None:
         ) / len(train_sampler.last_indices)
         train_metrics["global_class_histogram"] = sampled_histogram.tolist()
         eval_model = model.module if isinstance(model, DDP) else model
+        val_progress = _make_progress_callback(
+            phase="val",
+            epoch=epoch,
+            epochs=args.epochs,
+            total_batches=val_batches,
+            remaining_after_phase_batches=later_epoch_batches,
+            is_rank0=distributed.is_rank0,
+        )
         val_metrics = run_epoch(
             eval_model,
             val_criterion,
@@ -1437,11 +1686,11 @@ def _train_worker(args: argparse.Namespace) -> None:
             device,
             max_batches=args.max_batches,
             autocast_dtype=autocast_dtype,
+            batch_end_callback=val_progress,
         )
         scheduler.step()
         is_best = val_metrics["top1"] > best_top1
         best_top1 = max(best_top1, val_metrics["top1"])
-        checkpoint_model = model.module if isinstance(model, DDP) else model
         epoch_result = {"epoch": epoch, "train": train_metrics, "val": val_metrics}
         _persist_epoch_outputs(
             args.output_dir,

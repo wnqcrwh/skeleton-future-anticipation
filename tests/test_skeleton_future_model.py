@@ -11,12 +11,15 @@ from skeleton_future_anticipation import (
     SkeletonFutureAnticipator,
     SkeletonFutureConfig,
     SkeletonFutureLoss,
+    SkeletonTransitionEncoder,
     TemporalSlice,
     X3DFeatureEncoder,
     wholebody133_parts,
 )
 from skeleton_future_anticipation.losses import canonical_curve_statistics
 from skeleton_future_anticipation.parts import (
+    WHOLEBODY133_FACE,
+    WHOLEBODY133_FEET,
     WHOLEBODY133_LEFT_HAND,
     WHOLEBODY133_NUM_JOINTS,
     WHOLEBODY133_RIGHT_HAND,
@@ -103,6 +106,23 @@ def past_inputs(
     return video, pose, horizon
 
 
+@pytest.mark.parametrize("invalid", (-0.1, 1.1, float("nan"), float("inf")))
+def test_model_rejects_nonfinite_or_out_of_range_rgb(invalid: float) -> None:
+    model = small_model()
+    video, pose, horizon = past_inputs(model, batch=1)
+    video[0, 0, 0, 0, 0] = invalid
+    with pytest.raises(ValueError, match=r"finite RGB values in \[0, 1\]"):
+        model(video, pose, horizon)
+
+
+def test_model_clamps_tiny_rgb_interpolation_roundoff() -> None:
+    model = small_model().eval()
+    video, pose, horizon = past_inputs(model, batch=1)
+    video[0, 0, 0, 0, 0] = 1 + 1e-7
+    with torch.no_grad():
+        assert model(video, pose, horizon)["logits"].shape == (1, 7)
+
+
 def test_wholebody133_partition_covers_body_feet_face_and_42_hands_once() -> None:
     parts = wholebody133_parts()
     membership = part_membership_matrix(parts, WHOLEBODY133_NUM_JOINTS)
@@ -115,6 +135,48 @@ def test_wholebody133_partition_covers_body_feet_face_and_42_hands_once() -> Non
     right_wrist = next(part for part in parts if part.name == "right_wrist")
     assert set(range(91, 112)) < set(left_wrist.joints)
     assert set(range(112, 133)) < set(right_wrist.joints)
+
+
+def test_dense_face_is_masked_but_feet_remain_in_motion_routing() -> None:
+    encoder = SkeletonTransitionEncoder(SkeletonFutureConfig(num_classes=2))
+
+    assert not encoder.routing_joint_mask[WHOLEBODY133_FACE].any()
+    assert encoder.routing_joint_mask[WHOLEBODY133_FEET].all()
+
+
+def test_dense_face_cannot_change_future_routes_or_predictions() -> None:
+    model = small_model().eval()
+    video, pose, horizon = past_inputs(model, batch=1)
+    changed_face = pose.clone()
+    changed_face[:, :, WHOLEBODY133_FACE, :2] = torch.rand_like(
+        changed_face[:, :, WHOLEBODY133_FACE, :2]
+    )
+
+    with torch.no_grad():
+        reference = model(video, pose, horizon)
+        changed = model(video, changed_face, horizon)
+
+    assert not reference["future_pose2d"][:, :, WHOLEBODY133_FACE].any()
+    assert torch.equal(reference["future_part_paths"], changed["future_part_paths"])
+    assert torch.equal(reference["logits"], changed["logits"])
+
+
+def test_missing_part_joints_do_not_pull_future_route_toward_zero() -> None:
+    model = small_model("static-routing").eval()
+    video, pose, horizon = past_inputs(model, batch=1)
+    left_wrist = next(part for part in wholebody133_parts() if part.name == "left_wrist")
+    pose[:, :, left_wrist.joints, 2] = 0
+    pose[:, :, 9, :2] = torch.tensor((0.8, -0.4))
+    pose[:, :, 9, 2] = 0.9
+
+    with torch.no_grad():
+        outputs = model(video, pose, horizon)
+
+    left_wrist_index = [part.name for part in wholebody133_parts()].index("left_wrist")
+    expected = torch.tensor((0.8, -0.4)).expand_as(
+        outputs["future_part_paths"][0, :, left_wrist_index]
+    )
+    assert torch.allclose(outputs["future_part_paths"][0, :, left_wrist_index], expected)
 
 
 def test_config_freezes_wholebody133_and_has_no_independent_hand_branch() -> None:
