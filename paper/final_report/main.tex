@@ -1,6 +1,6 @@
 \documentclass[11pt,a4paper]{article}
 
-% ARIN7600 Final Report -- pre-oral draft
+% ARIN7600 Final Report
 \usepackage[a4paper,left=32mm,right=32mm,top=25mm,bottom=25mm]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
@@ -41,7 +41,7 @@
   urlcolor=accent,
   pdftitle={Skeleton Future Anticipation: Whole-Body Forecast-Guided Visual Routing for Multi-Horizon Action Anticipation},
   pdfauthor={Li Shiyi},
-  pdfsubject={ARIN7600 Artificial Intelligence Project -- Final Report Draft}
+  pdfsubject={ARIN7600 Artificial Intelligence Project -- Final Report}
 }
 \titleformat{\section}{\large\bfseries}{\thesection}{0.7em}{}
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.7em}{}
@@ -51,7 +51,7 @@
 \newcommand{\SFA}{\textsc{SFA}}
 \newcommand{\pp}{\,pp}
 
-% Draft notes remain available in source but are suppressed in the submitted draft.
+% Author notes remain available in source but are suppressed in the submitted report.
 \newif\ifdraftnotes
 \draftnotesfalse
 \newcommand{\draftnote}[1]{%
@@ -64,7 +64,7 @@
 
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\small ARIN7600 Final Report Draft}
+\fancyhead[L]{\small ARIN7600 Final Report}
 \fancyhead[R]{\small Li Shiyi}
 \fancyfoot[C]{\thepage}
 \setlength{\headheight}{14pt}
@@ -85,19 +85,19 @@
 \vspace{0.35cm}
 {\LARGE\bfseries for Multi-Horizon Action Anticipation\par}
 \vspace{1.1cm}
-{\large Final Report -- Draft for Oral Presentation\par}
+{\large Final Report\par}
 \vfill
 \begin{tabular}{rl}
 Student: & Li Shiyi \\
 Student ID: & 3035844405 \\
 Supervisors: & Prof. Jun Liu and Dr. Yi Tang \\
-Submission stage: & Pre-oral draft \\
+Submission stage: & Final report submission \\
 Date: & December 2026 \\
-Declared word count: & 15,651 words (TeXCount total, excluding bibliography) \\
+Declared word count: & 16,500 words (TeXCount total, excluding bibliography) \\
 \end{tabular}
 \vfill
-{\small This draft is prepared for supervisor review before the oral presentation.\\
-The finalized report will incorporate approved minor revisions after the presentation.\par}
+{\small Submitted in partial fulfilment of the requirements for\\
+ARIN7600 Artificial Intelligence Project.\par}
 \end{titlepage}
 \hypersetup{pageanchor=true}
 
@@ -105,13 +105,18 @@ The finalized report will incorporate approved minor revisions after the present
 
 \section*{Report Status and Author Declaration}
 \addcontentsline{toc}{section}{Report Status and Author Declaration}
-This document is the pre-oral draft of the ARIN7600 final report. It reports only
+This document is the ARIN7600 final report submitted before the oral presentation.
+In accordance with the course workflow, only approved minor revisions arising from
+supervisor feedback or the presentation may be incorporated afterward. It reports only
 results recovered from frozen logs, configurations, evaluation artefacts, and
 checkpoint hashes. The primary quantitative claim compares the archived Static E8
-baseline with Full A E8 on the same frozen validation split. Full A was initialised
-from Static E4 and then received eight Full-training epochs, so this is a frozen
-system comparison rather than an equal-budget component ablation. A separate
-inference audit uses the fixed Full A E1 checkpoint and changes only the evaluation
+baseline with Full E4 on the same frozen validation split. Full E4 follows Static E4,
+so both systems have received eight cumulative stage passes at the reporting point.
+This retrospective reporting rule is deterministic and independent of validation
+score; it removes the obvious 12-versus-8 pass imbalance without claiming matched
+FLOPs or a single-variable ablation. Full E8 is retained as a secondary
+extended-training endpoint. A separate
+inference audit uses the fixed Full E1 checkpoint and changes only the evaluation
 routing coefficient, which jointly scales forecast-guided geometry and the semantic residual.
 These two analyses are kept distinct throughout the report.
 
@@ -131,12 +136,13 @@ encoding, horizon-conditioned future offset and transition-hazard supervision,
 frozen DINOv2 scene tokens, shared X3D route encoders, and a conservative
 motion--semantic residual. Evaluation uses a frozen 67-class Ego-Exo4D subset with
 2,335 training and 612 validation annotations, four anticipation horizons, and
-take-disjoint splits. At the fixed reporting checkpoints, Full A E8 improves over
-the archived Static E8 baseline by 1.6340 percentage points in Top-1, 1.6748 points in Top-5, and 1.0738
-points in mean recall, and is numerically higher in all twelve horizon--metric cells.
-A same-checkpoint Full A E1 audit additionally finds positive aggregate score
+take-disjoint splits. At the cumulative-pass-aligned reporting checkpoints, Full E4
+improves over the archived Static E8 baseline by 1.3480 percentage points in Top-1,
+1.3480 points in Top-5, and 0.7650 points in mean recall. Ten of twelve
+horizon--metric cells are positive; mean recall is slightly lower at 1 and 2 seconds.
+A same-checkpoint Full E1 audit additionally finds positive aggregate score
 differences when the learned dynamic pathway is enabled. These results place the
-forecast-supervised pathway within the stronger Full A recipe and record a positive
+forecast-supervised pathway within the stronger Full recipe and record a positive
 aggregate score contrast for its joint alpha-controlled terms in this
 controlled project setting; it does not independently validate forecast accuracy or
 route localisation. The study is limited to one random seed, a custom subset, and a

@@ -87,7 +87,7 @@
       {\tiny\color{sfagrey}Concept illustration: similar motion, different object context.}
     \end{column}
   \end{columns}
-  \note{Open with the task distinction: the model must predict an action before it starts. State the central idea in one sentence: predict where the body is likely to move, then use that forecast to decide where the video model should look. Preview the fixed E8 result and the paired alpha audit without giving every number yet.}
+  \note{Open with the task distinction: the model must predict an action before it starts. State the central idea in one sentence: predict where the body is likely to move, then use that forecast to decide where the video model should look. Preview the aligned eight-stage result and the paired alpha audit without giving every number yet.}
 \end{frame}
 
 % 2 ---------------------------------------------------------------------------
@@ -104,7 +104,7 @@
     \end{column}
     \begin{column}{0.48\textwidth}
       \begin{exampleblock}{3. Evidence}
-        Fixed E8 comparison, horizon consistency, and same-checkpoint routing audit
+        Aligned-stage comparison, horizon detail, and same-checkpoint routing audit
       \end{exampleblock}
       \begin{block}{4. Interpretation}
         What the results establish, what remains open, and the next decisive tests
@@ -161,7 +161,7 @@
     \begin{column}{0.48\textwidth}
       \textbf{Evidence objectives}
       \begin{itemize}
-        \item compare fixed Static E8 and Full A E8 endpoints
+        \item compare Static E8 with Full E4 at eight cumulative stages
         \item intervene on routing at one fixed checkpoint
         \item retain complete logs, hashes, and horizon tables
       \end{itemize}
@@ -427,14 +427,14 @@
 
 % 13 --------------------------------------------------------------------------
 \settime{2:00}
-\begin{frame}{The headline comparison uses fixed E8 endpoints}
+\begin{frame}{The headline comparison aligns eight cumulative stage passes}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.49\textwidth}
       \begin{block}{Static E8}
         Eight Static epochs with observed-motion routing, square-root balanced sampling, and first-epoch X3D freeze
       \end{block}
-      \begin{exampleblock}{Full A E8}
-        Static E4 transfer followed by eight Full epochs with future losses and dynamic routes
+      \begin{exampleblock}{Full E4}
+        Static E4 transfer followed by four Full epochs with future losses and dynamic routes
       \end{exampleblock}
     \end{column}
     \begin{column}{0.47\textwidth}
@@ -449,38 +449,51 @@
   \end{columns}
   \vspace{0.25cm}
   \begin{alertblock}{Interpretation boundary}
-    This frozen system-level comparison is not compute matched: Full A includes four prior Static epochs. It does not isolate one architectural variable.
+    Both endpoints contain eight cumulative stage passes. They do not match FLOPs or isolate one variable because the stage recipes, sampling, and objectives differ.
   \end{alertblock}
-  \note{Define the main claim before showing the result. E8 was the fixed endpoint for both systems, not the best checkpoint selected after looking at the curve. Shared artefacts make the comparison meaningful, but sampling, X3D schedule, auxiliary losses, and initialization differ. Therefore the result supports the integrated Full recipe, not a single-variable causal claim.}
+  \note{Define the main claim before showing the result. Static E8 contains eight Static stages. Full E4 contains four Static stages followed by four Full stages, so both endpoints have eight cumulative stage passes. The reporting rule was adopted retrospectively to remove the twelve-versus-eight pass imbalance; E4 was not selected by validation score. It does not equalize FLOPs or make a component ablation because sampling, X3D schedule, auxiliary losses, and initialization differ. Therefore the result supports the integrated Full recipe at aligned cumulative stage count, not a single-variable causal claim.}
 \end{frame}
 
 % 14 --------------------------------------------------------------------------
 \settime{3:00}
-\begin{frame}{Full A E8 improves all three overall metrics}
+\begin{frame}{Full E4 improves all three overall metrics at aligned stage count}
   \centering
-  \includegraphics[width=0.93\linewidth,height=0.59\textheight,keepaspectratio]{../final_report/figures/main_results.png}
-  \vspace{-0.1cm}
+  \renewcommand{\arraystretch}{1.3}
+  \begin{tabular}{lrrr}
+    \toprule
+    Endpoint & Top-1 & Top-5 & Mean recall \\
+    \midrule
+    Static E8 & 8.6193 & 29.1667 & 9.2386 \\
+    Full E4 & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} \\
+    Difference & \textbf{+1.3480} & \textbf{+1.3480} & \textbf{+0.7650} \\
+    \bottomrule
+  \end{tabular}
+  \vspace{0.45cm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.32\textwidth}\centering
-      {\large\bfseries\color{sfaorange}+1.6340 pp}\par
+      {\large\bfseries\color{sfaorange}+1.3480 pp}\par
       {\scriptsize Top-1}
     \end{column}
     \begin{column}{0.32\textwidth}\centering
-      {\large\bfseries\color{sfaorange}+1.6748 pp}\par
+      {\large\bfseries\color{sfaorange}+1.3480 pp}\par
       {\scriptsize Top-5}
     \end{column}
     \begin{column}{0.32\textwidth}\centering
-      {\large\bfseries\color{sfaorange}+1.0738 pp}\par
+      {\large\bfseries\color{sfaorange}+0.7650 pp}\par
       {\scriptsize mean recall}
     \end{column}
   \end{columns}
-  \sourcefoot{Frozen 612-annotation validation split. Higher is better. Percentage-point differences are Full A E8 minus Static E8.}
-  \note{Lead with the exact overall values: Static 8.62 Top-1, 29.17 Top-5, and 9.24 MR; Full 10.25, 30.84, and 10.31. Then give the differences. The heat map previews the stronger observation: every horizon-metric cell is positive. Avoid treating the composite loss difference as comparable because Static and Full optimize different objectives.}
+  \vspace{0.35cm}
+  \begin{exampleblock}{Budget-aligned descriptive result}
+    Full is higher on all three aggregate metrics after the same number of cumulative stage passes.
+  \end{exampleblock}
+  \sourcefoot{Frozen 612-annotation validation split. Higher is better. Differences are Full E4 minus Static E8 in percentage points.}
+  \note{Lead with the exact overall values: Static 8.6193 Top-1, 29.1667 Top-5, and 9.2386 MR; Full E4 9.9673, 30.5147, and 10.0036. Then give the differences. Emphasize that both endpoints have eight cumulative stage passes. Avoid treating the composite loss difference as comparable because Static and Full optimize different objectives.}
 \end{frame}
 
 % 15 --------------------------------------------------------------------------
 \settime{2:00}
-\begin{frame}{The endpoint advantage is positive in all 12 horizon cells}
+\begin{frame}{The aligned comparison is positive in 10 of 12 horizon cells}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.62\textwidth}
       \centering
@@ -489,26 +502,26 @@
         \toprule
         Horizon & $\Delta$ Top-1 & $\Delta$ Top-5 & $\Delta$ MR \\
         \midrule
-        0.5 s & \textbf{+2.61} & +0.98 & \textbf{+2.28} \\
-        1 s   & +1.14 & +1.31 & +0.17 \\
-        2 s   & +0.98 & \textbf{+2.29} & +0.07 \\
-        4 s   & +1.80 & +2.12 & +1.77 \\
+        0.5 s & +1.1438 & +0.3268 & +0.5420 \\
+        1 s   & +0.8170 & +1.4706 & \color{sfaorange}-0.1546 \\
+        2 s   & +0.6536 & \textbf{+2.4510} & \color{sfaorange}-0.2997 \\
+        4 s   & \textbf{+2.7778} & +1.1438 & \textbf{+2.9722} \\
         \bottomrule
       \end{tabular}
       \vspace{0.3cm}
-      \scriptsize Full A E8 minus Static E8, percentage points
+      \scriptsize Full E4 minus Static E8, percentage points
     \end{column}
     \begin{column}{0.34\textwidth}
       \begin{exampleblock}{What the table shows}
-        The direction persists at near and distant horizons and for frequency-sensitive MR.
+        Top-1 and Top-5 improve at every horizon; the largest gains occur at 4 seconds and in 2-second Top-5.
       \end{exampleblock}
       \begin{block}{What it does not show}
-        The magnitude is uneven. MR margins at 1 and 2 seconds are small.
+        Mean recall falls slightly at 1 and 2 seconds. Ranking gains do not translate uniformly into class-balanced recall.
       \end{block}
     \end{column}
   \end{columns}
   \sourcefoot{Exact source values are retained in backup slide 23 and the final report appendix.}
-  \note{This slide supports the central claim more strongly than the aggregate alone. Highlight the 0.5-second Top-1 and MR gains, the 2-second Top-5 gain, and the broad 4-second gain. Then acknowledge the small MR margins at one and two seconds. The correct conclusion is directional consistency across horizons, not equal improvement everywhere.}
+  \note{State ten of twelve positive, then identify the two exceptions without hiding them. Top-1 and Top-5 improve at all four horizons. At one second Full adds five Top-1-correct predictions and nine Top-5 hits; at two seconds it adds four and fifteen. Mean recall is 0.1546 and 0.2997 points lower. With 67 classes and median class support of ten, one changed prediction in a ten-example class moves mean recall by about 0.1493 points. Static uses square-root-balanced sampling while Full uses natural sampling, which may contribute to this metric divergence. The class-level cause is not established without a matched-sampling error analysis.}
 \end{frame}
 
 % 16 --------------------------------------------------------------------------
@@ -520,7 +533,7 @@
     \end{column}
     \begin{column}{0.30\textwidth}
       \begin{exampleblock}{Controlled change}
-        Same A E1 checkpoint, same 612 samples, same evaluator. Only inference $\alpha$ changes from 1 to 0.
+        Same Full E1 checkpoint, same 612 validation annotations, same evaluator. Only inference $\alpha$ changes from 1 to 0.
       \end{exampleblock}
       \vspace{0.2cm}
       \small Overall $\alpha=1$ minus $\alpha=0$:
@@ -532,39 +545,39 @@
     \end{column}
   \end{columns}
   \sourcefoot{Checkpoint selection used alpha=1 validation only. E1 and E8 tied on Top-1; E1 won the specified Top-5, MR, and loss tie-breaks.}
-  \note{Keep this distinct from the E8 comparison. The alpha-one-only ranking was specified before consulting alpha-zero and selected A E1. Both evaluations load the same checkpoint and enumerate the same validation samples. Overall metrics fall when the dynamic pathway is disabled. The horizon effect is heterogeneous and strongest at two seconds; one second is slightly negative. Therefore the audit records a positive aggregate checkpoint-level alpha contrast, not uniform benefit at every horizon or an isolated component effect.}
+  \note{Keep this distinct from the aligned Static E8 versus Full E4 comparison. The alpha-one-only ranking was specified before consulting alpha-zero and selected Full E1. Both evaluations load the same checkpoint and enumerate the same 612 validation annotations. Overall metrics fall when the dynamic pathway is disabled. The horizon effect is heterogeneous and strongest at two seconds; one second is slightly negative. Therefore the audit records a positive aggregate checkpoint-level alpha contrast, not uniform benefit at every horizon or an isolated component effect.}
 \end{frame}
 
 % 17 --------------------------------------------------------------------------
 \settime{2:00}
-\begin{frame}{The dynamic pathway learns while validation accuracy plateaus}
+\begin{frame}{Extended Full training adds modest validation gains}
   \centering
   \includegraphics[width=0.94\linewidth]{../final_report/figures/training_dynamics.png}
   \vspace{-0.1cm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.48\textwidth}
-      \small Train Top-1 rises from 20.94\% to 29.33\%, while validation Top-1 returns to 10.25\% at E8.
+      \small Full E8 adds $+0.2860$, $+0.3268$, and $+0.3089\pp$ over Full E4 in Top-1, Top-5, and MR.
     \end{column}
     \begin{column}{0.48\textwidth}
       \small The mean route gate falls from 0.0352 to 0.0128 as semantic effect norm rises from 0.165 to 1.403.
     \end{column}
   \end{columns}
-  \sourcefoot{Run A epoch-end diagnostics. No current-run NaN, Inf, OOM, CUDA, or data-loader failure was recorded.}
-  \note{Interpret both panels together. The model continues fitting the training set after validation plateaus, which motivates stronger regularization or earlier stopping in future work. The dynamic path is not dormant: geometry becomes more selective while the semantic effect grows. Gate magnitude alone is not utility; the paired alpha audit provides the behavioral test.}
+  \sourcefoot{Full E8 is the original planned extended endpoint, not the primary aligned-stage comparison. No current-run numerical failure was recorded.}
+  \note{Keep Full E8 secondary. It adds 0.2860 points Top-1, 0.3268 Top-5, and 0.3089 mean recall over Full E4, while training Top-1 continues to rise to 29.33 percent. The modest validation change indicates a plateau rather than a new headline. The dynamic path is not dormant: geometry becomes more selective while the semantic effect grows. Gate magnitude alone is not utility; the paired alpha audit provides the behavioral test.}
 \end{frame}
 
 % 18 --------------------------------------------------------------------------
 \settime{2:00}
-\begin{frame}{Three independent observations support the same project-level answer}
+\begin{frame}{Three complementary observations support the same project-level answer}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.31\textwidth}
-      \begin{block}{Fixed endpoint}
-        Full A E8 is higher than Static E8 overall and in all 12 horizon cells.
+      \begin{block}{Aligned endpoint}
+        Full E4 is higher than Static E8 overall and in 10 of 12 horizon cells at equal cumulative stage count.
       \end{block}
     \end{column}
     \begin{column}{0.31\textwidth}
       \begin{exampleblock}{Paired intervention}
-        Disabling the dynamic path on A E1 lowers all three overall metrics.
+        Disabling the dynamic path on Full E1 lowers all three overall metrics.
       \end{exampleblock}
     \end{column}
     \begin{column}{0.31\textwidth}
@@ -612,7 +625,7 @@
         \begin{itemize}
           \item one random seed
           \item repeatedly evaluated validation split
-          \item integrated recipes differ beyond one module
+          \item cumulative stages align, but FLOPs and recipes differ
           \item pseudo-labelled future pose
         \end{itemize}
       \end{block}
@@ -621,7 +634,7 @@
       \begin{exampleblock}{Most informative follow-up}
         \begin{itemize}
           \item repeat Static and Full over 3--5 seeds
-          \item compare against Static E12 and match sampling, optimizer, and X3D schedules
+          \item match FLOPs, sampling, optimizer, and X3D schedules
           \item train geometry-only, semantic-only, and neither variants
           \item evaluate once on a sequestered test split
         \end{itemize}
@@ -635,32 +648,32 @@
 
 % 21 --------------------------------------------------------------------------
 \settime{1:30}
-\begin{frame}{Full delivers a consistent endpoint gain and a positive alpha contrast}
+\begin{frame}{Full improves the aligned endpoint and shows a positive alpha contrast}
   \vspace{0.15cm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.31\textwidth}
       \centering
-      {\fontsize{30}{32}\selectfont\bfseries\color{sfaorange}12/12}\par
-      {\small positive horizon-metric cells at E8}
+      {\fontsize{30}{32}\selectfont\bfseries\color{sfaorange}10/12}\par
+      {\small positive horizon-metric cells at aligned stage count}
     \end{column}
     \begin{column}{0.31\textwidth}
       \centering
-      {\fontsize{30}{32}\selectfont\bfseries\color{sfagreen}+1.63 pp}\par
+      {\fontsize{30}{32}\selectfont\bfseries\color{sfagreen}+1.35 pp}\par
       {\small overall Top-1 versus Static E8}
     \end{column}
     \begin{column}{0.31\textwidth}
       \centering
       {\fontsize{30}{32}\selectfont\bfseries\color{sfapurple}+0.44 pp}\par
-      {\small A E1 aggregate MR: $\alpha=1$ minus $\alpha=0$}
+      {\small Full E1 aggregate MR: $\alpha=1$ minus $\alpha=0$}
     \end{column}
   \end{columns}
   \vspace{0.75cm}
   \begin{block}{Final answer}
-    A future-motion forecast can serve as a useful internal routing signal. The fixed Full endpoint is stronger than the fixed Static endpoint across every reported horizon and metric in the frozen experiment.
+    A future-motion forecast can serve as a useful internal routing signal. At eight cumulative stage passes, Full is stronger overall and improves Top-1 and Top-5 at every horizon.
   \end{block}
   \vspace{0.2cm}
   \small\color{sfagrey}The conclusion is evidence-led, system-level, and limited to the audited single-seed project setting.
-  \note{End with the evidence, not a slogan. Repeat the fixed endpoint rule and the 12-of-12 result. Mention that the paired intervention gives a smaller positive aggregate alpha contrast. State the claim boundary in the same breath: this is a strong project result, not a universal or multi-seed theorem.}
+  \note{End with the evidence, not a slogan. Repeat the eight-stage alignment and the ten-of-twelve result. Mention that the paired intervention gives a smaller positive aggregate alpha contrast. State the claim boundary in the same breath: this is a strong project result, not a FLOP-matched causal ablation or multi-seed theorem.}
 \end{frame}
 
 % 22 --------------------------------------------------------------------------
@@ -670,11 +683,11 @@
   \Huge Questions
   \vspace{0.45cm}
 
-  \normalsize Fixed E8 evidence \quad Causal protocol \quad Forecast-guided routing
+  \normalsize Aligned-stage evidence \quad Causal protocol \quad Forecast-guided routing
   \vspace{0.55cm}
 
   \small Li Shiyi \enspace | \enspace ARIN7600
-  \note{Invite questions. Keep the backup section open at the metric table. Likely questions concern the fairness of Static versus Full, the reason for using A E1 in the alpha audit, the pseudo-teacher, and the meaning of the single-seed limitation.}
+  \note{Invite questions. Keep the backup section open at the metric table. Likely questions concern the fairness of Static versus Full, the reason for using Full E1 in the alpha audit, the pseudo-teacher, and the meaning of the single-seed limitation.}
 \end{frame}
 
 % =============================================================================
@@ -682,7 +695,7 @@
 
 % 23 --------------------------------------------------------------------------
 \settime{Backup}
-\begin{frame}{Backup: exact fixed-endpoint metrics}
+\begin{frame}{Backup: exact aligned-stage metrics}
   \centering\scriptsize
   \renewcommand{\arraystretch}{1.08}
   \begin{tabular}{llrrr}
@@ -690,8 +703,8 @@
     Horizon & System & Top-1 & Top-5 & MR \\
     \midrule
     Overall & Static E8 & 8.6193 & 29.1667 & 9.2386 \\
-            & Full A E8 & \textbf{10.2533} & \textbf{30.8415} & \textbf{10.3125} \\
-            & Difference & +1.6340 & +1.6748 & +1.0738 \\
+            & Full E4 & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} \\
+            & Difference & +1.3480 & +1.3480 & +0.7650 \\
     \bottomrule
   \end{tabular}
   \vspace{0.25cm}
@@ -704,12 +717,12 @@
         Horizon & System & Top-1 & Top-5 & MR \\
         \midrule
         0.5 s & Static & 8.1699 & 29.5752 & 8.6750 \\
-              & Full & 10.7843 & 30.5556 & 10.9584 \\
-              & $\Delta$ & +2.6144 & +0.9804 & +2.2833 \\
+              & Full & 9.3137 & 29.9020 & 9.2171 \\
+              & $\Delta$ & +1.1438 & +0.3268 & +0.5420 \\
         \midrule
         1 s & Static & 9.8039 & 30.0654 & 10.7137 \\
-            & Full & 10.9477 & 31.3726 & 10.8855 \\
-            & $\Delta$ & +1.1438 & +1.3072 & +0.1718 \\
+            & Full & 10.6209 & 31.5359 & 10.5591 \\
+            & $\Delta$ & +0.8170 & +1.4706 & -0.1546 \\
         \bottomrule
       \end{tabular}
     \end{column}
@@ -720,12 +733,12 @@
         Horizon & System & Top-1 & Top-5 & MR \\
         \midrule
         2 s & Static & 8.8235 & 28.4314 & 9.8082 \\
-            & Full & 9.8039 & 30.7190 & 9.8774 \\
-            & $\Delta$ & +0.9804 & +2.2876 & +0.0692 \\
+            & Full & 9.4771 & 30.8824 & 9.5085 \\
+            & $\Delta$ & +0.6536 & +2.4510 & -0.2997 \\
         \midrule
         4 s & Static & 7.6797 & 28.5948 & 7.7577 \\
-            & Full & 9.4771 & 30.7190 & 9.5287 \\
-            & $\Delta$ & +1.7974 & +2.1242 & +1.7711 \\
+            & Full & 10.4575 & 29.7386 & 10.7298 \\
+            & $\Delta$ & +2.7778 & +1.1438 & +2.9722 \\
         \bottomrule
       \end{tabular}
     \end{column}
@@ -737,7 +750,7 @@
 
 % 24 --------------------------------------------------------------------------
 \settime{Backup}
-\begin{frame}{Backup: paired alpha audit on A E1}
+\begin{frame}{Backup: paired alpha audit on Full E1}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.56\textwidth}
       \centering\small
@@ -769,7 +782,7 @@
         Rank alpha=1 checkpoints by Top-1, then Top-5, MR, and lower loss. Alpha=0 did not influence selection.
       \end{block}
       \begin{exampleblock}{Identity checks}
-        Same checkpoint SHA, checkpoint path, 612 samples, and evaluator; only $\alpha$ differs.
+        Same checkpoint SHA, checkpoint path, 612 validation annotations, and evaluator; only $\alpha$ differs.
       \end{exampleblock}
     \end{column}
   \end{columns}
@@ -811,12 +824,13 @@
   \scriptsize
   \begin{tabularx}{\linewidth}{@{}p{0.29\linewidth}X@{}}
     \toprule
-    Artefact & SHA-256 \\
+    Artefact & SHA-256 (abbreviated; full digests in report) \\
     \midrule
     Static E8 checkpoint & \texttt{61ee6156...0155e21} \\
-    Full A E8 checkpoint & \texttt{219cebbb...0584f08} \\
-    A E1 alpha checkpoint & \texttt{9511c54a...70482fb0b} \\
-    Run A configuration & \texttt{d0b5c3f0...288c438} \\
+    Full E4 primary checkpoint & \texttt{a832111b...ea74d324} \\
+    Full E8 extended endpoint & \texttt{219cebbb...0584f08} \\
+    Full E1 alpha checkpoint & \texttt{9511c54a...70482fb0b} \\
+    Full-run configuration & \texttt{d0b5c3f0...288c438} \\
     Future interval plan & \texttt{0fdeafdc...28e916c} \\
     Label mapping & \texttt{06aea04f...6799e77} \\
     Action prototypes & \texttt{f06d0263...a5bd4f4} \\
@@ -843,7 +857,7 @@
 \begin{frame}{Q\&A prep: fairness, checkpoint choice, and causality}
   \small
   \begin{block}{Why call Full better if the recipes differ?}
-    The claim concerns the two frozen endpoint recipes. It is not compute matched: Full A transfers Static E4 and then runs eight Full epochs, while Static E8 has eight Static epochs. I do not attribute the gap to one module. Static E12 and matched multi-seed variants are the next fair tests.
+    Static E8 and Full E4 both contain eight cumulative stage passes. The reporting rule was adopted retrospectively to remove the twelve-versus-eight mismatch; E4 was not selected by validation score. The recipes and FLOPs are not strictly matched. I therefore report a system-level comparison and do not attribute the gap to one module; matched multi-seed variants remain the decisive follow-up.
   \end{block}
   \begin{block}{Why use E1 for the alpha audit?}
     The alpha=1-only ranking was specified before consulting alpha=0. E1 and E8 tied on Top-1; E1 had higher Top-5 and MR. Alpha=0 never influenced selection.

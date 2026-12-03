@@ -21,6 +21,7 @@ data/
 *.ses
 lab22_probe.json
 conversation-export-*.md
+notes/
 *.pt
 *.pth
 

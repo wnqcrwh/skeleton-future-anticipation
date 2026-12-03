@@ -53,9 +53,10 @@ visual evidence is likely to occur.
 The central research question is:
 
 \begin{quote}
-\emph{Within a frozen, past-only multi-horizon protocol, does integrating a directly
-forecast-supervised dynamic pathway improve exocentric future-action classification
-relative to the archived Static system?}
+\emph{Within a frozen, past-only multi-horizon protocol, does the integrated Full
+recipe, which contains a directly forecast-supervised dynamic pathway, achieve
+higher exocentric future-action classification scores than the archived Static
+recipe?}
 \end{quote}
 
 The unit of inquiry is the integrated dynamic pathway, not the forecast heads in
@@ -110,13 +111,14 @@ The research question is operationalised through six objectives.
   selective parameter transfer, and differential learning rates.
 
   \item \textbf{Evaluate endpoint performance and the same-checkpoint alpha contrast.}
-  Compare the archived Static E8 and Full A E8 endpoints, then audit Full A E1 with
-  the checkpoint and samples fixed while the joint evaluation-routing coefficient
+  Compare archived Static E8 with Full E4 under an eight-cumulative-pass reporting
+  rule, retain Full E8 as a secondary extended-training endpoint, then audit Full E1 with
+  the checkpoint and validation annotations fixed while the joint evaluation-routing coefficient
   changes from one to zero.
 \end{enumerate}
 
 These objectives lead to three empirical evaluation questions. The first asks
-whether the completed Full endpoint improves the main validation metrics relative to
+whether the cumulative-pass-aligned Full checkpoint improves the main validation metrics relative to
 the Static endpoint. The second asks whether any improvement is distributed across
 the four horizons or driven by only one temporal condition. The third asks whether
 the learned dynamic mechanism carries useful information on an identical checkpoint,
@@ -179,17 +181,18 @@ project.
   transfer, and differential learning rates provide a controlled path from the Static
   representation to the Full model.
 
-  \item \textbf{An artefact-backed endpoint result.} At the fixed reporting
-  checkpoints, Full A E8 reaches 10.2533\% Top-1, 30.8415\% Top-5, and 10.3125\% mean
-  recall, compared with 8.6193\%, 29.1667\%, and 9.2386\% for Static E8. Full is
-  numerically higher in all twelve combinations of four horizons and three reporting
-  metrics. The associated checkpoints and configuration are identified by SHA-256.
+  \item \textbf{A checkpoint-identified, cumulative-pass-aligned result.} Static E8 and
+  Full E4 after Static E4 each represent eight cumulative stage passes. At these
+  reporting checkpoints, Full reaches 9.9673\% Top-1, 30.5147\% Top-5, and 10.0036\%
+  mean recall, compared with 8.6193\%, 29.1667\%, and 9.2386\% for Static. Full is
+  numerically higher overall in all three metrics and in ten of twelve horizon--metric
+  cells. The associated checkpoints and configuration are identified by SHA-256.
 
-  \item \textbf{A same-checkpoint dynamic-pathway audit.} A separately selected Full A E1
+  \item \textbf{A same-checkpoint dynamic-pathway audit.} A separately selected Full E1
   checkpoint is evaluated twice on the same 612 annotations. Scores with the joint
   pathway enabled are higher overall by 0.3268 percentage points in Top-1, 0.6127
   points in Top-5, and 0.4414 points in mean recall. This audit controls the checkpoint
-  and evaluation samples while preserving a clear distinction from a retrained ablation.
+  and validation annotations while preserving a clear distinction from a retrained ablation.
 
   \item \textbf{A documented design and integrity trail.} The report relates the
   interim proposal, relevant literature, trial outcomes, final design, immutable
@@ -201,9 +204,10 @@ project.
 These are project-level contributions, not claims of state-of-the-art performance on
 an official Ego-Exo4D benchmark. The dataset organisation is custom, the comparison
 uses one seed, and the validation split was observed during development. The main
-claim is therefore deliberately precise: in this frozen project setting, the Full A E8
-system improves the archived Static E8 endpoint across every reported horizon--metric
-cell, and a separate Full A E1 intervention records positive aggregate
+claim is therefore deliberately precise: in this frozen project setting, Full E4
+after Static E4 improves the archived Static E8 endpoint in all three aggregate
+metrics and ten of twelve horizon--metric cells under equal cumulative stage-pass
+count, and a separate Full E1 intervention records positive aggregate
 $\alpha=1-\alpha=0$ classification-score differences. Neither result independently establishes
 forecast accuracy, route localisation, or human interpretability.
 

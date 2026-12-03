@@ -578,7 +578,7 @@ the pseudo-teacher trajectory during evaluation.
 
 \subsection{Optimisation, Transfer, and Reproducible Configuration}
 
-Run A begins from the Static E4 model by transferring 922 shared tensors into the Full
+The Full run begins from the Static E4 model by transferring 922 shared tensors into the Full
 architecture.  This is a weights-only transfer: the optimiser, learning-rate
 scheduler, random-number-generator state, and newly introduced dynamic heads are
 reset.  AdamW \cite{loshchilov2019decoupled} then uses differential learning rates
@@ -608,12 +608,14 @@ X3D across the two routed tubes avoids a second independent set of backbone weig
 Multi-scale skeleton inputs reuse nested portions of the same 60-frame history rather
 than requiring three separately captured videos.
 
-The verified records do not include a report-ready measurement of FLOPs, wall-clock
-latency, or peak inference memory under a standardised deployment batch.  This
-chapter therefore does not fabricate those values.  Architectural component counts,
-frame counts, precision, update counts, and optimiser groups are reported because
-they are verified; a hardware-specific speed benchmark remains a separate
-reproducibility task.  Likewise, hidden tensor widths and minor augmentation details
+The verified logs do include batch-level wall-clock measurements for the completed
+training and validation phases; their matched-epoch comparison is reported in
+\cref{sec:experiments}.  They do not include FLOPs, standardised deployment
+inference latency, or peak inference memory under a controlled batch.  This chapter
+therefore does not fabricate those values.  Architectural component counts, frame
+counts, precision, update counts, and optimiser groups are reported because they are
+verified; a hardware-specific inference benchmark remains a separate reproducibility
+task.  Likewise, hidden tensor widths and minor augmentation details
 not present in the audited summary should be read from the hashed configuration and
 code when preparing an exact rerun, rather than reconstructed from prose.
 

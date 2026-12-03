@@ -9,35 +9,41 @@ evaluation run.
 
 \begin{table}[htbp]
 \centering
-\caption{Exact horizon-resolved endpoint values for Static E8 and Full A E8. Higher
-is better for Top-1, Top-5, and mean recall (MR).}
+\caption{Exact horizon-resolved endpoint values for Static E8 and Full E4 after
+Static E4. Both represent eight cumulative stage passes. Higher is better for Top-1,
+Top-5, and mean recall (MR).}
 \label{tab:appendix-endpoint}
 \begin{tabular}{llrrr}
 \toprule
 System & Horizon & Top-1 & Top-5 & MR \\
 \midrule
 Static E8 & 0.5 s & 8.169935 & 29.575163 & 8.675040 \\
-Full A E8 & 0.5 s & 10.784314 & 30.555555 & 10.958356 \\
+Full E4 & 0.5 s & 9.313726 & 29.901960 & 9.217064 \\
 Static E8 & 1.0 s & 9.803922 & 30.065361 & 10.713710 \\
-Full A E8 & 1.0 s & 10.947713 & 31.372550 & 10.885470 \\
+Full E4 & 1.0 s & 10.620915 & 31.535947 & 10.559072 \\
 Static E8 & 2.0 s & 8.823530 & 28.431374 & 9.808156 \\
-Full A E8 & 2.0 s & 9.803922 & 30.718955 & 9.877399 \\
+Full E4 & 2.0 s & 9.477124 & 30.882353 & 9.508464 \\
 Static E8 & 4.0 s & 7.679739 & 28.594771 & 7.757656 \\
-Full A E8 & 4.0 s & 9.477124 & 30.718955 & 9.528709 \\
+Full E4 & 4.0 s & 10.457516 & 29.738563 & 10.729809 \\
+\midrule
+Static E8 & Overall & 8.619281 & 29.166667 & 9.238641 \\
+Full E4 & Overall & 9.967320 & 30.514706 & 10.003603 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The Full-minus-Static differences are positive in every row and metric column. At
-0.5 seconds the differences are $+2.614379$ Top-1, $+0.980392$ Top-5, and
-$+2.283316$ MR. At 1 second they are $+1.143791$, $+1.307189$, and $+0.171760$.
-At 2 seconds they are $+0.980392$, $+2.287581$, and $+0.069243$. At 4 seconds
-they are $+1.797385$, $+2.124184$, and $+1.771053$. The small positive MR margins
-at 1 and 2 seconds are retained rather than rounded into a stronger claim.
+The overall Full-minus-Static differences are $+1.348039$ Top-1, $+1.348039$
+Top-5, and $+0.764962$ MR. The horizon-resolved differences are positive in ten of
+twelve cells. At 0.5 seconds
+they are $+1.143791$ Top-1, $+0.326797$ Top-5, and $+0.542025$ MR. At 1 second
+they are $+0.816993$, $+1.470587$, and $-0.154638$. At 2 seconds they are
+$+0.653595$, $+2.450979$, and $-0.299692$. At 4 seconds they are $+2.777778$,
+$+1.143792$, and $+2.972153$. The two negative intermediate-horizon MR values are
+retained rather than hidden by the positive aggregate result.
 
 \begin{table}[htbp]
 \centering
-\caption{Same-checkpoint alpha audit on the selected Full A E1 checkpoint. Deltas
+\caption{Same-checkpoint alpha audit on the selected Full E1 checkpoint. Deltas
 are $\alpha=1$ minus $\alpha=0$ in percentage points.}
 \label{tab:appendix-alpha}
 \begin{tabular}{lrrr}
@@ -58,9 +64,9 @@ The audit's aggregate score difference is positive, but its horizon-level differ
 heterogeneous. In particular, Top-1 and MR do not improve at 0.5 or 1 second. The
 largest positive difference occurs at 2 seconds. This is why the main report uses
 the audit to report a narrow aggregate alpha contrast, not to state that the
-inference-time toggle improves every condition. The broader 12-of-12 consistency
-claim belongs only to the separately trained Static E8 versus Full A E8 endpoint
-comparison.
+inference-time toggle improves every condition. The separately trained Static E8
+versus Full E4 endpoint comparison has a different pattern, with ten of twelve cells
+positive.
 
 For completeness, \cref{tab:appendix-static-e12} preserves the later Static E12
 maturity reference used only for sensitivity analysis. It is reported only as a
@@ -69,7 +75,7 @@ non-primary sensitivity reference and does not replace the archived Static E8 ba
 \begin{table}[htbp]
 \centering
 \caption{Non-primary Static E12 maturity reference on the same validation universe.
-The overall row is compared with Full A E8 only in the sensitivity analysis.}
+The overall row is compared with Full E8 only in the sensitivity analysis.}
 \label{tab:appendix-static-e12}
 \begin{tabular}{lrrr}
 \toprule
@@ -85,13 +91,14 @@ Overall & 10.4167 & 28.9624 & 10.7998 \\
 \end{tabular}
 \end{table}
 
-\section{Full A Training Trajectory}
+\section{Full Training Trajectory}
 \label{app:trajectory}
 
 \begin{table}[htbp]
 \centering
-\caption{Validation trajectory of Run A. The fixed endpoint analysis uses E8; the
-separate alpha audit selection rule chose E1.}
+\caption{Validation trajectory of the Full run. The primary pass-aligned analysis
+uses E4, the originally designated extended-training endpoint is E8, and the separate
+alpha audit selection rule chose E1.}
 \label{tab:appendix-training}
 \begin{tabular}{lrrrr}
 \toprule
@@ -112,8 +119,10 @@ Full epoch & Validation loss & Top-1 & Top-5 & MR \\
 Training Top-1 increases from approximately 20.94\% to 29.33\% across these Full
 epochs, while validation Top-1 fluctuates around a plateau. The gap indicates that
 later optimisation continues fitting the training distribution without a corresponding
-monotonic validation gain. It does not invalidate the predefined E8 endpoint, but it
-does motivate future regularisation, repeated seeds, and a separate test evaluation.
+monotonic validation gain. E8 remains useful as the originally designated
+extended-training endpoint, while the primary fairness comparison uses E4 by the
+cumulative-pass rule. The plateau motivates future regularisation, repeated seeds,
+and a separate test evaluation.
 The gate traces provide additional information: the geometric route gate becomes
 more selective while the norm of the semantic residual effect grows. The dynamic
 branch therefore does not remain at its near-Static initialisation even though the
@@ -131,9 +140,12 @@ aggregate validation metrics plateau.
 Artefact & SHA-256 or immutable identifier \\
 \midrule
 Static E8 checkpoint & \texttt{\seqsplit{61ee6156830f08c856bd31f0925407ae994bab392b771bee9f043c6590155e21}} \\
-Full A E8 checkpoint & \texttt{\seqsplit{219cebbb87c0fbd8790aded33c3d3cada0d1186c82c4e75b01025fbde0584f08}} \\
+Full E4 primary checkpoint & \texttt{\seqsplit{a832111b41e27e036c7f5375350fab5869824507ce950a003c2dc427ea74d324}} \\
+Static training JSONL log & \texttt{\seqsplit{6715fb22a1f981f43a425a971ce51bccb8aa49e097ec5eb80526281aed411923}} \\
+Full training JSONL log & \texttt{\seqsplit{55f046aa6208d907100a8231cb45da89bba9b920aad4db92303cb57d1a01c7ea}} \\
+Full E8 extended checkpoint & \texttt{\seqsplit{219cebbb87c0fbd8790aded33c3d3cada0d1186c82c4e75b01025fbde0584f08}} \\
 Alpha-audit checkpoint & \texttt{\seqsplit{9511c54ae61487661c115f5e6e3f32c6fd5d4211b1bb9bc8b69a27670482fb0b}} \\
-Run A configuration & \texttt{\seqsplit{d0b5c3f09bb80080a7da3d0f3cea90a3fd1bda9f0ae54bf17ee831228288c438}} \\
+Full-run configuration & \texttt{\seqsplit{d0b5c3f09bb80080a7da3d0f3cea90a3fd1bda9f0ae54bf17ee831228288c438}} \\
 Future-interval plan & \texttt{\seqsplit{0fdeafdceb0284b09fe6dd8ce4f2346e70d6de15d26133512e8ecbbef28e916c}} \\
 Static E4 transfer source & \texttt{\seqsplit{6eda2d36e684d597091315451fc49abf63de9e38629d56db12056262298c6c63}} \\
 Static E12 maturity reference & \texttt{\seqsplit{563f88070ed918d55ba7d146eda58b1caf23e5e3ab8d82358337a0928d718e82}} \\
@@ -143,7 +155,7 @@ Static E12 maturity reference & \texttt{\seqsplit{563f88070ed918d55ba7d146eda58b
 
 The alpha-audit checkpoint is the same for both evaluations, and both evaluations
 contain the same 612 annotations. Their intended routing coefficients are one and
-zero. The Full A alpha-one result reproduces the validation result associated with the
+zero. The Full alpha-one result reproduces the validation result associated with the
 selected checkpoint. The final archive should contain not only these hashes but also
 the exact configuration, evaluation JSON files, dependency list, command history,
 tracked Git diff, and checksum manifest. A commit identifier alone is insufficient
@@ -182,7 +194,8 @@ and horizon-dependent temporal cues. & Use WholeBody133, ten anatomical groups, 
 8/30/60-frame causal scales. & The model can select body-part and temporal evidence
 without future inputs. \\
 How should claims be evaluated? & Endpoint and inference-toggle questions are
-different. & Report Static E8 versus Full A E8, then a separate Full A E1
+different. & Report Static E8 versus Full E4 under equal cumulative stage-pass count,
+retain Full E8 as extended training, then a separate Full E1
 same-checkpoint alpha audit. & The system claim and alpha-contrast claim remain distinguishable. \\
 \bottomrule
 \end{tabularx}
@@ -206,7 +219,7 @@ explain why the final design differs from the interim proposal.
   interim report.
   \item Compile the LaTeX source from a clean directory and visually inspect every
   report and oral-presentation page.
-  \item Submit the pre-oral draft to the supervisors, retain consolidated comments,
+  \item Submit the report to the supervisors, retain consolidated comments,
   and record the accepted post-presentation revisions.
   \item Run the institutional Moodle Turnitin workflow, inspect the actual report in
   context, and attach it to the final submission. Do not estimate the score in advance.

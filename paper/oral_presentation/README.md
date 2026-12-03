@@ -19,10 +19,15 @@ ten-minute Q&A preparation, pacing checkpoints, and final rehearsal checklist.
 
 ## Evidence boundary
 
-- The headline result compares the frozen Static E8 and Full A E8 endpoints.
-- This is a system-level comparison and is not compute matched: Full A starts
-  from Static E4 and then receives eight Full epochs.
-- The alpha audit is a separate same-checkpoint intervention on A E1.
+- The headline result compares Static E8 with Full E4. Each endpoint contains eight
+  cumulative stage passes: eight Static stages versus four Static and four Full
+  stages.
+- Full E4 is higher on all three aggregate metrics and in 10 of 12 horizon-metric
+  cells. The two exceptions are mean recall at 1 and 2 seconds; Top-1 and Top-5 still
+  improve at both horizons.
+- The comparison remains system-level rather than compute-matched or causal because
+  the recipes and FLOPs differ. Full E8 is a secondary extended endpoint.
+- The alpha audit is a separate same-checkpoint intervention on Full E1.
 
 Before presenting, replace any institutional metadata that has changed and
 rehearse once with the actual display computer and clicker.

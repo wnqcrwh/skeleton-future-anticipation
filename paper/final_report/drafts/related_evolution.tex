@@ -354,19 +354,21 @@ single-variable ablation claim.  The compact decision ledger in
 engineering history as formal experimental evidence.
 
 Formal claims therefore rely on two frozen comparisons specified in the experimental
-protocol.  The fixed endpoint
-comparison asks whether the integrated Full recipe improves on the archived Static
-recipe at their designated reporting endpoints.  It is a frozen system-level
-comparison, not a compute-matched component ablation: Full A starts from Static E4
-and then receives eight Full epochs, whereas the Static endpoint is Static E8.
-Objective, sampling, and optimisation also differ as part of the compared systems.
+protocol.  The primary endpoint comparison asks whether the integrated Full recipe
+improves on the archived Static recipe after the same number of cumulative stage
+passes.  Static E8 is compared with Full E4 after transfer from Static E4, giving
+eight passes in either sequence.  This retrospective alignment is deterministic and
+does not select E4 by its score.  It is a frozen system-level comparison, not a
+single-component ablation or a compute-matched study: objective, sampling,
+architecture, optimisation, and per-pass computation still differ.  The originally
+designated Full E8 endpoint is retained separately as an extended-training result.
 The exact contract, metrics, and checkpoint rules are given in
 \Cref{sec:experiments}, with outcomes reported in \Cref{sec:results}.
 
 The paired alpha audit asks the narrower intervention question.  On the selected
-Full A E1 checkpoint and exactly the same validation samples, it compares predictions
+Full E1 checkpoint and exactly the same validation annotations, it compares predictions
 with the joint dynamic pathway enabled and disabled.  Holding weights and
-samples fixed removes checkpoint-selection and dataset variation, but alpha jointly
+validation annotations fixed removes checkpoint-selection and dataset variation, but alpha jointly
 controls forecast-guided geometry and the motion-semantic residual.  The audit can
 therefore report their combined inference-time score contrast; it cannot assign an effect to
 either gate separately and is not equivalent to retraining a model without the

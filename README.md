@@ -8,7 +8,7 @@ future RGB nor teacher pose is an inference-time input.
 ## Project outputs
 
 - Final-report source and build instructions: [`paper/final_report/`](paper/final_report/)
-- Compiled pre-oral report: [`paper/final_report/main.pdf`](paper/final_report/main.pdf)
+- Compiled final report: [`paper/final_report/main.pdf`](paper/final_report/main.pdf)
 - Forty-minute oral-presentation source and slides: [`paper/oral_presentation/`](paper/oral_presentation/)
 - Public source repository: <https://github.com/wnqcrwh/skeleton-future-anticipation>
 
@@ -29,15 +29,23 @@ all three metrics.
 | Reporting endpoint | Top-1 (%) | Top-5 (%) | Mean recall (%) |
 | --- | ---: | ---: | ---: |
 | Static E8 | 8.6193 | 29.1667 | 9.2386 |
-| Full A E8 | 10.2533 | 30.8415 | 10.3125 |
-| Full A E8 - Static E8 (percentage points) | +1.6340 | +1.6748 | +1.0738 |
+| Full E4 | 9.9673 | 30.5147 | 10.0036 |
+| Full E4 - Static E8 (percentage points) | +1.3480 | +1.3480 | +0.7650 |
 
-Full A E8 is numerically higher for all 12 horizon-by-metric cells (four horizons and three
-metrics). This is a **single-seed, frozen-validation, system-level comparison**, not a
-compute-matched component ablation: Full A starts from Static E4 and the two recipes also differ in
-sampling, optimisation and auxiliary supervision. A separate same-checkpoint audit uses Full A E1
-and changes only the joint inference-time routing coefficient; it must not be conflated with the E8
-endpoint comparison. See the report for the complete horizon table, artifact hashes and limitations.
+Static E8 contains eight Static stages; Full E4 contains four Static stages followed by four Full
+stages. The primary comparison therefore aligns eight cumulative stage passes. Full E4 is
+numerically higher in 10 of 12 horizon-by-metric cells and improves Top-1 and Top-5 at every
+horizon. Mean recall is lower by 0.1546 points at 1 second and 0.2997 points at 2 seconds, which
+shows that the ranking gains are uneven across classes. A class-level cause cannot be assigned
+without a per-class audit and more seeds.
+
+This remains a **single-seed, frozen-validation, system-level comparison**, not a compute-matched
+component ablation: the two recipes differ in sampling, optimisation, X3D scheduling and auxiliary
+supervision, and their FLOPs were not equated. Full E8 is retained only as the original extended
+endpoint; it adds 0.2860 Top-1, 0.3268 Top-5 and 0.3089 mean-recall points over Full E4. A separate
+same-checkpoint audit uses Full E1 and changes only the joint inference-time routing coefficient;
+it must not be conflated with the aligned-stage comparison. See the report for the complete
+horizon table, artifact hashes and limitations.
 
 ## Frozen experiment contract
 
@@ -314,7 +322,7 @@ copying the reported constant.
 
 Rebuild the archived Static source run first. This command is reconstructed from the arguments
 embedded in its immutable checkpoint, not inferred from defaults. `epoch_004.pt` is the transfer
-source for Full A, `epoch_008.pt` is the primary Static reporting endpoint, and the Static job was
+source for Full, `epoch_008.pt` is the primary Static reporting endpoint, and the Static job was
 configured for 12 epochs in total:
 
 ```bash
@@ -348,7 +356,7 @@ python train.py \
   --device cuda
 ```
 
-The command below is the formal Full A recipe template. Set `STATIC_E4_CHECKPOINT` to the verified
+The command below is the formal Full recipe template. Set `STATIC_E4_CHECKPOINT` to the verified
 `epoch_004.pt` from that Static run; the final report records the immutable experiment contract and
 hashes. Paths remain environment-specific and are deliberately not hard-coded in this repository.
 
@@ -396,7 +404,7 @@ python train.py \
 
 `--transfer-static-to-full` is a weights-only initialization, not a resume. It loads only the
 shared modules that actually trained in the static checkpoint; the transition/path modules,
-optimizer, scheduler, epoch counter, best score and RNG state are reset. The formal Full A run uses
+optimizer, scheduler, epoch counter, best score and RNG state are reset. The formal Full run uses
 no routing warm-up or alpha ramp: low gate priors and a zero-initialised semantic residual provide
 the conservative Static anchor instead. The trajectory scale is the frozen constant-last-pose
 SmoothL1 baseline; recompute and record it if the teacher artifact changes.
@@ -413,8 +421,9 @@ epoch. `best.pt` remains the best completed validation epoch. To resume the new 
 `--checkpoint-every-batches 0` only to disable step saves.
 
 Evaluate any frozen checkpoint without starting another training epoch. Set `FULL_CHECKPOINT` to
-the intended immutable checkpoint (E8 for the primary endpoint or E1 for the separately reported
-same-checkpoint audit), and use the same arguments as its training run. The command writes
+the intended immutable checkpoint (E4 for the primary aligned-stage endpoint, E8 for the extended
+endpoint, or E1 for the separately reported same-checkpoint audit), and use the same arguments as
+its training run. The command writes
 `evaluation.json` with per-horizon and aggregate metrics:
 
 ```bash
@@ -431,7 +440,7 @@ python evaluate.py \
   --train-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
   --val-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
   --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
-  --output-dir "$SFA_RUNS_DIR/full_a_frozen_eval" \
+  --output-dir "$SFA_RUNS_DIR/full_frozen_eval" \
   --resume "$FULL_CHECKPOINT" \
   --dinov2-revision "$DINOV2_REVISION" \
   --experiment-variant full \
@@ -458,7 +467,7 @@ python evaluate.py \
   --device cuda
 ```
 
-For the separately reported Full A E1 audit, repeat the same evaluation with
+For the separately reported Full E1 audit, repeat the same evaluation with
 `--evaluation-routing-alpha 0` and a different output directory. This is a paired joint-pathway
 intervention: the coefficient controls both forecast-guided geometry and the motion-semantic
 residual. It is not a retrained, one-variable architecture ablation. Historical static-routing runs
@@ -482,10 +491,11 @@ variant name in an otherwise default command.
 ## Evaluation protocol and follow-up work
 
 Report Top-1, Top-5 and class-mean recall for each horizon and their aggregate. The submitted report
-uses the frozen Static E8 versus Full A E8 endpoint comparison and the separate Full A E1
-same-checkpoint alpha audit described above. RGB-only, skeleton-only, body-only masking, grounding,
-efficiency, tracker-perturbation and multi-seed experiments remain useful follow-up evaluations;
-they are not presented as completed evidence in the current report.
+uses the cumulative-stage-aligned Static E8 versus Full E4 comparison, treats Full E8 as an
+extended-training result, and reports the separate Full E1 same-checkpoint alpha audit described
+above. RGB-only, skeleton-only, body-only masking, grounding, efficiency, tracker-perturbation and
+multi-seed experiments remain useful follow-up evaluations; they are not presented as completed
+evidence in the current report.
 
 ## Verification
 

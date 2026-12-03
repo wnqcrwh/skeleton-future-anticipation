@@ -75,8 +75,8 @@ Slide & Purpose & Planned & Cumulative \\
 11 & Geometry and semantic gates & 2:00 & 20:00 \\
 12 & Training objective & 1:30 & 21:30 \\
 13 & Experimental contract and comparison boundary & 2:00 & 23:30 \\
-14 & Overall fixed-endpoint result & 3:00 & 26:30 \\
-15 & Twelve horizon--metric cells & 2:00 & 28:30 \\
+14 & Overall aligned-stage result & 3:00 & 26:30 \\
+15 & Twelve horizon--metric cells, including two MR exceptions & 2:00 & 28:30 \\
 16 & Same-checkpoint alpha intervention & 2:30 & 31:00 \\
 17 & Training and gate dynamics & 2:00 & 33:00 \\
 18 & Evidence synthesis & 2:00 & 35:00 \\
@@ -85,7 +85,7 @@ Slide & Purpose & Planned & Cumulative \\
 21 & Conclusion & 1:30 & 39:30 \\
 22 & Questions & 0:30 & 40:00 \\
 \midrule
-23--30 & Backup and 10-minute Q\&A & -- & -- \\
+23--29 & Backup and 10-minute Q\&A & -- & -- \\
 \bottomrule
 \end{longtable}
 
@@ -104,11 +104,11 @@ forecast to decide where the video model should look in the already observed fra
 I call the final system Skeleton Future Anticipation, or \SFA.
 
 The main result compares two frozen system endpoints on the same 612-annotation
-validation split. At E8, the Full system is higher than the Static system in overall
-Top-1, Top-5, and mean recall, and in all twelve combinations of four horizons and
-three metrics. I also perform a separate paired inference intervention on one fixed
-checkpoint to test whether the learned dynamic path contributes when weights and
-samples are held constant.
+validation split after eight cumulative stage passes. Full E4 is higher than
+Static E8 in overall Top-1, Top-5, and mean recall, and in ten of the twelve
+combinations of four horizons and three metrics. I also perform a separate paired
+inference intervention on one fixed checkpoint to test whether the learned dynamic
+path contributes when weights and samples are held constant.
 
 \cue{Do not list architecture components yet. Land the sentence: ``forecast motion,
 then route past visual evidence.'' Pause once before moving to the map.}
@@ -120,7 +120,7 @@ the protocol, model, and evidence.}
 
 The presentation has four parts. First, I motivate the problem and explain how the
 interim concept evolved into the final system. Second, I define the frozen dataset,
-causal protocol, and model. Third, I present three evidence layers: the fixed E8
+causal protocol, and model. Third, I present three evidence layers: the aligned-stage
 system comparison, the same-checkpoint alpha intervention, and training diagnostics.
 Finally, I interpret what these results establish, place the contribution in the
 literature, and state the next experiment needed for stronger causal evidence.
@@ -256,7 +256,7 @@ encoder therefore does not run at inference.
 
 The order is the key. The model never sees future pose or RGB as an input. It creates
 the forecast from the causal history and uses that internal forecast to select
-evidence in past frames. Full A initializes 922 compatible tensors from Static E4,
+evidence in past frames. Full initializes 922 compatible tensors from Static E4,
 while the new dynamic pathway begins weak.
 
 \cue{Follow the arrows from left to right, then use one sentence for the DINOv2 and
@@ -340,73 +340,77 @@ remains the final task.
 
 \Slide{13}{Experimental contract and fairness boundary}{2:00}
 
-The headline uses fixed E8 endpoints. Static E8 is an eight-epoch Static run with
-observed-motion routing, square-root balanced sampling, and a first-epoch X3D freeze.
-Full A transfers Static E4 and then trains eight Full epochs with future losses and
-dynamic routes.
+The headline aligns cumulative stage passes. Static E8 is an eight-epoch Static
+run with observed-motion routing, square-root balanced sampling, and a first-epoch
+X3D freeze. Full E4 transfers Static E4 and then trains four Full epochs with future
+losses and dynamic routes. Both therefore contain eight cumulative stage passes.
 
 Both use the same frozen split, vocabulary, prototypes, seed, precision, batch size,
 DINOv2 revision, and X3D-S initialization. Each reported Full epoch contains 292
 training updates and a complete 77-batch validation pass.
 
-The comparison is not compute matched. Full A has four prior Static epochs before
-its eight Full epochs, and several recipe choices also differ. The defensible claim
-is therefore system level: the frozen Full recipe performs better than the frozen
-Static E8 recipe at their declared endpoints. I do not assign the entire gap to one
-module or imply equal total training budget. Static E12 and matched-recipe multi-seed
-variants are the appropriate follow-up.
+This comparison removes the obvious twelve-versus-eight training-history mismatch.
+The reporting rule was adopted retrospectively for that purpose; Full E4 was not
+selected by validation score.
+It still does not match FLOPs or isolate one variable because the stage recipes,
+sampling, X3D schedule, auxiliary losses, and initialization differ. The defensible
+claim is therefore system level: at equal cumulative stage count, the frozen Full
+recipe performs better overall than the frozen Static E8 recipe. I do not assign the
+entire gap to one module or imply equal compute. Matched-recipe multi-seed variants
+remain the appropriate follow-up.
 
-\cue{State the compute mismatch plainly before showing the positive result. This
-builds trust and pre-empts the main fairness question.}
+\cue{State the cumulative-pass match and remaining FLOP mismatch plainly before
+showing the positive result. This pre-empts the main fairness question.}
 
-\Slide{14}{Overall fixed-endpoint result}{3:00}
+\Slide{14}{Overall aligned-stage result}{3:00}
 
 Static E8 reaches 8.6193 percent Top-1, 29.1667 percent Top-5, and 9.2386 percent mean
-recall. Full A E8 reaches 10.2533, 30.8415, and 10.3125 percent. The observed
-differences are therefore $+1.6340\pp$ Top-1, $+1.6748\pp$ Top-5, and
-$+1.0738\pp$ mean recall.
+recall. Full E4 reaches 9.9673, 30.5147, and 10.0036 percent. The observed
+differences are therefore $+1.3480\pp$ Top-1, $+1.3480\pp$ Top-5, and
+$+0.7650\pp$ mean recall.
 
 Mean recall matters because it gives equal weight to each of the 67 classes rather
-than being dominated by frequent actions. Its positive change shows that the overall
-result is not only an increase in the number of correct predictions on common
-classes.
+than being dominated by frequent actions. Its positive aggregate change shows that
+the overall result is not only an increase in the number of correct predictions on
+common classes.
 
-The right-hand heat map gives the stronger descriptive observation: every cell is
-positive. Before interpreting that, note that I do not compare the scalar losses as
-if they were the same metric. Static and Full optimize different composite
+Before interpreting the horizon table, note that I do not compare the scalar losses
+as if they were the same metric. Static and Full optimize different composite
 objectives, so their loss values are retained for provenance rather than ordered as
 a fair performance comparison.
 
-\cue{Pause after each overall delta. Let the audience read the bars, then direct
-attention to the heat map.}
+\cue{Pause after each overall delta. Repeat that both endpoints contain eight
+cumulative stage passes.}
 
-\Slide{15}{Horizon-resolved endpoint result}{2:00}
+\Slide{15}{Horizon-resolved aligned-stage result}{2:00}
 
-The endpoint advantage is positive in all twelve horizon--metric cells. At 0.5
-seconds, Full gains 2.61 points Top-1 and 2.28 points mean recall. At one second, all
-three changes remain positive, although the MR margin is only 0.17 points. At two
-seconds, the largest change is 2.29 points in Top-5, while MR changes by 0.07 points.
-At four seconds, the gains are 1.80 Top-1, 2.12 Top-5, and 1.77 MR points.
+The aligned comparison is positive in ten of twelve horizon--metric cells. At 0.5
+seconds, Full gains 1.1438 points Top-1, 0.3268 Top-5, and 0.5420 mean recall. At one
+second, Top-1 and Top-5 rise by 0.8170 and 1.4706 points while mean recall falls by
+0.1546 points. At two seconds, Top-1 and Top-5 rise by 0.6536 and 2.4510 points while
+mean recall falls by 0.2997 points. At four seconds, all three gains are large:
+2.7778 Top-1, 1.1438 Top-5, and 2.9722 mean recall.
 
-This pattern supports directional consistency across both near and distant horizons.
-It does not support a claim of equal improvement everywhere. In particular, the
-small one- and two-second MR margins should be treated as weak descriptive effects
-until repeated across seeds.
+Top-1 and Top-5 improve at every horizon, but mean recall does not. The two small MR
+declines show that ranking gains are uneven across classes. A plausible explanation
+is that a subset of higher-support or easier classes drives more of the Top-1 and
+Top-5 gain, but the present aggregate table cannot establish that. A per-class error
+audit and repeated seeds are required before making a class-level attribution.
 
-\cue{Use the bold values as anchors. Say ``twelve of twelve positive'' once, then
-acknowledge the small MR cells.}
+\cue{Say ``ten of twelve positive'' once. Name both negative MR cells directly and
+separate the observed pattern from the untested class-support explanation.}
 
 \Slide{16}{Same-checkpoint alpha intervention}{2:30}
 
-The alpha audit is separate from the E8 endpoint comparison. A rule specified before
-consulting alpha-zero ranked Run A checkpoints using only their normal alpha-one
+The alpha audit is separate from the Static E8 versus Full E4 comparison. A rule specified before
+consulting alpha-zero ranked Full checkpoints using only their normal alpha-one
 validation result. Top-1
 was primary, followed by Top-5, mean recall, and lower loss. E1 and E8 tied on Top-1,
 and E1 won the specified tie-breaks. Alpha-zero performance did not influence this
 choice.
 
-The evaluator then loaded the exact same A E1 checkpoint twice and used the same 612
-samples. The observed alpha-one minus alpha-zero differences are 0.3268 points Top-1,
+The evaluator then loaded the exact same Full E1 checkpoint twice and used the same
+612 validation annotations. The observed alpha-one minus alpha-zero differences are 0.3268 points Top-1,
 0.6127 Top-5, and 0.4414 mean recall overall. The contrast is strongest at two seconds and positive on all three
 metrics at four seconds. It is slightly negative at one second and mixed at 0.5
 seconds.
@@ -418,12 +422,13 @@ because alpha controls both.
 
 \cue{Emphasize checkpoint and sample identity before giving deltas.}
 
-\Slide{17}{Training and gate dynamics}{2:00}
+\Slide{17}{Extended training and gate dynamics}{2:00}
 
-Run A remains numerically stable through E8. Training Top-1 rises from 20.94 to 29.33
-percent. Validation Top-1 begins at 10.25, falls at E3, and returns to 10.25 at E8.
-This widening train--validation gap shows that the model continues fitting the
-training set after validation performance has largely plateaued.
+The original planned Full run remains numerically stable through E8. Relative to the
+budget-aligned Full E4 endpoint, Full E8 adds 0.2860 points Top-1, 0.3268 Top-5, and
+0.3089 mean recall. Training Top-1 continues to 29.33 percent while the validation
+change remains modest. This makes E8 useful as a secondary extended-training result,
+not as the primary fairness comparison.
 
 The dynamic statistics also move away from initialization. The mean route gate falls
 from 0.0352 to 0.0128, while the mean norm of the gated semantic effect rises from
@@ -440,10 +445,10 @@ back to the paired intervention.}
 \Slide{18}{Evidence synthesis}{2:00}
 
 The project-level answer rests on three observations that remain analytically
-separate. First, the fixed endpoint comparison shows that Full A E8 is higher than
-Static E8 overall and in all twelve horizon cells. Second, the paired intervention
-shows that disabling the dynamic path on A E1 lowers all three overall metrics while
-holding checkpoint and samples constant. Third, the training diagnostics show that
+separate. First, the aligned-stage comparison shows that Full E4 is higher than
+Static E8 overall and in ten of twelve horizon cells. Second, the paired intervention
+shows that disabling the dynamic path on Full E1 lowers all three overall metrics while
+holding checkpoint and validation annotations constant. Third, the training diagnostics show that
 the new path learns non-constant, finite behavior.
 
 Together, these observations provide a qualified positive answer: within the frozen
@@ -477,14 +482,14 @@ references remain in the report and backup slide.}
 
 Four boundaries matter. The study uses one seed, so it has no empirical variance or
 confidence interval. The validation split was repeatedly inspected during
-development. Static and Full differ in training recipe and total stage passes, so the
-endpoint comparison is not a component ablation or compute-matched study. Finally,
-future pose comes from a pseudo-teacher and may carry systematic errors under
-occlusion or unusual views.
+development. Static and Full have the same cumulative stage count in the primary
+comparison, but their recipes and FLOPs differ, so this is not a component ablation
+or compute-matched study. Finally, future pose comes from a pseudo-teacher and may
+carry systematic errors under occlusion or unusual views.
 
 The most informative next study is therefore not another architecture module. It is
 a three- to five-seed reproduction with matched sampling, optimizer, X3D schedule,
-and total training budget, including a Static E12 comparison. Geometry-only,
+and measured FLOP budget. Geometry-only,
 semantic-only, and neither variants should be trained rather than disabled only at
 inference, and the final evaluation should occur once on a sequestered test split.
 
@@ -493,26 +498,28 @@ an apology.}
 
 \Slide{21}{Conclusion}{1:30}
 
-The final result has three numbers worth remembering. Full is positive in twelve of
-twelve horizon--metric cells at the fixed E8 endpoint. Overall Top-1 rises by 1.63
-percentage points versus Static E8. In the separate paired A E1 audit, enabling the
-dynamic route adds 0.44 points in overall mean recall.
+The final result has three numbers worth remembering. Full is positive in ten of
+twelve horizon--metric cells after eight cumulative stage passes. Overall Top-1
+rises by 1.35 percentage points versus Static E8. In the separate paired Full E1
+audit, enabling the dynamic route adds 0.44 points in overall mean recall.
 
 These results support the central design idea: a future-motion forecast can serve as
-a useful internal routing signal. The fixed Full endpoint is stronger than the fixed
-Static E8 endpoint across every reported horizon and metric in this frozen project
-setting. The result is evidence led and system level. It does not claim equal compute,
-universal superiority, or a multi-seed population effect.
+a useful internal routing signal. At aligned cumulative stage count, Full is stronger
+overall and improves Top-1 and Top-5 at every horizon. Mean recall is slightly lower
+at one and two seconds, so the result is not uniform across every class-sensitive
+horizon metric. It does not claim equal FLOPs, universal superiority, or a multi-seed
+population effect.
 
 The project also demonstrates a methodological contribution beyond the score: a
 causal protocol, direct future supervision, conservative transfer, and artefact-bound
 evaluation make a complex multimodal experiment easier to audit and defend.
 
-\cue{Finish on the 12-of-12 result, then state the boundary in one sentence.}
+\cue{Finish on the aligned-stage overall result, then state the two MR exceptions and
+the boundary in one sentence.}
 
 \Slide{22}{Questions}{0:30}
 
-Thank you. I am happy to take questions about the fixed E8 evidence, the causal
+Thank you. I am happy to take questions about the aligned-stage evidence, the causal
 multi-horizon protocol, the future-motion supervision, or the routing intervention.
 
 \cue{Stop speaking after the invitation. Open backup slide 23 while the first
@@ -524,17 +531,34 @@ question is asked.}
 
 \subsection*{Question 1: Is Full versus Static a fair comparison?}
 
-\textbf{Short answer.} It is a valid frozen system-level comparison, but it is not a
-compute-matched component ablation. Static E8 has eight Static epochs. Full A starts
-from Static E4 and then runs eight Full epochs, so it has twelve total stage passes,
-and sampling and X3D schedules also differ. I therefore claim that the integrated
-Full recipe outperforms the frozen Static E8 recipe in this experiment. I do not
-attribute the whole gain to one module or imply equal training budget. The follow-up
-should include Static E12 and matched multi-seed variants.
+\textbf{Short answer.} Static E8 and Full E4 each contain eight cumulative stage
+passes, so the primary comparison removes the earlier twelve-versus-eight mismatch.
+This reporting rule was adopted retrospectively, and E4 was not selected by validation
+score.
+It is still not a compute-matched component ablation because the stages differ in
+sampling, auxiliary objectives, and X3D schedules, and their FLOPs were not equated.
+I therefore claim that the integrated Full recipe performs better overall at aligned
+cumulative stage count. I do not attribute the whole gain to one module. The
+follow-up should match measured compute and repeat both recipes across seeds.
 
 \textbf{Backup.} Slide 13 gives the contract; slide 20 gives the matched follow-up.
 
-\subsection*{Question 2: Why is the alpha audit on E1 rather than E8?}
+\subsection*{Question 2: Why does mean recall fall at 1 and 2 seconds?}
+
+\textbf{Short answer.} Top-1 and Top-5 improve at both horizons, while mean recall
+falls by only 0.1546 and 0.2997 points. At one second Full adds five Top-1-correct
+predictions and nine Top-5 hits; at two seconds it adds four and fifteen. The gain is
+therefore uneven across classes rather than absent. The 67 validation classes contain
+only two to fourteen examples each, with a median of ten, so one changed prediction
+in a ten-example class moves mean recall by about 0.1493 points. Static also uses
+square-root-balanced sampling while Full uses natural sampling, which may contribute
+to stronger example-weighted accuracy but weaker recall for a few low-support
+classes. The archived evaluation does not retain class-level confusion arrays, so
+that explanation remains a hypothesis pending a matched-sampling, multi-seed audit.
+
+\textbf{Backup.} Slide 15 and backup slide 23 contain the exact horizon values.
+
+\subsection*{Question 3: Why is the alpha audit on E1 rather than E8?}
 
 \textbf{Short answer.} The selection rule was fixed before alpha-zero evaluation and
 used only alpha-one metrics: Top-1, then Top-5, mean recall, and lower loss. E1 and E8
@@ -544,14 +568,14 @@ outcome, although it still uses the development validation split.
 
 \textbf{Backup.} Slide 24 contains the exact overall and horizon values.
 
-\subsection*{Question 3: Does the alpha intervention isolate geometric routing?}
+\subsection*{Question 4: Does the alpha intervention isolate geometric routing?}
 
 \textbf{Short answer.} No. Alpha jointly controls the geometric route and the
 motion-conditioned semantic residual. The intervention records a positive aggregate
 score contrast for their joint toggle on one checkpoint. Separate geometry-only and
 semantic-only models must be trained to attribute the effect.
 
-\subsection*{Question 4: Could future pose leak target information?}
+\subsection*{Question 5: Could future pose leak target information?}
 
 \textbf{Short answer.} Future pose is a training-only pseudo-target. The forward
 input at inference contains past exocentric RGB, past 2D pose, and the horizon. The
@@ -561,7 +585,7 @@ split leakage.
 
 \textbf{Backup.} Slide 7 visualizes the causal interval.
 
-\subsection*{Question 5: How reliable is RTMW as a pseudo-teacher?}
+\subsection*{Question 6: How reliable is RTMW as a pseudo-teacher?}
 
 \textbf{Short answer.} Exact-frame and identity provenance checks, confidence masks,
 geometry masks, and action-end censoring reduce obvious failures. They cannot remove
@@ -569,14 +593,14 @@ systematic pose-estimation bias under occlusion or difficult viewpoints. I there
 report teacher coverage as availability, not pose accuracy, and list teacher quality
 as a validity threat.
 
-\subsection*{Question 6: Why use mean recall as well as Top-1 and Top-5?}
+\subsection*{Question 7: Why use mean recall as well as Top-1 and Top-5?}
 
 \textbf{Short answer.} The 67-class distribution is imbalanced. Mean recall computes
 recall per class and then averages classes, so common actions do not dominate. The
-positive overall MR delta supports a benefit beyond frequent classes, but the small
-one- and two-second MR margins show that the class-balanced gain is uneven.
+positive overall MR delta supports a benefit beyond frequent classes, but the
+negative one- and two-second MR deltas show that the class-balanced gain is uneven.
 
-\subsection*{Question 7: Why not report a significance test?}
+\subsection*{Question 8: Why not report a significance test?}
 
 \textbf{Short answer.} One training seed provides no distribution over model
 initialization or training order. A significance test over correlated horizon views
@@ -584,7 +608,7 @@ would not solve that missing replication. The honest evidence is the exact froze
 comparison and paired intervention. Three to five matched seeds and a sequestered
 test split are needed for confidence intervals and stronger inference.
 
-\subsection*{Question 8: Is 10.25 percent Top-1 practically useful?}
+\subsection*{Question 9: Is 9.97 percent Top-1 practically useful?}
 
 \textbf{Short answer.} It is clearly above a uniform 67-class expectation of about
 1.49 percent, and the relative improvement over Static is meaningful for a difficult
@@ -592,7 +616,7 @@ custom anticipation task. It is not sufficient for safety-critical deployment. T
 project contribution is a validated modeling direction, not a claim that the task is
 solved.
 
-\subsection*{Question 9: Why do the route gate and semantic effect move in opposite directions?}
+\subsection*{Question 10: Why do the route gate and semantic effect move in opposite directions?}
 
 \textbf{Short answer.} A smaller mean route gate can indicate more selective use of
 the geometry path, while a larger effect norm indicates that the semantic residual
@@ -608,12 +632,12 @@ measures utility. The paired alpha intervention is the relevant behavioral test.
   minute; do not begin with literature history.
   \item \textbf{Knowledge:} explain why each component exists and connect it to a
   failure mode, not just its implementation name.
-  \item \textbf{Evidence:} distinguish the E8 system comparison, E1 alpha audit, and
+  \item \textbf{Evidence:} distinguish the aligned Static E8--Full E4 comparison, E1 alpha audit, and
   training diagnostics every time they are mentioned.
   \item \textbf{Numbers:} use percentage points for differences. Say ``higher mean
   recall is better.'' Do not compare composite losses across Static and Full.
-  \item \textbf{Fairness:} volunteer the total-stage-pass mismatch on slide 13. This
-  prevents an examiner from having to uncover it.
+  \item \textbf{Fairness:} volunteer that cumulative stage count is matched but
+  FLOPs and recipes are not. This prevents an examiner from having to uncover it.
   \item \textbf{Visual delivery:} face the audience after pointing; do not read the
   charts. Use the cursor only to identify a bar, cell, or pathway.
   \item \textbf{Pacing:} protect slides 14--16. If time is short, compress equations

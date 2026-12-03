@@ -2,7 +2,8 @@
 
 The numeric constants below are copied from the verified JSONL/evaluation JSON
 artifacts listed in the final report's reproducibility appendix.  Percentages are
-computed only for display; no smoothing or post-hoc filtering is applied.
+computed only for display; no smoothing or value filtering is applied.  The
+retrospective checkpoint reporting rule is documented explicitly in the report.
 """
 
 from __future__ import annotations
@@ -52,7 +53,10 @@ def save(fig: plt.Figure, stem: str) -> None:
 def main_results() -> None:
     metrics = ["Top-1", "Top-5", "MR"]
     static = np.array([8.619281, 29.166667, 9.238641])
-    full = np.array([10.253268, 30.841503, 10.312483])
+    # Full E4 follows the four-epoch Static anchor.  Static E8 and Full E4
+    # therefore both represent eight cumulative stage passes.  This aligns
+    # stage count, but not FLOPs or the complete optimisation recipe.
+    full = np.array([9.967320, 30.514706, 10.003603])
 
     horizons = ["0.5 s", "1 s", "2 s", "4 s"]
     static_h = np.array(
@@ -65,10 +69,10 @@ def main_results() -> None:
     )
     full_h = np.array(
         [
-            [10.784314, 30.555555, 10.958356],
-            [10.947713, 31.372550, 10.885470],
-            [9.803922, 30.718955, 9.877399],
-            [9.477124, 30.718955, 9.528709],
+            [9.313726, 29.901960, 9.217064],
+            [10.620915, 31.535947, 10.559072],
+            [9.477124, 30.882353, 9.508464],
+            [10.457516, 29.738563, 10.729809],
         ]
     )
     delta_h = full_h - static_h
@@ -79,10 +83,10 @@ def main_results() -> None:
     x = np.arange(len(metrics))
     width = 0.34
     bars0 = ax0.bar(x - width / 2, static, width, label="Static E8", color=BLUE)
-    bars1 = ax0.bar(x + width / 2, full, width, label="Full A E8", color=ORANGE)
+    bars1 = ax0.bar(x + width / 2, full, width, label="Full E4", color=ORANGE)
     ax0.set_xticks(x, metrics)
     ax0.set_ylabel("Validation score (%)")
-    ax0.set_title("(a) Fixed E8 endpoint")
+    ax0.set_title("(a) Cumulative-eight-stage comparison")
     ax0.grid(axis="y", color=GRID, linewidth=0.7)
     ax0.legend(frameon=False, loc="upper left")
     ax0.set_ylim(0, 35)
@@ -97,7 +101,8 @@ def main_results() -> None:
                 fontsize=7,
             )
 
-    image = ax1.imshow(delta_h, cmap="YlGn", vmin=0, vmax=max(2.7, delta_h.max()))
+    limit = max(abs(delta_h.min()), abs(delta_h.max()))
+    image = ax1.imshow(delta_h, cmap="RdYlGn", vmin=-limit, vmax=limit)
     ax1.set_xticks(np.arange(len(metrics)), metrics)
     ax1.set_yticks(np.arange(len(horizons)), horizons)
     ax1.set_title("(b) Full minus Static (percentage points)")
@@ -106,10 +111,10 @@ def main_results() -> None:
             ax1.text(
                 col,
                 row,
-                f"+{delta_h[row, col]:.2f}",
+                f"{delta_h[row, col]:+.2f}",
                 ha="center",
                 va="center",
-                color="white" if image.norm(delta_h[row, col]) >= 0.55 else "#143D25",
+                color=("white" if abs(delta_h[row, col]) >= 0.55 * limit else "#222222"),
                 fontweight="bold",
                 fontsize=8,
             )
@@ -118,7 +123,10 @@ def main_results() -> None:
         spine.set_color("white")
     cbar = fig.colorbar(image, ax=ax1, fraction=0.046, pad=0.04)
     cbar.ax.tick_params(labelsize=7)
-    fig.suptitle("SFA validation results on the frozen 612-annotation split", y=1.02)
+    fig.suptitle(
+        "SFA validation results with cumulative training-stage alignment",
+        y=1.02,
+    )
     fig.tight_layout()
     save(fig, "main_results")
 
@@ -240,7 +248,7 @@ def alpha_audit() -> None:
     ax.axhline(0, color="#333333", linewidth=0.8)
     ax.set_xticks(x, labels)
     ax.set_ylabel(r"$\alpha=1$ minus $\alpha=0$ (pp)")
-    ax.set_title("Paired inference-time routing audit on the same A E1 checkpoint")
+    ax.set_title("Paired inference-time routing audit on the same Full E1 checkpoint")
     ax.grid(axis="y", color=GRID, linewidth=0.7)
     ax.legend(frameon=False, ncol=3, loc="upper left")
     ax.set_ylim(-0.7, 2.15)

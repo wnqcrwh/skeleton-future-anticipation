@@ -11,10 +11,14 @@ The maintained paper is the LaTeX report in
 
 The current evidence contract is:
 
-- the primary endpoint comparison is Static E8 versus Full A E8;
-- the same-checkpoint alpha audit is a separate Full A E1 inference-time intervention;
+- the primary comparison aligns eight cumulative stage passes: Static E8 versus
+  Full E4;
+- Full E8 is retained only as the original extended-training endpoint;
+- the same-checkpoint alpha audit is a separate Full E1 inference-time intervention;
 - higher is better for Top-1, Top-5 and mean recall;
-- all claims are limited to a single-seed, frozen-validation, system-level comparison.
+- all claims are limited to a single-seed, frozen-validation, system-level comparison;
+- the aligned comparison is positive in 10 of 12 horizon-metric cells, with small
+  mean-recall declines at 1 and 2 seconds.
 
 Refer to the LaTeX source for exact results, horizon tables, hashes, limitations, citations and the
 AI-use disclosure. This redirect prevents the obsolete working text from being mistaken for the
