@@ -17,11 +17,11 @@ Q&A slides. The main-slide timing totals exactly 40:00; backup slides are not
 included in that total. `speaker_notes.pdf` contains the delivery script,
 ten-minute Q&A preparation, pacing checkpoints, and final rehearsal checklist.
 
-## Evidence boundary
+## Evaluation scope
 
 - The headline result compares Static E8 with Full E4. Each endpoint contains eight
-  cumulative stage passes: eight Static stages versus four Static and four Full
-  stages.
+  cumulative training epochs: eight Static epochs versus four Static and four Full
+  epochs.
 - Full E4 is higher on all three aggregate metrics and in 10 of 12 horizon-metric
   cells. The two exceptions are mean recall at 1 and 2 seconds; Top-1 and Top-5 still
   improve at both horizons.

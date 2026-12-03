@@ -1,377 +1,282 @@
-% This file is intended to replace the current related-work and evolution
-% placeholders in main.tex via \input.  New bibliography keys intentionally
-% left for references.bib: ssnet2020, actclr2023, skateformer2024, rtmw2024,
-% and wen2026.
+% Bibliography keys introduced here: ssnet2020, actclr2023, skateformer2024,
+% rtmw2024, and wen2026.
 
-\section{Background and Related Work}
+\section{Related Work}
 \label{sec:related}
 
 \subsection{From Recognition to Causal Action Anticipation}
 
-Action recognition assigns a label after the discriminative motion or interaction
-has become visible.  Action anticipation instead requires a prediction from an
-observation that ends before the target begins.  This distinction is not merely a
-change of timestamp.  When the visible evidence is incomplete, a model must reason
-about several plausible continuations, and the evidence that is useful at a short
-lead time may differ from that needed several seconds earlier.  Anticipative Video
-Transformer (AVT), for example, uses causal transformer prediction over video
-features rather than treating anticipation as ordinary clip classification
-\cite{girdhar2021avt}.  Memory-and-Anticipation Transformer (MAT) explicitly
-maintains historical context for online action understanding
-\cite{wang2023mat}, while intention-conditioned long-term anticipation makes the
-latent goal a conditioning variable for more distant predictions
-\cite{mascaro2023intention}.  Together, these works establish that causal temporal
-context and a representation of the future query are central to anticipation.
+Action recognition labels an event after discriminative motion or interaction has
+become visible; anticipation predicts from observations that end before the target
+begins. Incomplete evidence permits several continuations, and useful cues vary
+with lead time. Anticipative Video Transformer (AVT) therefore applies causal
+prediction to video features rather than treating anticipation as clip
+classification \cite{girdhar2021avt}. Memory-and-Anticipation Transformer (MAT)
+maintains historical context for online understanding \cite{wang2023mat}, while
+intention-conditioned anticipation uses the latent goal for longer-term prediction
+\cite{mascaro2023intention}. These works establish causal context and an explicit
+future query as central concerns.
 
-Most video anticipation systems nevertheless construct one global representation
-of the observed scene or clip.  That representation is powerful when the upcoming
-action is strongly correlated with the environment, but it can under-represent a
-small hand movement, a change in stance, or the local object that separates two
-otherwise similar futures.  This is especially relevant in third-person skilled
-activity.  A reach towards the same work surface may precede taking, placing,
-adjusting, or operating an object; conversely, similar actions can occur at
-different image locations.  The project therefore treats pose and appearance as
-complementary evidence.  Pose supplies a structured hypothesis about where and how
-the interaction is developing, whereas RGB supplies object and scene identity.
-The aim is not to replace video anticipation with motion forecasting, but to use a
-motion forecast to decide which already-observed visual evidence deserves greater
-attention.
-
-The prediction horizon is important in this formulation.  A fixed representation
-can learn an average transition pattern, yet a cue useful at $0.5$ seconds can be
-irrelevant or misleading at $4$ seconds.  \SFA therefore formulates the future
-interval as an explicit continuous query.  This choice is related to, but distinct
-from, conditioning on an action label, an intention class, or the fraction of an
-ongoing action already observed.  The distinction becomes important when comparing
-the project with skeleton-based online prediction.
+Most systems still compress an observed clip into one global representation. This
+can obscure the small hand, stance, or local-object change that distinguishes
+future actions in third-person skilled activity. A reach towards the same work
+surface may precede taking, placing, adjusting, or operating an object, while the
+same action may occur at different locations. \SFA therefore treats pose and RGB
+as complementary: pose proposes where and how an interaction is developing, while
+appearance supplies object and scene identity. Its purpose is not to replace action
+anticipation with motion forecasting, but to use predicted motion to select
+relevant evidence from already-observed frames. Because cues useful at $0.5$
+seconds may be misleading at $4$ seconds, the requested future interval is a
+continuous query rather than a fixed representation or action-progress estimate.
+This differs from conditioning on an action label, intention class, or the observed
+fraction of an ongoing action: the query denotes when an unseen target will begin.
 
 \subsection{Skeleton Representation, Temporal Scale, and Body-Part Evidence}
 
-Skeleton-based action recognition has developed a rich set of mechanisms for
-representing human structure.  ST-GCN introduced graph convolution over spatial
-joints and temporal edges \cite{yan2018stgcn}; CTR-GCN refined topology in a
-channel-dependent manner \cite{chen2021ctrgcn}; and InfoGCN learned informative
-latent structure rather than relying only on a fixed adjacency matrix
-\cite{chi2022infogcn}.  PoseC3D showed that pose can also be represented as heatmap
-volumes and processed with conventional 3D convolution
-\cite{duan2022poseconv3d}.  SkeleTR addressed skeleton recognition in less
-controlled video by aggregating multiple tracked people \cite{duan2023skeletr},
-while MotionBERT demonstrated the value of large-scale pre-training for general
-human-motion representations \cite{zhu2023motionbert}.  These studies justify using
-pose as a compact motion modality, but they primarily classify an observed action;
-they do not by themselves establish how pose should guide a future visual query.
+Skeleton recognition provides established representations of human structure.
+ST-GCN convolves over spatial joints and temporal edges \cite{yan2018stgcn}; CTR-GCN
+learns channel-dependent topology \cite{chen2021ctrgcn}; and InfoGCN learns
+informative latent structure \cite{chi2022infogcn}. PoseC3D processes pose heatmaps
+with 3D convolution \cite{duan2022poseconv3d}, SkeleTR aggregates multiple tracked
+people in uncontrolled video \cite{duan2023skeletr}, and MotionBERT uses large-scale
+pre-training \cite{zhu2023motionbert}. These methods support pose as a compact
+motion modality, but mainly classify observed actions rather than use pose to guide
+a future visual query.
 
-Three lines of skeleton research place particularly strong limits on the novelty
-that can be claimed here.  First, the Scale Selection Network (SSNet) predicts the
-class of an ongoing action from an untrimmed skeleton stream and chooses a temporal
-receptive field according to its estimate of how long that action has already been
-performed \cite{ssnet2020}.  It demonstrates that a single fixed observation scale
-is not always adequate.  \SFA also maintains short, medium, and long histories, but
-its conditioning variable is the requested future interval rather than action
-progress.  SSNet asks which past span best recognises the present action; \SFA asks
-which causal body-part--time evidence is relevant to an action that has not yet
-started.  The project therefore does not claim the first dynamic temporal-scale
-mechanism.
+Three related strands define the methodological boundary. First, Scale Selection
+Network (SSNet) selects a temporal receptive field from the estimated progress of
+an ongoing skeleton action \cite{ssnet2020}. \SFA also used short, medium, and long
+histories, but queried them by the requested future interval: SSNet selected past
+evidence for present recognition, whereas \SFA selected causal part--time evidence
+for an action not yet begun. Dynamic temporal scale was therefore not introduced by
+this study.
 
-Second, ActCLR identifies an \emph{actionlet}: a discriminative subset of the
-skeleton sequence found without actionlet annotations, then applies
-motion-adaptive transformations and semantic-aware pooling for self-supervised
-action representation learning \cite{actclr2023}.  Its results provide strong prior
-evidence that motion information is concentrated in particular joints and time
-regions.  However, the final \SFA implementation does not use ActCLR pre-training,
-its static anchor, MATS augmentation, or SAFP pooling.  It uses fixed anatomical
-groups as explicit anatomical units and learns horizon-conditioned weights under future
-action and pseudo-motion supervision.  ActCLR is therefore a motivation and a
-relevant future baseline, not an implemented component.
+Second, ActCLR discovers discriminative joint--time \emph{actionlets} without
+actionlet labels and uses motion-adaptive transformations and semantic-aware
+pooling for self-supervised learning \cite{actclr2023}. It supports the premise that
+motion evidence is localised, but \SFA used neither ActCLR pre-training nor its
+augmentation, static anchor, or pooling. Instead, fixed anatomical groups received
+horizon-conditioned weights under future-action and pseudo-motion supervision.
+ActCLR was motivation and a potential baseline, not an implemented component.
 
-Third, SkateFormer partitions joints and frames by combinations of local and distant
-skeletal relations and local and distant temporal relations, then applies attention
-within those structured partitions \cite{skateformer2024}.  It shows that
-skeletal--temporal organisation can be both more efficient and more effective than
-unstructured attention over every joint in every frame.  \SFA shares the general
-principle that anatomy and temporal organisation should be explicit.  Its actual
-encoder is different: confidence-weighted joints are aggregated into ten anatomical
-parts, parent--child messages are exchanged, three causal histories are tokenised,
-and a standard Transformer is queried by the anticipation horizon.  It contains no
-Skate-MSA block, distant-joint partition, or SkateFormer checkpoint.  The defensible
-distinction is thus the causal, horizon-conditioned use of part--time evidence for
-future semantics, not the first joint--time Transformer.
+Third, SkateFormer partitions joints and frames by local and distant skeletal and
+temporal relations, then attends within those partitions \cite{skateformer2024}.
+\SFA shared the principle of explicit skeletal--temporal organisation but used a
+different encoder: confidence-weighted joints formed ten anatomical parts,
+parent--child messages were exchanged, three causal histories were tokenised, and
+a standard Transformer was queried by horizon. It contained no Skate-MSA block,
+distant-joint partition, or SkateFormer checkpoint. Its distinction was the causal,
+horizon-conditioned use of part--time evidence for future semantics, not the first
+joint--time Transformer.
 
-Wen, Zhang, and Chew provide the closest task-level warning.  They compare
-recognition-then-prediction pipelines with a motion-forecasting-then-recognition
-pipeline for long-term skeleton-based action anticipation and report that the
-top-down semantic alternatives are generally more accurate and robust
-\cite{wen2026}.  Their work means that mapping skeleton observations to future
-semantic actions is itself established, and it also exposes the error accumulation
-that can occur when a predicted motion sequence is the sole input to a later
-recogniser.  \SFA responds by retaining a direct multimodal semantic path.  Its
-future motion is an internal, gated routing representation rather than a mandatory
-intermediate output through which every classification decision must pass.  In the
-final system, classification gradients are also prevented from redefining the
-forecast heads through an unconstrained shortcut.  This design is consistent
-with the caution expressed by Wen et al., but no direct Wen-style
-recognition-to-ML baseline was implemented, so superiority over that family is not
-claimed.
+Wen, Zhang, and Chew provide the closest task-level comparison. For long-term
+skeleton anticipation, they found top-down recognition-then-prediction approaches
+generally more accurate and robust than forecasting motion before recognition
+\cite{wen2026}. Skeleton-to-future semantics was thus already established, as was
+the risk of error accumulation when predicted motion is the recogniser's sole
+input. \SFA retained a direct multimodal semantic path and used future motion as a
+gated internal route; classification gradients were prevented from redefining its
+forecast heads. No Wen-style top-down baseline was implemented, so the experiments
+did not establish superiority over that family.
 
 \subsection{Future Motion and Interaction-Centred Visual Evidence}
 
-The connection between motion and future interaction has been explored most directly
-in egocentric video.  Joint hand-motion and interaction-hotspot prediction links a
-forecast hand trajectory to a likely contact region \cite{liu2022oct}.  USST models
-uncertainty in future 3D hand trajectories \cite{bao2023usst}, and prediction of an
-action target in 3D frames anticipation as spatial target localisation
-\cite{li2022actiontarget}.  EgoPCA similarly centres hand--object relationships in
-the representation \cite{xu2023egopca}.  More recent work expands this idea to
-future 4D interactions or gaze-conditioned affordance and motion
-\cite{ashutosh2025fiction,yu2025gap3ds}.  MotionMap further emphasises that future
-human pose is multimodal rather than a single deterministic continuation
+Egocentric research connects motion most directly to future interaction. Joint
+hand-motion and hotspot prediction associates a forecast trajectory with contact
+\cite{liu2022oct}; USST models uncertain future 3D hand trajectories
+\cite{bao2023usst}; and 3D action-target prediction frames anticipation as spatial
+localisation \cite{li2022actiontarget}. EgoPCA centres hand--object relations
+\cite{xu2023egopca}; later work considers future 4D interaction and
+gaze-conditioned affordance and motion \cite{ashutosh2025fiction,yu2025gap3ds}.
+MotionMap further represents future pose as multimodal rather than deterministic
 \cite{hosseininejad2025motionmap}.
 
-These methods support the intuition that a predicted path can identify a plausible
-interaction field, but \SFA differs in both view and objective.  It uses an
-exocentric camera, predicts a whole-body 2D transition from a causal pose track, and
-uses that transition to select evidence in past RGB frames.  It does not observe
-future RGB, does not predict a future 3D scene, and does not claim a calibrated
-distribution over all physically possible motions.  Its trajectory and onset
-targets are pseudo-labels used to make an internal route meaningful.  Consequently,
-the report treats motion quality as a means to constrain routing rather than as an
-independently benchmarked motion-forecasting result.
+These studies show that motion can identify a plausible interaction field. \SFA,
+however, used exocentric video, predicted a whole-body 2D transition from a causal
+pose track, and used it to select evidence in past RGB frames. It observed no future
+RGB, predicted no future 3D scene, and estimated no calibrated distribution over
+physical motions. Its trajectory and onset pseudo-labels constrained an internal
+route, not an independently benchmarked motion product.
 
-Interaction-region models also demonstrate the value of retaining local appearance.
-InAViT explicitly represents interaction regions for egocentric anticipation
-\cite{roy2024inavit}; language descriptions of context can improve multimodal
-object-interaction anticipation \cite{pasca2024transfusion}.  These works motivate
-the division of labour in \SFA: the skeleton estimates a route, while visual features
-resolve object and scene ambiguity.  The contribution is not generic region
-cropping.  It is the coupling of a directly supervised, horizon-dependent
-whole-body forecast to two route-centric video tubes, with conservative gates that
-can reject an unreliable dynamic route.
+Local appearance remained necessary. InAViT represents interaction regions for
+egocentric anticipation \cite{roy2024inavit}, while contextual language can improve
+multimodal object-interaction anticipation \cite{pasca2024transfusion}. In \SFA,
+the skeleton estimated a route and appearance resolved object and scene ambiguity.
+The method coupled a supervised, horizon-dependent whole-body forecast to two
+route-centred video tubes, with gates able to reject an unreliable dynamic route;
+it did not claim generic region cropping as a contribution.
 
-\subsection{Foundation Features, Pose Pseudo-Labels, and the Data Setting}
+\subsection{Pretrained Visual Features, Pose Pseudo-Labels, and Dataset Context}
 
-The visual backbones in \SFA are adopted rather than proposed.  DINOv2 provides
-self-supervised image features that transfer across visual tasks
-\cite{oquab2024dinov2}.  The project uses a frozen ViT-S/14 to obtain global and
-patch tokens from sparse scout frames.  Patch tokens are useful because a predicted
-path can be expressed as a spatial prior without training a new scene encoder from
-the small project dataset.  DINOv2 itself performs neither temporal anticipation nor
-object routing, and the available experiments do not isolate its contribution.
-X3D is an efficient video architecture obtained by expanding a compact network
-along spatial, temporal, depth, and width axes \cite{feichtenhofer2020x3d}.  A
-Kinetics-pretrained X3D-S is shared by the body and object tubes.  Since Static and
-Full both use X3D, it is shared visual-encoding infrastructure rather than an
-isolated explanation for the endpoint difference.
+The method adopted established visual backbones rather than introducing new ones.
+DINOv2 supplies transferable self-supervised features \cite{oquab2024dinov2}; a
+frozen ViT-S/14 produced global and patch tokens
+from sparse scout frames, allowing a path to become a spatial prior without a new
+scene encoder. DINOv2 performs neither anticipation nor routing, and its independent
+effect was not isolated. X3D expands a compact network across spatial, temporal,
+depth, and width axes \cite{feichtenhofer2020x3d}. A Kinetics-pre-trained X3D-S was
+shared by both route tubes and by Static and Full, making it infrastructure rather
+than an explanation of their endpoint difference.
 
-Fixed text prototypes connect the multimodal representation to semantic action
-names.  This follows the general use of language-aligned class representations in
-CLIP \cite{radford2021clip} and later skeleton--language work
-\cite{xiang2023gap,zhu2024purls}.  The prototypes reduce the number of learned class
-parameters and provide a common space for the final, skeleton, and routed branches.
-They do not turn \SFA into an open-vocabulary system: the vocabulary is a frozen
-67-class training-derived mapping, and all evaluation labels belong to that mapping.
+Fixed text prototypes followed language-aligned class representations in CLIP
+\cite{radford2021clip} and skeleton--language work
+\cite{xiang2023gap,zhu2024purls}. They provided a shared semantic space with fewer
+learned class parameters, but not open-vocabulary evaluation: all labels belonged
+to a fixed, training-derived 67-class mapping.
 
-RTMW supplies the external whole-body pose representation.  The RTMW family combines
-the RTMPose design with multi-scale feature processing and supports body, foot, face,
-and hand landmarks in the WholeBody133 convention \cite{rtmw2024}.  In this project,
-RTMW-l is run at 15 fps.  Past WholeBody133 tracks are causal model inputs, whereas
-independently generated future tracks are privileged training-only pseudo-labels.
-The system's temporal identity linking, overlap checks, and anchor-based refill
-validation are project controls, not capabilities attributed to the RTMW paper.
-The teacher is also not motion-capture ground truth: occlusion, blur, identity error,
-and systematic estimator bias can affect both training targets and reported
-coverage.
+RTMW combines RTMPose with multi-scale processing and supports WholeBody133 body,
+foot, face, and hand landmarks \cite{rtmw2024}. RTMW-l was run at 15 fps. Past
+tracks were causal inputs; separately generated future tracks were privileged,
+training-only pseudo-labels. Temporal identity linking, overlap checks, and
+anchor-refill validation were study-specific preprocessing, not RTMW capabilities.
+The teacher was not motion-capture ground truth and remained vulnerable to
+occlusion, blur, identity error, and estimator bias.
 
-Ego-Exo4D offers synchronised first- and third-person recordings of skilled activity
-in natural settings \cite{grauman2024egoexo4d}.  The project uses only selected
-exocentric GoPro video and keystep annotations.  It constructs a custom, frozen,
-take-disjoint 67-class universe rather than following an official action-
-anticipation benchmark protocol.  This choice supports controlled development with
-consistent RGB and pose quality, but limits comparison with published leaderboard
-results.  Claims in this report therefore refer to the frozen project split, not to
-state of the art on all Ego-Exo4D data.
+Ego-Exo4D contains synchronised first- and third-person skilled-activity recordings
+\cite{grauman2024egoexo4d}. This study selected exocentric GoPro video and keystep
+annotations, then built a fixed, take-disjoint 67-class universe rather than using
+an official anticipation benchmark. This supported consistent RGB and pose
+development but precluded leaderboard comparison. Conclusions were limited to the
+fixed validation split and did not establish state-of-the-art performance on the
+complete dataset.
 
-\subsection{Defensible Innovation Boundary}
+\subsection{Scope of the Contribution}
 
-The literature changes the appropriate contribution statement.  Dynamic temporal
-scale, discriminative skeletal regions, structured joint--time attention, skeleton-
-to-future semantics, pretrained visual tokens, and whole-body pose estimation all
-have clear precedents.  The project-level contribution is their constrained
-connection: a future-horizon query selects causal anatomical and temporal evidence;
-direct pseudo-motion supervision gives the forecast an observable meaning; and
-conservative geometric and semantic gates use that forecast to route only past
-exocentric visual evidence.  \Cref{tab:literature-boundary} separates the source of
-each design decision from what the implementation and evaluation can establish.
-
-\begin{table}[p]
+\begin{table}[htbp]
 \centering
 \small
-\caption{Literature-to-design mapping and the associated claim boundary.  ``Directly
-testable'' denotes an implemented mechanism or an available intervention, not proof
-that the cited component independently caused an accuracy change.}
+\caption[Positioning relative to prior work]{Prior work, its use in \SFA, and the
+evaluation boundary. Implementation alone does not establish an independent
+accuracy contribution.}
 \label{tab:literature-boundary}
 \begin{tabularx}{\textwidth}{@{}p{0.16\textwidth}YYY@{}}
 \toprule
-Source & Established prior & Response in \SFA & Defensible statement \\
+Source & Established prior & Implementation in \SFA & Scope in this study \\
 \midrule
-SSNet \cite{ssnet2020} & Temporal scale can adapt to ongoing-action progress & Three causal scales queried by future horizon & Horizon changes evidence selection; benefit requires a dedicated ablation \\
-ActCLR \cite{actclr2023} & Discriminative motion can be localised in joint--time regions & Fixed anatomical units with learned future-conditioned weighting & ActCLR motivates locality; its training method is not implemented \\
-SkateFormer \cite{skateformer2024} & Structured skeletal--temporal attention is established & Hierarchical part tokens and standard causal Transformer & Novelty lies in future conditioning and routing, not part--time attention alone \\
-Wen et al.~\cite{wen2026} & Skeleton-to-future semantics and top-down pipelines already exist & Direct semantic path plus gated internal motion forecast & No first-use or top-down-superiority claim \\
-Interaction forecasting \cite{liu2022oct,bao2023usst,ashutosh2025fiction} & Motion can indicate future contact or affordance & Forecast guides where to read past exocentric RGB & Route utility is evaluated; motion forecasting is not separately benchmarked \\
-DINOv2/X3D \cite{oquab2024dinov2,feichtenhofer2020x3d} & Transferable image tokens and efficient video encoding & Frozen scene tokens and shared route-tube encoder & Adopted backbones, not new contributions or isolated causes \\
-RTMW/Ego-Exo4D \cite{rtmw2024,grauman2024egoexo4d} & Whole-body pose and synchronised skilled-activity data & Causal track plus training-only future pseudo-teacher on a custom split & Pseudo-label and custom-protocol limitations must be disclosed \\
+SSNet \cite{ssnet2020} & Scale adapts to action progress & Three causal scales queried by horizon & Benefit requires dedicated ablation \\
+ActCLR \cite{actclr2023} & Motion localises to joint--time regions & Anatomical units with future-conditioned weights & Training method not implemented \\
+SkateFormer \cite{skateformer2024} & Structured skeletal--temporal attention & Part tokens and standard causal Transformer & Novelty not claimed for part--time attention \\
+Wen et al.~\cite{wen2026} & Skeleton-to-future semantics and top-down pipelines & Direct semantic path with gated internal forecast & No superiority claim over top-down methods \\
+Interaction forecasting \cite{liu2022oct,bao2023usst,ashutosh2025fiction} & Motion indicates future contact or affordance & Forecast routes past exocentric RGB & Route utility assessed; motion not benchmarked \\
+DINOv2/X3D \cite{oquab2024dinov2,feichtenhofer2020x3d} & Transferable image tokens and video encoding & Frozen scene tokens and shared tube encoder & Adopted, not isolated contributions \\
+RTMW/Ego-Exo4D \cite{rtmw2024,grauman2024egoexo4d} & Whole-body pose and synchronised activity data & Causal track, future pseudo-teacher, custom split & Subject to pseudo-label and protocol limits \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Two further non-claims are important.  Attention weights are not treated as causal
-explanations of human intention, and the motion-onset hazard is not a semantic state
-annotation.  Both are model variables whose value must be assessed through controlled
-interventions and error analysis.  Likewise, the completed system is an integrated
-recipe.  Without retraining component-matched variants, an endpoint difference
-cannot be allocated to one paper-inspired module.
+Dynamic temporal scale, local skeletal evidence, structured joint--time attention,
+skeleton-to-future semantics, pretrained visual tokens, and whole-body pose all had
+precedents. The contribution was their constrained integration: a future-horizon
+query selected causal anatomical and temporal evidence; pseudo-motion supervision
+gave the forecast an observable meaning; and geometric and semantic gates used it
+to route only past exocentric RGB. \Cref{tab:literature-boundary} summarises this
+positioning.
 
-\section{From Interim Concept to Final System}
+Attention weights were not treated as causal explanations of intention, nor the
+motion-onset hazard as a semantic state label. Both were model variables requiring
+controlled interventions. Likewise, without component-matched retraining, an
+endpoint difference could not be assigned to one module.
+
+\section{Model Development}
 \label{sec:evolution}
 
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=\textwidth]{figures/sfa_design_evolution.pdf}
-  \caption{Evidence-driven evolution from the interim hypothesis to the formal
-  system. Data audits, the Static anchor, and diagnostic trials motivated direct
-  future-pose pseudo-supervision and conservative optimisation. Development trials are not
-  treated as isolated ablations; formal claims rely on the frozen endpoint
-  comparison and the same-checkpoint alpha intervention.}
+  \caption[Development from the interim concept to the final system]{Development
+  from the interim hypothesis to the final system. Data analysis, the Static
+  anchor, and preliminary experiments motivated pseudo-motion supervision and
+  conservative optimisation. Because several factors changed together,
+  quantitative conclusions rely on the fixed endpoint comparison and the
+  same-checkpoint $\alpha$ intervention.}
   \label{fig:sfa-design-evolution}
 \end{figure}
 
-\subsection{Interim Hypothesis and Evidence Gaps}
+\subsection{Interim Hypothesis and Constraints}
 
-The interim design began from a simple observation: visually similar reaches can
-lead to different actions, so motion should narrow the likely interaction region
-while appearance resolves the remaining semantic ambiguity.  It proposed a coarse
-COCO-17 body track, multi-scale temporal slices, and optional fine-grained hand
-processing.  The intended contribution was horizon-conditioned selection of the
-body parts and history ranges most useful for anticipation.  At that point, however,
-the proposal was a hypothesis rather than a validated architecture.  It had not yet
-established whether hands were observed consistently, whether the same person could
-be followed across time, whether every input respected the causal observation
-boundary, whether a route learned only from action labels retained its target-defined
-pose-offset interpretation,
-or whether a new dynamic branch could be introduced without destroying a useful
-Static representation.
+The interim concept proposed that motion should narrow the interaction region for
+visually similar reaches, while appearance should resolve semantic ambiguity. It
+combined a COCO-17 track, multi-scale histories, and optional hand processing, with
+the future horizon selecting body-part and temporal evidence. It had not yet shown
+that hands and identities were observed consistently, all inputs were causal,
+action supervision preserved a pose-offset interpretation, or a dynamic branch
+could retain the useful Static representation.
 
-Two cautions in the interim report remained important.  First, it avoided claiming
-precise coordinate forecasting without reliable future-pose ground truth.  Second,
-it avoided subjective, manually invented body-part onset labels.  The final system
-revises the implementation but preserves those cautions: its forecast is a
-training-supervised internal pseudo-motion representation, not a deployment motion
-product, and its onset target is a reproducible thresholded event rather than a
-human-labelled semantic state.  Frozen pseudo-teachers, explicit validity masks,
-right censoring, and strict causal inputs narrow what can be inferred from those
-targets.  The data contract and leakage controls are specified in
-\Cref{sec:data}; the complete forecasting objectives appear in
-\Cref{sec:method}.
+Two constraints carried into the final system. Precise coordinate forecasting was
+not claimed without reliable future-pose ground truth, and subjective manual onset
+labels were avoided. The forecast consequently became a supervised internal
+pseudo-motion representation, and onset a reproducible thresholded event. Fixed
+pseudo-teachers, validity masks, right censoring, and causal inputs bounded their
+interpretation. The data and leakage protocol is in \Cref{sec:data}; objectives are
+in \Cref{sec:method}.
 
-\subsection{Evidence-Driven Pivots}
+\subsection{Four Design Refinements}
 
-The first pivot replaced the optional-hand sketch with one frozen whole-body input
-contract.  COCO-17 represents major joints but omits the finger configurations and
-detailed foot support that distinguish skilled manipulation.  A wrist may move very
-little while the hand changes state, so adding hands only when convenient would make
-different samples use effectively different models.  It would also make a missing
-hand difficult to distinguish from a genuine zero-valued coordinate.  The final
-pipeline therefore uses RTMW WholeBody133 for every accepted sample, groups its
-task-relevant body, foot, and hand landmarks anatomically, and carries confidence
-and validity masks through the model.  This retains the interim goal of structured,
-inspectable body-part evidence while removing a brittle optional branch.  Landmark selection,
-normalisation, identity anchoring, and frozen-universe quality control are described
-in \Cref{sec:data}.
+First, the optional-hand proposal became a fixed whole-body specification. COCO-17
+omits finger configurations and detailed foot support, while optional hands would
+make samples use different effective inputs and confound missing coordinates with
+zeros. The final pipeline therefore applied RTMW WholeBody133 to every accepted
+sample, grouped task-relevant body, foot, and hand landmarks anatomically, and
+propagated confidence and validity masks. This retained structured part evidence
+while removing a brittle branch. Selection, normalisation, identity anchoring, and
+quality control are described in \Cref{sec:data}.
 
-The second pivot changed how the future route acquired a target-defined motion
-interpretation.  The first
-executable Full design predicted future offsets and part activity, then allowed
-action cross-entropy to train them through the visual router.  This indirect signal
-was under-constrained: many arbitrary paths can expose a discriminative crop, and a
-classification label provides no reason for a numerical offset to remain aligned
-with its RTMW pose-offset target.  Development runs could therefore improve training accuracy while producing
-weak or unstable validation behaviour.  Because their objective, initialisation,
-and optimisation settings changed together, these runs are diagnostic trials, not
-controlled ablations.  They nevertheless exposed a concrete failure mode in the
-original causal chain.
+Second, direct pseudo-motion targets replaced classification-only routing. In the
+first executable Full design, action cross-entropy trained predicted offsets and
+part activity through the visual router. This was under-constrained: many arbitrary
+paths could reveal a discriminative crop, and a class label did not preserve the
+numerical RTMW offset meaning. Preliminary runs changed objectives, initialisation,
+and optimisation together and were not controlled ablations, but exposed unstable
+validation behaviour. The final model used fixed future-pose tracks at 15 offsets
+around the action boundary. A part-balanced trajectory loss supervised 2D motion,
+and right-censored part and root hazards supervised threshold-defined onset.
+Unsupported teacher states remained invalid rather than negative, and future RGB
+was never an inference input. These losses constrained routing variables; they did
+not establish precise motion forecasting. Teacher noise, depth ambiguity, camera
+motion, and the onset threshold continued to limit the physical interpretation of
+the pseudo-trajectory. Target construction and losses appear in
+\Cref{sec:data,sec:method}.
 
-The response was direct, training-only future-pose pseudo-supervision.  A frozen future-pose
-teacher supplies masked targets at 15 relative offsets around the action boundary.
-A part-balanced trajectory objective supervises future 2D pseudo-motion, while
-right-censored part and root hazards supervise reproducibly defined motion onset.
-Unsupported teacher states remain invalid rather than becoming negative evidence,
-and future RGB is never an inference input.  These objectives do not turn \SFA into
-a precise motion-forecasting benchmark: teacher noise, depth ambiguity, camera
-motion, and threshold choice remain.  They instead constrain the internal variables
-that later guide where the exocentric model reads its past visual evidence.  The
-target construction and loss equations are given in \Cref{sec:data,sec:method}.
+Third, gradient separation protected that interpretation. Direct targets alone did
+not stop action cross-entropy from turning offsets or hazards into latent class
+codes. The final model therefore detached predicted offset, activity, onset, and
+phase tensors before action-routing consumers. Trajectory and hazard losses trained
+the forecast heads; semantic losses trained downstream use of the forecast. Future
+losses could still shape the shared causal representation, but the classifier could
+not redefine the forecast through routing. \Cref{sec:method} specifies this
+constraint.
 
-Direct targets did not by themselves prevent a classification shortcut.  If action
-cross-entropy continued to back-propagate through predicted offsets and hazards, the
-forecast head could still encode whatever latent class code helped recognition,
-even when that code no longer described motion.  The final model therefore detaches
-predicted offset, activity, onset, and phase tensors before the action-routing
-consumers.  Trajectory and hazard losses train the forecast heads; semantic
-losses train how downstream modules use it.  Direct future losses can still shape
-the shared causal representation, but the action classifier cannot redefine the
-forecast through the routing path.  This separation is enforced by the gradient
-contract in \Cref{sec:method}, rather than being left as an interpretive claim.
+Fourth, conservative transfer replaced an unconstrained dynamic branch. Random
+geometry and semantic residuals could disrupt an already useful Static model, so
+the desired initial state was functionally equivalent to Static: the route used the
+last observed pose, part weights stayed near supported static values, and no
+motion-semantic residual was added. Per-sample reliability gates began low, and the
+forecast residual's final projection was exactly zero-initialised. New dynamic
+parameters then used the highest learning rate, transferred Static parameters a
+lower rate, and the pretrained visual backbone the lowest. Together these choices
+let dynamic evidence earn influence without first erasing the stable semantic
+function. \Cref{sec:method,sec:experiments} gives the final configuration.
 
-The third pivot treated the pretrained Static system as an anchor rather than merely
-an earlier baseline.  A randomly initialised dynamic branch can inject arbitrary
-geometry and semantic residuals into a representation that already predicts useful
-actions.  The desired initial condition was therefore functional equivalence to
-Static: last-observed pose for the route, supported static part weights, and no
-added motion-semantic residual.  Dynamic influence is introduced through learned
-per-sample reliability gates with low initial values; the forecast residual's final
-projection is initialised exactly to zero.  Geometry and transition semantics can
-then earn influence from evidence instead of receiving a fixed global share.
+\subsection{Evaluation Scope}
 
-Differential learning rates complete this conservative transfer strategy.  New
-dynamic parameters can adapt fastest, transferred Static parameters move more
-slowly, and the pretrained visual backbone changes least.  These choices address
-one coherent risk: a fresh forecasting path should not erase the stable semantic
-function before its teacher-derived targets become useful.  The final optimiser groups,
-loss balance, and transfer contract are stated once in
-\Cref{sec:method,sec:experiments} rather than repeated as a development chronology.
+These four changes formed an evidence-driven sequence, not four single-variable
+ablations; \Cref{app:decision-ledger} records the transitions without treating the
+engineering history as controlled evidence. Quantitative claims therefore used two
+pre-specified comparisons.
 
-\subsection{Diagnostic Trials and the Formal Evidence Boundary}
+The primary endpoint compared Static E8 with Full E4 transferred from Static E4,
+equalising the cumulative eight training epochs. The deterministic retrospective
+alignment did not select E4 by score, but it was a system-level rather than
+component or compute-matched comparison: objective, sampling, architecture,
+optimisation, and per-epoch computation differed. Full E8 was reported separately
+as extended training. Protocol, metrics, and checkpoint rules are in
+\Cref{sec:experiments}, and outcomes in \Cref{sec:results}.
 
-The engineering trials justify why the final contract was chosen, but they cannot
-identify the isolated causal contribution of each change.  The move from optional
-hands to WholeBody133, from cross-entropy-only routing to direct trajectory and
-hazard supervision, from an action-trained forecast to detached consumers, and from
-an unconstrained dynamic branch to low gates, zero residual, and differential
-learning rates occurred as an evidence-driven sequence.  Several elements changed
-between stages, so their outcomes support diagnosis and feasibility rather than a
-single-variable ablation claim.  The compact decision ledger in
-\Cref{app:decision-ledger} records those transitions without treating the complete
-engineering history as formal experimental evidence.
-
-Formal claims therefore rely on two frozen comparisons specified in the experimental
-protocol.  The primary endpoint comparison asks whether the integrated Full recipe
-improves on the archived Static recipe after the same number of cumulative stage
-passes.  Static E8 is compared with Full E4 after transfer from Static E4, giving
-eight passes in either sequence.  This retrospective alignment is deterministic and
-does not select E4 by its score.  It is a frozen system-level comparison, not a
-single-component ablation or a compute-matched study: objective, sampling,
-architecture, optimisation, and per-pass computation still differ.  The originally
-designated Full E8 endpoint is retained separately as an extended-training result.
-The exact contract, metrics, and checkpoint rules are given in
-\Cref{sec:experiments}, with outcomes reported in \Cref{sec:results}.
-
-The paired alpha audit asks the narrower intervention question.  On the selected
-Full E1 checkpoint and exactly the same validation annotations, it compares predictions
-with the joint dynamic pathway enabled and disabled.  Holding weights and
-validation annotations fixed removes checkpoint-selection and dataset variation, but alpha jointly
-controls forecast-guided geometry and the motion-semantic residual.  The audit can
-therefore report their combined inference-time score contrast; it cannot assign an effect to
-either gate separately and is not equivalent to retraining a model without the
-dynamic branch.  The resulting evidence boundary preserves the interim intuition---
-motion guides visual search and appearance resolves semantic ambiguity---while
-keeping the final claim proportional to the experiment actually performed.
+The paired $\alpha$ intervention used the selected Full E1 checkpoint and identical
+validation annotations with the joint dynamic pathway enabled or disabled. This
+held weights and data fixed, but $\alpha$ jointly controlled forecast-guided
+geometry and the motion-semantic residual. It therefore measured their combined
+inference-time score contrast, not either gate alone, and was not equivalent to
+retraining without the dynamic branch. Accordingly, it tested whether the learned
+dynamic pathway affected predictions at that checkpoint, not whether either route
+component independently caused the endpoint difference.

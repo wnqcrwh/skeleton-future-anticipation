@@ -3,228 +3,131 @@
 
 \subsection{Problem Context}
 
-Human activity understanding is commonly formulated as recognition: a model observes
-part or all of an action and assigns a label to the observed event. Future intention
-anticipation asks a more demanding question. Its evidence must end before the target
-action begins, and the model must infer what will happen next from an incomplete and
-often ambiguous preparation phase. This distinction is operationally important in
-assistive robotics, collaborative work, augmented reality, safety monitoring, and
-intelligent camera systems. A recognition model can react after an interaction has
-become visible; an anticipation model can make information or assistance available
-while there is still time to act.
+Future intention anticipation requires a model to predict an action before it begins.
+Unlike recognition, it must reason from an incomplete preparation phase while enough
+time remains for assistance, warning, or camera adaptation. This capability is
+relevant to assistive robotics, collaborative work, augmented reality, and safety
+monitoring.
 
-The difficulty is particularly clear in skilled manipulation. A person may move an
-arm towards a work surface before picking up a cup, opening a drawer, selecting a
-tool, or stabilising an object. The first part of these movements can be nearly
-indistinguishable in skeleton space. The eventual action depends not only on the
-trajectory of the body but also on the identity, location, and affordances of nearby
-objects. Conversely, a purely visual representation may attend to salient but
-irrelevant background objects and fail to exploit the strong geometric constraint
-provided by the person's motion. Anticipation therefore benefits from two forms of
-evidence that solve different parts of the problem: pose constrains the probable
-location and timing of an interaction, while appearance identifies the context that
-turns movement into a semantic action.
+The problem is difficult in skilled manipulation because similar early movements may
+lead to different actions. A reaching motion, for example, may precede picking up a
+cup, opening a drawer, or selecting a tool. Pose provides a geometric constraint on
+where and when an interaction may occur, whereas visual appearance identifies the
+objects and context that give the movement semantic meaning. Effective anticipation
+therefore requires these sources of evidence to be combined without using information
+from after the prediction boundary.
 
-Ego-Exo4D provides a useful setting for studying this problem because it contains
-synchronised first- and third-person recordings of skilled human activities, together
-with temporally structured annotations \cite{grauman2024egoexo4d}. The present
-project uses exocentric video rather than an egocentric camera at inference. This
-choice introduces useful challenges. Hands can be small, objects can be occluded,
-viewpoint and scale vary between takes, and background context occupies much of the
-image. A global video encoder is therefore not guaranteed to preserve the local
-evidence needed to distinguish similar preparatory movements. The project addresses
-that limitation by treating a predicted future body path as a prior over where useful
-visual evidence is likely to occur.
+Ego-Exo4D provides synchronised recordings of skilled activities with temporal
+annotations \cite{grauman2024egoexo4d}. This project uses exocentric video at
+inference, where hands and objects may be small, occluded, or surrounded by distracting
+background content. A global video representation may consequently discard the local
+evidence needed to distinguish similar preparatory motions. The proposed approach uses
+predicted whole-body motion as a spatial prior for selecting relevant visual evidence.
+
+Anticipation difficulty also changes with lead time. Near the action boundary,
+hand--object evidence may already be visible, whereas longer horizons require greater
+reliance on posture, approach direction, and scene context. An aggregate score alone
+can conceal these differences. The evaluation therefore reports four horizons and
+examines accuracy and class-balanced recall separately, so that improvements in
+frequent actions are not mistaken for uniform gains across the action vocabulary.
 
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=0.96\textwidth]{figures/figure2_interaction_field.png}
-  \caption{Conceptual motivation retained from the interim report. Similar reaching
-  motion may precede different actions when the target object changes. A future-motion
-  estimate supplies a spatial prior over where to inspect, whereas local visual
-  evidence supplies the object context needed for semantic prediction. The scenes,
-  paths, heat maps, and labels are schematic and are not samples or outputs from the
-  Ego-Exo4D experiments.}
+  \caption[Conceptual motivation]{Conceptual motivation retained from the interim
+  report. Similar reaching motion may precede different actions when the target object
+  changes. Predicted motion indicates where an interaction may occur, while local
+  appearance supplies the object context. The illustration is schematic and does not
+  contain Ego-Exo4D samples or model outputs.}
   \label{fig:motivation}
 \end{figure}
 
-\subsection{Research Question}
+\subsection{Aim and Scope}
 
-The central research question is:
+This study investigates whether directly supervised future whole-body motion can
+improve exocentric future-action classification when integrated into visual reasoning.
+Observations end 0.5, 1, 2, or 4 seconds before the annotated target action. The Full
+configuration is compared with a fixed Static reference, and a paired same-checkpoint
+ablation evaluates the combined effect of forecast-guided inference routes without
+retraining.
 
-\begin{quote}
-\emph{Within a frozen, past-only multi-horizon protocol, does the integrated Full
-recipe, which contains a directly forecast-supervised dynamic pathway, achieve
-higher exocentric future-action classification scores than the archived Static
-recipe?}
-\end{quote}
+The dynamic pathway predicts future joint offsets and transition hazards from targets
+provided by a fixed pose pseudo-teacher. These predictions then organise evidence from
+past RGB frames. Future RGB, pose, and labels are used only to construct training
+targets and are unavailable at inference. In this report, \emph{causal} therefore
+describes the temporal input protocol; it does not imply causal identification of an
+individual component.
 
-The unit of inquiry is the integrated dynamic pathway, not the forecast heads in
-isolation. The pathway predicts whole-body offsets and transition hazards against a
-fixed future-pose pseudo-teacher, then uses those predictions to organise evidence
-from already-observed RGB. Direct supervision prevents the forecast from being
-defined only by a classification shortcut, while the multi-horizon protocol asks the
-same model to classify from observations ending 0.5, 1, 2, or 4 seconds before the
-annotated target action.
+Direct motion supervision is important because an action label alone does not specify
+which trajectory or body-part transition should guide the visual route. Without a
+target-derived constraint, a routing branch may learn an arbitrary class-correlated
+spatial code. The auxiliary offset and hazard objectives restrict that freedom, while
+gradient separation prevents the downstream classifier from redefining the forecast
+through the routing operation.
 
-Throughout this report, \emph{causal} refers only to the temporal protocol: inference
-uses observations from before the prediction boundary and never consumes future RGB,
-future pose, or future labels. It does not denote causal identification of the effect
-of an individual module. Correspondingly, the experiments test classification utility
-for the integrated pathway. They do not independently validate forecast
-accuracy, hazard calibration, route localisation, or human interpretability; the
-structured outputs are inspectable by design, but interpretability is not an empirical
-claim of this report.
+The evaluation concerns action-classification utility. It does not independently
+establish forecast accuracy, hazard calibration, route localisation, or human
+interpretability. The contribution is the integration of established pose, video, and
+foundation-model components within a leakage-controlled anticipation system, rather
+than a claim that each component is individually novel.
 
-The project also does not claim that motion alone determines the next action or that
-every component is individually novel. Multi-scale skeleton modelling, pose
-forecasting, visual foundation models, efficient video backbones, and language-derived
-action semantics all have substantial prior literature. The project-level contribution
-lies in connecting them under this past-only, leakage-controlled inference contract.
+\subsection{Research Objectives}
 
-\subsection{Objectives and Evaluation Questions}
-
-The research question is operationalised through six objectives.
+The study has five objectives:
 
 \begin{enumerate}[leftmargin=2.2em]
-  \item \textbf{Define a frozen past-only task.} Construct train and validation
-  manifests with take-level separation, a training-derived 67-class vocabulary,
-  grouped multi-horizon samples, and observation windows that end strictly before
-  the prediction boundary.
-
-  \item \textbf{Represent past whole-body dynamics.} Convert tracked WholeBody133
-  pose into validity-aware position, velocity, acceleration, root motion, and ten
-  anatomical groups. Retain short, medium, and full causal histories rather than
-  committing the model to one temporal receptive field.
-
-  \item \textbf{Forecast structured future motion.} Predict future 2D joint offsets
-  and body-part transition hazards at fixed time queries. Mask missing or censored
-  targets and prevent the semantic action loss from arbitrarily redefining their
-  target-defined 2D pose-offset interpretation.
-
-  \item \textbf{Turn motion into visual evidence selection.} Use forecast reliability,
-  predicted trajectories, frozen scene tokens, and route-specific video tubes to
-  extract geometric and semantic evidence from past exocentric RGB.
-
-  \item \textbf{Stabilise transfer from a strong static model.} Initialise the new
-  dynamic branch conservatively through low gates, a zero-output semantic residual,
-  selective parameter transfer, and differential learning rates.
-
-  \item \textbf{Evaluate endpoint performance and the same-checkpoint alpha contrast.}
-  Compare archived Static E8 with Full E4 under an eight-cumulative-pass reporting
-  rule, retain Full E8 as a secondary extended-training endpoint, then audit Full E1 with
-  the checkpoint and validation annotations fixed while the joint evaluation-routing coefficient
-  changes from one to zero.
+  \item define a take-disjoint, multi-horizon task in which all observations end
+  strictly before the prediction boundary;
+  \item represent past WholeBody133 pose through validity-aware motion features,
+  anatomical grouping, and short-, medium-, and long-term causal histories;
+  \item predict future joint offsets and censored transition hazards while preventing
+  the action loss from redefining their target-derived meaning;
+  \item use predicted motion to guide geometric and semantic evidence selection from
+  past exocentric RGB; and
+  \item evaluate the integrated system through an epoch-count-aligned endpoint
+  comparison and a separate same-checkpoint routing ablation.
 \end{enumerate}
 
-These objectives lead to three empirical evaluation questions. The first asks
-whether the cumulative-pass-aligned Full checkpoint improves the main validation metrics relative to
-the Static endpoint. The second asks whether any improvement is distributed across
-the four horizons or driven by only one temporal condition. The third asks whether
-the learned dynamic mechanism carries useful information on an identical checkpoint,
-independent of differences introduced by retraining. The endpoint comparison and the
-paired audit are therefore complementary rather than interchangeable. The former
-evaluates the integrated final system; the latter provides a narrower control over an
-inference-time intervention.
+Top-1 accuracy, Top-5 accuracy, and mean recall are reported overall and by horizon.
+The primary endpoint compares Static E8 with Full E4 after eight cumulative training
+epochs, although their computational costs and optimisation recipes are not matched.
+Full E8 and a same-checkpoint Full E1 routing ablation are reported separately; neither
+comparison is treated as a single-variable architectural ablation.
 
-\subsection{Final System in Brief}
+\subsection{Method Overview}
 
-The resulting model is called Skeleton Future Anticipation (\SFA). At inference,
-\SFA receives only past exocentric RGB, past 2D whole-body pose, and the anticipation
-horizon. The pose branch forms tokens from 8-, 30-, and 60-frame causal histories,
-groups joints into ten anatomical units, and uses a horizon-conditioned Transformer
-to determine which part--time evidence is relevant. A future decoder uses fifteen
-time queries to predict 133-joint image-plane offsets and eleven motion-onset hazards
-covering ten body parts and root motion. These structured predictions are trained
-with future RTMW pose pseudo-labels, but future pose is never an inference input.
-
-The dynamic representation has two routes into the action decision. Geometrically,
-it guides visual selection towards regions consistent with the predicted path.
-Semantically, it contributes a gated residual to the transferred representation.
-Frozen DINOv2 ViT-S/14 global and patch tokens encode scout frames
-\cite{oquab2024dinov2}; a shared Kinetics-pretrained X3D-S encodes route-centric
-body and object tubes \cite{feichtenhofer2020x3d}. The fused representation is
-compared against fixed text-derived action prototypes rather than being passed to an
-independent unconstrained classifier. Low-initialised route and semantic gates keep
-the initial Full model close to the transferred Static model while allowing useful
-dynamic evidence to be learned.
-
-This design differs materially from the interim proposal. The interim model used a
-coarser COCO-17 skeleton and an optional active-hand refinement branch and had not yet
-been trained on the formal dataset. Literature review and engineering audits narrowed
-the defensible novelty, revealed weaknesses in indirect supervision, and motivated
-the use of directly supervised whole-body trajectories, censored hazards, gradient
-isolation, and conservative residual learning. The report treats that progression as
-part of the research process: the final system is not presented as if it emerged in
-one step, and design changes are tied to evidence rather than retrospectively hidden.
+Skeleton Future Anticipation (\SFA) receives past exocentric RGB, past 2D whole-body
+pose, and the requested horizon. It groups pose histories of 8, 30, and 60 frames into
+ten anatomical units, then predicts future WholeBody133 offsets and transition
+hazards. Future RTMW pseudo-labels provide training targets but are never inference
+inputs. The forecast guides a geometric visual route and a gated semantic residual
+over frozen DINOv2 scene tokens \cite{oquab2024dinov2} and shared X3D-S tube features
+\cite{feichtenhofer2020x3d}. Conservative initialisation and selective transfer keep
+the initial Full representation close to Static while dynamic evidence is learned.
 
 \subsection{Contributions}
 
-The report makes the following contributions within the scope of this individual
-project.
+The principal contributions are:
 
 \begin{enumerate}[leftmargin=2.2em]
-  \item \textbf{A past-only multi-horizon experimental contract.} The project freezes a
-  take-disjoint 67-class Ego-Exo4D subset containing 2,335 training and 612
-  validation annotations. Four histories derived from each annotation remain grouped,
-  and the input interval excludes the prediction boundary. Future-pose supervision is
-  isolated from inference.
-
-  \item \textbf{A structured, horizon-conditioned motion representation.} \SFA
-  combines 8/30/60-frame evidence, ten anatomical groups, fifteen future time queries,
-  133-joint 2D offsets, and part/root transition hazards. The forecast is both an
-  explicit auxiliary prediction and a signal for downstream visual reasoning.
-
-  \item \textbf{Conservative forecast-guided visual and semantic routing.} The model
-  consumes predicted motion through a reliability-aware geometric route and a gated
-  semantic residual. Low gate priors, zero residual output at initialisation, selective
-  transfer, and differential learning rates provide a controlled path from the Static
-  representation to the Full model.
-
-  \item \textbf{A checkpoint-identified, cumulative-pass-aligned result.} Static E8 and
-  Full E4 after Static E4 each represent eight cumulative stage passes. At these
-  reporting checkpoints, Full reaches 9.9673\% Top-1, 30.5147\% Top-5, and 10.0036\%
-  mean recall, compared with 8.6193\%, 29.1667\%, and 9.2386\% for Static. Full is
-  numerically higher overall in all three metrics and in ten of twelve horizon--metric
-  cells. The associated checkpoints and configuration are identified by SHA-256.
-
-  \item \textbf{A same-checkpoint dynamic-pathway audit.} A separately selected Full E1
-  checkpoint is evaluated twice on the same 612 annotations. Scores with the joint
-  pathway enabled are higher overall by 0.3268 percentage points in Top-1, 0.6127
-  points in Top-5, and 0.4414 points in mean recall. This audit controls the checkpoint
-  and validation annotations while preserving a clear distinction from a retrained ablation.
-
-  \item \textbf{A documented design and integrity trail.} The report relates the
-  interim proposal, relevant literature, trial outcomes, final design, immutable
-  experiment artefacts, AI-assisted work, and pre-oral/final submission workflow.
-  This record makes the scientific and writing process auditable rather than treating
-  only the final metric table as the project outcome.
+  \item a take-disjoint 67-class Ego-Exo4D protocol containing 2,335 training and 612
+  validation annotations, with grouped multi-horizon samples and explicit separation
+  between future training targets and inference inputs;
+  \item a horizon-conditioned whole-body representation combining multi-scale pose
+  histories, anatomical grouping, future joint offsets, and censored transition
+  hazards;
+  \item a conservative mechanism that uses predicted motion for geometric and
+  semantic routing while preserving a transferred Static representation at
+  initialisation;
+  \item an epoch-count-aligned comparison in which Full E4 achieved 9.9673\% Top-1,
+  30.5147\% Top-5, and 10.0036\% mean recall, compared with 8.6193\%, 29.1667\%, and
+  9.2386\% for Static E8; and
+  \item a same-checkpoint Full E1 ablation in which enabling the joint dynamic pathway
+  increased the aggregate scores by 0.3268, 0.6127, and 0.4414 percentage points,
+  respectively.
 \end{enumerate}
 
-These are project-level contributions, not claims of state-of-the-art performance on
-an official Ego-Exo4D benchmark. The dataset organisation is custom, the comparison
-uses one seed, and the validation split was observed during development. The main
-claim is therefore deliberately precise: in this frozen project setting, Full E4
-after Static E4 improves the archived Static E8 endpoint in all three aggregate
-metrics and ten of twelve horizon--metric cells under equal cumulative stage-pass
-count, and a separate Full E1 intervention records positive aggregate
-$\alpha=1-\alpha=0$ classification-score differences. Neither result independently establishes
-forecast accuracy, route localisation, or human interpretability.
-
-\subsection{Report Structure}
-
-The remainder of the report is organised as follows. \Cref{sec:related} reviews
-action anticipation, skeleton modelling, future motion, interaction-centred visual
-reasoning, and semantic foundation models, then states the novelty boundary.
-\Cref{sec:evolution} traces the transition from the interim concept to the final
-system and links major decisions to literature or experimental evidence.
-\Cref{sec:data} defines the custom task, frozen subset, supervision, coordinate
-systems, and leakage controls. \Cref{sec:method} presents the architecture, forecast
-targets, routing mechanism, semantic prediction, objective, and inference contract.
-\Cref{sec:experiments} states the hypotheses, baseline contract, optimisation
-configuration, metrics, and checkpoint rules. \Cref{sec:results} reports endpoint,
-horizon, routing-audit, and optimisation results. \Cref{sec:discussion} interprets
-the findings and identifies limitations and alternative explanations.
-\Cref{sec:integrity} records reproducibility artefacts, project workflow, use of AI,
-Turnitin requirements, and the solo contribution declaration. The conclusion answers
-the research question and identifies the most valuable next experiments.
+These findings are limited to a custom validation protocol and one random seed. They
+show that the integrated Full configuration achieved higher observed classification
+scores in this setting; they do not establish state-of-the-art benchmark performance
+or isolate the causal effect of any single component.

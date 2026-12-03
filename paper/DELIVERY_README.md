@@ -2,9 +2,9 @@
 
 ## Final report
 
-- `final_report/main.pdf`: 53-page final report submission version.
+- `final_report/main.pdf`: 45-page final report submission version.
 - `final_report/main.tex`: LaTeX entry point.
-- Declared TeXCount `Sum count`: 15,721 (including TeXCount's 167 math tokens and
+- Current TeXCount `Sum count`: 10,903 (including TeXCount's 146 math tokens and
   excluding references).
 - `final_report/README.md`: build and submission notes.
 
@@ -26,9 +26,9 @@
 5. Preserve the truthful generative-AI disclosure already included in the report
    and backup slides.
 
-The primary quantitative claim aligns eight cumulative stage passes: Static E8
+The primary quantitative claim aligns eight cumulative training epochs: Static E8
 versus Full E4. Full is higher on all three aggregate metrics and in 10 of 12
 horizon-metric cells; the two exceptions are mean recall at 1 and 2 seconds. Full E8
 is retained as a secondary extended-training endpoint. The claim is intentionally
-bounded to the frozen single-seed validation experiment, and no unmeasured result has
+bounded to the single-seed validation experiment, and no unmeasured result has
 been filled in or estimated.

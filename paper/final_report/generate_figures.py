@@ -54,8 +54,8 @@ def main_results() -> None:
     metrics = ["Top-1", "Top-5", "MR"]
     static = np.array([8.619281, 29.166667, 9.238641])
     # Full E4 follows the four-epoch Static anchor.  Static E8 and Full E4
-    # therefore both represent eight cumulative stage passes.  This aligns
-    # stage count, but not FLOPs or the complete optimisation recipe.
+    # therefore both represent eight cumulative training epochs. This aligns
+    # epoch count, but not FLOPs or the complete optimisation recipe.
     full = np.array([9.967320, 30.514706, 10.003603])
 
     horizons = ["0.5 s", "1 s", "2 s", "4 s"]
@@ -124,7 +124,7 @@ def main_results() -> None:
     cbar = fig.colorbar(image, ax=ax1, fraction=0.046, pad=0.04)
     cbar.ax.tick_params(labelsize=7)
     fig.suptitle(
-        "SFA validation results with cumulative training-stage alignment",
+        "SFA validation results with cumulative epoch alignment",
         y=1.02,
     )
     fig.tight_layout()

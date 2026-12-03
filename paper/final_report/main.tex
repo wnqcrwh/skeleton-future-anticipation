@@ -1,13 +1,15 @@
-\documentclass[11pt,a4paper]{article}
+\documentclass[12pt,a4paper]{article}
 
 % ARIN7600 Final Report
-\usepackage[a4paper,left=32mm,right=32mm,top=25mm,bottom=25mm]{geometry}
+\usepackage[a4paper,left=30mm,right=30mm,top=25mm,bottom=25mm]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \IfFileExists{newtxtext.sty}{\usepackage{newtxtext,newtxmath}}{\usepackage{lmodern}}
 \usepackage{microtype}
 \usepackage{setspace}
+\usepackage{indentfirst}
 \usepackage{graphicx}
+\usepackage{pdflscape}
 \usepackage{booktabs}
 \usepackage{tabularx}
 \usepackage{array}
@@ -18,22 +20,23 @@
 \usepackage{subcaption}
 \usepackage{float}
 \usepackage{placeins}
-\usepackage{pdflscape}
+\usepackage{etoolbox}
 \usepackage{xcolor}
 \usepackage{hyperref}
 \usepackage[nameinlink,noabbrev]{cleveref}
 \usepackage{url}
-\usepackage{seqsplit}
+\usepackage{xspace}
 \usepackage{titlesec}
-\usepackage{fancyhdr}
 
 \definecolor{accent}{HTML}{275D8C}
 \definecolor{lightaccent}{HTML}{EAF1F7}
 \definecolor{draftgrey}{HTML}{F2F2F2}
-\setstretch{1.15}
+\onehalfspacing
 \setlength{\parindent}{1.5em}
-\setlength{\parskip}{0.25em}
-\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0pt}
+\captionsetup{font={small,stretch=1},labelfont=bf}
+\AtBeginEnvironment{table}{\singlespacing}
+\AtBeginEnvironment{figure}{\singlespacing}
 \hypersetup{
   colorlinks=true,
   linkcolor=black,
@@ -48,7 +51,7 @@
 \titleformat{\subsubsection}{\normalsize\bfseries\itshape}{\thesubsubsection}{0.7em}{}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
-\newcommand{\SFA}{\textsc{SFA}}
+\newcommand{\SFA}{\textsc{SFA}\xspace}
 \newcommand{\pp}{\,pp}
 \setcounter{tocdepth}{1}
 
@@ -63,16 +66,10 @@
   \fi
 }
 
-\pagestyle{fancy}
-\fancyhf{}
-\fancyhead[L]{\small ARIN7600 Final Report}
-\fancyhead[R]{\small Li Shiyi}
-\fancyfoot[C]{\thepage}
-\setlength{\headheight}{14pt}
-
 \begin{document}
 \hypersetup{pageanchor=false}
 \begin{titlepage}
+\singlespacing
 \thispagestyle{empty}
 \centering
 \vspace*{\fill}
@@ -88,41 +85,14 @@
 \vspace{0.5em}
 {\large The University of Hong Kong\par}
 \vspace{2.5em}
-{\large December 2026\par}
+{\large November 2026\par}
 \vspace*{\fill}
 \end{titlepage}
+\onehalfspacing
 \hypersetup{pageanchor=true}
 
 \pagenumbering{roman}
 \pagestyle{plain}
-
-\begin{center}
-{\large\bfseries Abstract}
-\end{center}
-\addcontentsline{toc}{section}{Abstract}
-\noindent
-Future action anticipation must infer an upcoming interaction from observations that
-end before the action begins. This project develops Skeleton Future Anticipation
-(\SFA), a strictly past-only multimodal system that predicts future whole-body motion from past
-exocentric RGB and 2D pose, then uses the prediction to route visual evidence towards
-plausible interaction regions. The final design combines multi-scale skeleton
-encoding, horizon-conditioned future offset and transition-hazard supervision,
-frozen DINOv2 scene tokens, shared X3D route encoders, and a conservative
-motion--semantic residual. Evaluation uses a frozen 67-class Ego-Exo4D subset with
-2,335 training and 612 validation annotations, four anticipation horizons, and
-take-disjoint splits. At the cumulative-pass-aligned reporting checkpoints, Full E4
-improves over the archived Static E8 baseline by 1.3480 percentage points in Top-1,
-1.3480 points in Top-5, and 0.7650 points in mean recall. Ten of twelve
-horizon--metric cells are positive; mean recall is slightly lower at 1 and 2 seconds.
-A same-checkpoint Full E1 audit additionally finds positive aggregate score
-differences when the learned dynamic pathway is enabled. These results place the
-forecast-supervised pathway within the stronger Full recipe and record a positive
-aggregate score contrast for its joint alpha-controlled terms in this
-controlled project setting; it does not independently validate forecast accuracy or
-route localisation. The study is limited to one random seed, a custom subset, and a
-repeatedly inspected validation split; it therefore does not claim population-level
-or benchmark-wide superiority.
-\clearpage
 
 \tableofcontents
 \clearpage
@@ -135,34 +105,69 @@ or benchmark-wide superiority.
 \addcontentsline{toc}{section}{List of Tables}
 \clearpage
 
-\section*{Abbreviations}
-\addcontentsline{toc}{section}{Abbreviations}
+\section*{List of Abbreviations}
+\addcontentsline{toc}{section}{List of Abbreviations}
+\noindent
 \begin{tabularx}{\textwidth}{@{}p{0.18\textwidth}Y@{}}
-\textbf{SFA} & Skeleton Future Anticipation \\
+\textbf{AI} & Artificial intelligence \\
+\textbf{BF16} & Brain floating-point format (16 bit) \\
+\textbf{DINOv2} & Self-supervised visual representation model, version 2 \\
+\textbf{FLOPs} & Floating-point operations \\
+\textbf{GPU} & Graphics processing unit \\
+\textbf{JSONL} & JavaScript Object Notation Lines \\
 \textbf{MR} & Mean recall across action classes \\
-\textbf{RTMW} & Real-Time Multi-person Whole-body pose estimator \\
 \textbf{RGB} & Red, green, and blue image channels \\
-\textbf{BF16} & Brain floating-point 16-bit precision \\
-\textbf{SHA-256} & Secure Hash Algorithm 256-bit digest \\
+\textbf{RTMW} & Real-Time Multi-person Whole-body pose estimation model \\
+\textbf{SFA} & Skeleton Future Anticipation \\
+\textbf{X3D} & Efficient expandable three-dimensional convolutional video network \\
 \end{tabularx}
 \clearpage
 
+\section*{Abstract}
+\addcontentsline{toc}{section}{Abstract}
+\noindent
+Future action anticipation must infer an upcoming interaction from observations that
+end before the action begins. This study presents Skeleton Future Anticipation
+(\SFA), a strictly past-only multimodal system that predicts future whole-body motion from past
+exocentric RGB and 2D pose, then uses the prediction to route visual evidence towards
+plausible interaction regions. The proposed model combines multi-scale skeleton
+encoding, horizon-conditioned future offset and transition-hazard supervision,
+frozen DINOv2 scene tokens, shared X3D route encoders, and a conservative
+motion--semantic residual. The evaluation used a fixed 67-class Ego-Exo4D subset with
+2,335 training and 612 validation annotations, four anticipation horizons, and
+take-disjoint splits. At checkpoints aligned by cumulative training epoch count, Full E4
+achieved improvements over the Static E8 baseline of 1.3480 percentage points in Top-1,
+1.3480 points in Top-5, and 0.7650 points in mean recall. Ten of twelve
+horizon--metric cells were positive, and Top-1 and Top-5 improved at every horizon.
+A same-checkpoint Full E1 ablation additionally yielded higher aggregate scores when
+the learned dynamic pathway was enabled. Together, the endpoint comparison and the
+inference-time ablation indicate that the Full system offers stronger aggregate
+classification performance under the study protocol. Because the compared training
+configurations differ and the ablation disables geometric and semantic terms together,
+the results do not isolate forecast accuracy or route localisation. The study is
+limited to one random seed, a custom subset, and a validation split used throughout
+development; it therefore does not imply population-level or benchmark-wide
+superiority.
+\clearpage
+
 \pagenumbering{arabic}
-\pagestyle{fancy}
+\pagestyle{plain}
 
 \input{sections/01_introduction}
 \input{drafts/related_evolution}
 \input{drafts/data_method}
 \input{drafts/experiments_results_discussion}
-\clearpage
 \input{sections/05_conclusion}
 
 \clearpage
 \appendix
+\section*{Appendices}
+\addcontentsline{toc}{section}{Appendices}
 \input{sections/appendices}
 
-\clearpage
+\begin{singlespace}
 \bibliographystyle{ieeetr}
 \bibliography{references}
+\end{singlespace}
 
 \end{document}

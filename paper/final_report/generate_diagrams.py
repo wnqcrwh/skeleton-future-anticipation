@@ -149,268 +149,280 @@ def arrow(
 
 def architecture() -> None:
     """Final SFA causal dataflow and training-only supervision."""
-    fig, ax = plt.subplots(figsize=(10.4, 4.85))
-    ax.set_xlim(0, 17.0)
-    ax.set_ylim(0, 8.0)
+    fig, ax = plt.subplots(figsize=(12.0, 7.2))
+    ax.set_xlim(0, 21.7)
+    ax.set_ylim(0, 11.5)
     ax.axis("off")
 
-    # Background bands separate inference-time computation from privileged targets.
+    # Landscape layout: visual path above, motion path through the centre,
+    # and privileged supervision in a separate lower band.
     ax.add_patch(
         FancyBboxPatch(
-            (0.10, 1.74),
-            16.75,
-            6.08,
+            (0.12, 2.62),
+            21.46,
+            8.66,
             boxstyle="round,pad=0.02,rounding_size=0.10",
             facecolor="#FBFCFD",
             edgecolor="#DCE3E8",
-            linewidth=0.9,
+            linewidth=1.25,
             zorder=0,
         )
     )
     ax.add_patch(
         FancyBboxPatch(
-            (0.10, 0.12),
-            16.75,
-            1.34,
+            (0.12, 0.15),
+            21.46,
+            2.18,
             boxstyle="round,pad=0.02,rounding_size=0.10",
             facecolor="#FFFAF6",
             edgecolor="#E9C6A8",
-            linewidth=0.9,
+            linewidth=1.25,
             linestyle="--",
             zorder=0,
         )
     )
-    ax.text(0.30, 7.60, "CAUSAL INFERENCE PATH", color=BLUE, fontsize=8.2, fontweight="bold")
+    ax.text(0.42, 10.86, "CAUSAL INFERENCE PATH", color=BLUE, fontsize=10.4, fontweight="bold")
     ax.text(
-        0.30,
-        1.20,
+        0.42,
+        1.96,
         "TRAINING-ONLY PRIVILEGED SUPERVISION",
         color=ORANGE,
-        fontsize=8.2,
+        fontsize=10.0,
         fontweight="bold",
     )
 
-    # Inputs.
+    # Visual path.
     rounded_box(
         ax,
-        0.36,
-        6.06,
-        2.40,
-        1.03,
+        0.55,
+        8.28,
+        2.80,
+        1.42,
         "Past exocentric RGB",
         r"$[s-h-4,\,s-h)$ only",
         edge=BLUE,
         face=BLUE_LIGHT,
+        title_size=9.2,
+        body_size=8.2,
+        linewidth=1.6,
     )
     rounded_box(
         ax,
-        0.36,
         4.02,
-        2.40,
-        1.13,
-        "Past RTMW pose",
-        "WholeBody133 at 15 fps\nvalidity masked",
-        edge=GREEN,
-        face=GREEN_LIGHT,
-    )
-    rounded_box(
-        ax,
-        0.36,
-        2.52,
-        2.40,
-        0.88,
-        "Horizon query",
-        r"$h\in\{0.5,1,2,4\}$ s",
-        edge=PURPLE,
-        face=PURPLE_LIGHT,
-    )
-
-    # Visual and motion branches.
-    rounded_box(
-        ax,
-        3.30,
-        6.06,
-        2.55,
-        1.00,
+        8.28,
+        2.88,
+        1.42,
         "Frozen scene encoder",
         "DINOv2 ViT-S/14\nglobal + patch tokens",
         edge=BLUE,
         face=BLUE_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
     )
     rounded_box(
         ax,
-        3.30,
-        4.02,
-        2.55,
-        1.25,
-        "Causal skeleton encoder",
-        "8 / 30 / 60 frames\n6-layer Transformer\nconditioned on $h$",
-        edge=GREEN,
-        face=GREEN_LIGHT,
-    )
-    rounded_box(
-        ax,
-        6.40,
-        4.02,
-        2.30,
-        1.25,
-        "Future decoder",
-        "15 time queries\n2 decoder layers",
-        edge=GREEN,
-        face=GREEN_LIGHT,
-    )
-    rounded_box(
-        ax,
-        9.25,
-        4.02,
-        2.60,
-        1.25,
-        "Structured forecast",
-        "133$\\times$2 offsets\n10 part + 1 root hazards",
-        edge=GREEN,
-        face=GREEN_LIGHT,
-    )
-    rounded_box(
-        ax,
-        6.40,
-        6.06,
-        2.30,
-        1.00,
+        8.70,
+        8.20,
+        2.82,
+        1.50,
         "Geometric router",
-        "past-only tube selection\n" + r"$\alpha\,\sigma(g_r(d))$",
+        "past-only tube selection\n" + r"gate $\alpha\,\sigma(g_r(d))$",
         edge=PURPLE,
         face=PURPLE_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
     )
     rounded_box(
         ax,
-        9.25,
-        6.06,
-        2.60,
-        1.00,
+        12.18,
+        8.28,
+        2.88,
+        1.42,
         "Shared tube encoder",
         "shared X3D-S\nbody + interaction tubes",
         edge=BLUE,
         face=BLUE_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
+    )
+
+    # Motion path.
+    rounded_box(
+        ax,
+        0.55,
+        5.32,
+        2.80,
+        1.42,
+        "Past RTMW pose",
+        "WholeBody133\n15 fps; validity masked",
+        edge=GREEN,
+        face=GREEN_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
     )
     rounded_box(
         ax,
-        12.50,
-        4.72,
-        2.55,
-        1.55,
+        0.55,
+        3.25,
+        2.80,
+        1.28,
+        "Horizon query",
+        r"$h\in\{0.5,1,2,4\}$ s",
+        edge=PURPLE,
+        face=PURPLE_LIGHT,
+        title_size=9.2,
+        body_size=8.2,
+        linewidth=1.6,
+    )
+    rounded_box(
+        ax,
+        4.02,
+        4.62,
+        2.88,
+        1.68,
+        "Causal skeleton encoder",
+        "8 / 30 / 60 frames\n6-layer Transformer\nhorizon-conditioned",
+        edge=GREEN,
+        face=GREEN_LIGHT,
+        title_size=9.2,
+        body_size=8.0,
+        linewidth=1.6,
+    )
+    rounded_box(
+        ax,
+        7.55,
+        4.76,
+        2.62,
+        1.42,
+        "Future decoder",
+        "15 time queries\n2 decoder layers",
+        edge=GREEN,
+        face=GREEN_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
+    )
+    rounded_box(
+        ax,
+        10.82,
+        4.68,
+        2.88,
+        1.58,
+        "Structured forecast",
+        "133$\\times$2 offsets\n10 part + 1 root hazards",
+        edge=GREEN,
+        face=GREEN_LIGHT,
+        title_size=9.2,
+        body_size=8.1,
+        linewidth=1.6,
+    )
+
+    # Both branches meet at the conservative semantic residual.
+    rounded_box(
+        ax,
+        14.92,
+        5.18,
+        3.28,
+        1.78,
         "Conservative fusion",
         "$f_{base}$ + gated $r(d)$\n"
         + r"semantic gate $\alpha\,\sigma(g_s(d))$"
         + "\nzero-init residual",
         edge=PURPLE,
         face=PURPLE_LIGHT,
-        body_size=7.0,
+        title_size=9.2,
+        body_size=8.0,
+        linewidth=1.7,
     )
     rounded_box(
         ax,
-        15.50,
-        4.72,
-        1.18,
-        1.55,
+        18.85,
+        5.28,
+        2.28,
+        1.58,
         "Class ranking",
-        "cosine vs 67\nfixed 768-D text\nprototypes",
+        "cosine vs 67 fixed\n768-D text prototypes",
         edge=RED,
         face=RED_LIGHT,
-        title_size=7.0,
-        body_size=6.6,
+        title_size=9.0,
+        body_size=8.0,
+        linewidth=1.7,
     )
 
-    # Core inference arrows.
-    arrow(ax, (2.76, 6.57), (3.30, 6.57), color=BLUE)
-    arrow(ax, (2.76, 4.58), (3.30, 4.58), color=GREEN)
-    arrow(ax, (2.76, 2.95), (3.85, 4.02), color=PURPLE, connectionstyle="arc3,rad=-0.18")
-    arrow(ax, (5.85, 4.64), (6.40, 4.64), color=GREEN)
-    arrow(ax, (8.70, 4.64), (9.25, 4.64), color=GREEN)
-    arrow(ax, (8.70, 6.57), (9.25, 6.57), color=PURPLE)
-    arrow(ax, (10.30, 5.27), (7.55, 6.06), color=PURPLE, connectionstyle="arc3,rad=0.15")
-    arrow(ax, (5.85, 6.64), (12.50, 5.95), color=BLUE, connectionstyle="arc3,rad=0.18")
-    arrow(ax, (11.85, 6.57), (12.50, 5.86), color=BLUE, connectionstyle="arc3,rad=-0.12")
-    arrow(ax, (11.85, 4.64), (12.50, 5.12), color=PURPLE)
-    arrow(ax, (15.05, 5.49), (15.50, 5.49), color=RED)
+    # Short main-flow connectors.
+    flow = {"linewidth": 1.8, "mutation_scale": 12}
+    arrow(ax, (3.35, 8.99), (4.02, 8.99), color=BLUE, **flow)
+    arrow(ax, (11.52, 8.95), (12.18, 8.95), color=BLUE, **flow)
+    arrow(ax, (3.35, 6.03), (4.02, 5.65), color=GREEN, **flow)
+    arrow(ax, (3.35, 3.89), (4.02, 5.10), color=PURPLE, **flow)
+    arrow(ax, (6.90, 5.46), (7.55, 5.46), color=GREEN, **flow)
+    arrow(ax, (10.17, 5.47), (10.82, 5.47), color=GREEN, **flow)
+    arrow(ax, (12.26, 6.26), (10.58, 8.20), color=PURPLE, **flow)
+    arrow(ax, (13.70, 5.54), (14.92, 5.85), color=PURPLE, **flow)
+    arrow(ax, (15.06, 8.72), (16.46, 6.96), color=BLUE, **flow)
+    arrow(ax, (18.20, 6.07), (18.85, 6.07), color=RED, **flow)
 
-    # Past video also supplies the content cropped by the router.
-    arrow(
-        ax,
-        (1.55, 7.09),
-        (7.55, 7.08),
-        color=BLUE,
-        connectionstyle="arc3,rad=-0.16",
-        linestyle="-",
-        linewidth=1.1,
-    )
-    ax.text(6.20, 7.43, "tube crops use past RGB only", color=BLUE, fontsize=6.8, ha="center")
+    # Past RGB crops travel below the visual row; the global descriptor skips above it.
+    ax.plot([1.95, 1.95, 8.38], [8.28, 7.70, 7.70], color=BLUE, linewidth=1.8, zorder=2)
+    arrow(ax, (8.38, 7.70), (9.15, 8.20), color=BLUE, **flow)
+    ax.text(6.45, 7.58, "past RGB crops", color=BLUE, fontsize=8.0, ha="center", va="top")
+    ax.plot([6.16, 6.16, 16.80, 16.80], [9.70, 10.46, 10.46, 7.25],
+            color=BLUE, linewidth=1.8, zorder=2)
+    arrow(ax, (16.80, 7.25), (16.80, 6.96), color=BLUE, **flow)
+    ax.text(12.92, 10.58, "global scene skip", color=BLUE, fontsize=8.0, ha="center", va="bottom")
 
-    # Action loss sees the forward forecast but cannot redefine its forecast heads.
-    ax.plot([12.12, 12.12], [4.22, 4.98], color=ORANGE, linewidth=2.0, zorder=4)
-    ax.text(
-        12.08,
-        3.82,
-        "action-gradient stop\nat offset/hazard outputs",
-        color=ORANGE,
-        fontsize=6.8,
-        ha="center",
-        va="top",
-    )
+    # Action loss cannot update the offset/hazard heads.
+    ax.plot([14.05, 14.05], [5.12, 5.88], color=ORANGE, linewidth=3.0, zorder=5)
+    ax.text(14.30, 4.88, "action-gradient stop", color=ORANGE, fontsize=8.0,
+            ha="center", va="top", fontweight="bold")
 
     # Training-only target path.
     rounded_box(
         ax,
-        3.30,
-        0.25,
-        4.10,
-        0.90,
+        4.02,
+        0.42,
+        4.88,
+        1.18,
         "Future RTMW pseudo-teacher",
         "15 fixed samples in $[s-0.5,\\,s+1.0]$\nmasked and censored",
         edge=ORANGE,
         face=ORANGE_LIGHT,
-        title_size=7.6,
-        body_size=6.5,
+        title_size=9.0,
+        body_size=8.0,
+        linewidth=1.6,
     )
     rounded_box(
         ax,
-        8.00,
-        0.25,
-        4.45,
-        0.90,
+        9.72,
+        0.42,
+        5.18,
+        1.18,
         "Direct pseudo-target objectives",
-        "part-balanced trajectory Smooth L1\n+ censored hazard BCE",
+        "part-balanced trajectory Smooth L1\ncensored hazard BCE",
         edge=ORANGE,
         face=ORANGE_LIGHT,
-        title_size=7.6,
-        body_size=6.5,
+        title_size=9.0,
+        body_size=8.0,
+        linewidth=1.6,
     )
-    ax.text(
-        14.58,
-        0.70,
-        "never an\ninference input",
-        ha="center",
-        va="center",
-        fontsize=7.1,
-        fontweight="bold",
-        color=ORANGE,
-    )
-    arrow(ax, (7.40, 0.70), (8.00, 0.70), color=ORANGE, linestyle="--")
-    arrow(
-        ax,
-        (10.20, 1.05),
-        (10.55, 4.02),
-        color=ORANGE,
-        linestyle="--",
-        connectionstyle="arc3,rad=-0.16",
-    )
+    arrow(ax, (8.90, 1.01), (9.72, 1.01), color=ORANGE, linestyle="--", **flow)
+    arrow(ax, (12.31, 1.60), (12.31, 4.68), color=ORANGE, linestyle="--", **flow)
+    ax.text(12.56, 3.23, "supervises forecast only", color=ORANGE, fontsize=8.0,
+            rotation=90, ha="left", va="center")
+    ax.text(21.10, 1.70, "never an inference input", color=ORANGE, fontsize=8.0,
+            ha="right", va="center", fontweight="bold")
 
     ax.text(
-        16.52,
-        7.53,
+        21.15,
+        10.92,
         "solid: inference computation\ndashed: supervision only",
         ha="right",
         va="top",
-        fontsize=6.6,
+        fontsize=8.0,
         color=MUTED,
     )
     save(fig, "sfa_final_architecture")
@@ -622,7 +634,7 @@ def design_evolution() -> None:
             0.30,
             2.05,
             "8  Auditable evidence",
-            "Static E8 vs Full E4\neight cumulative stages each\nFull E1 same-checkpoint alpha toggle",
+            "Static E8 vs Full E4\neight cumulative epochs each\nFull E1 same-checkpoint alpha toggle",
             RED,
             RED_LIGHT,
         ),

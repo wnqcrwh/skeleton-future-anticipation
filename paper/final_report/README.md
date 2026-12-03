@@ -16,7 +16,7 @@ latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex
 
 The report is split into `sections/` and `drafts/`; `main.tex` is the only entry
 point. Figures are stored in `figures/`. The two generation scripts reproduce the
-reported charts and system diagrams from frozen values encoded in the scripts.
+reported charts and system diagrams from the values encoded in the scripts.
 
 ## Word count
 
@@ -26,19 +26,19 @@ The report is counted with:
 texcount -inc -sum main.tex
 ```
 
-The current declared TeXCount `Sum count` is 15,721: 14,679 body-text words, 284
-heading words, 591 caption/other words, and 167 inline/displayed-math tokens counted
+The current TeXCount `Sum count` is 10,903: 10,111 body-text words, 241
+heading words, 405 caption/other words, and 146 inline/displayed-math tokens counted
 by TeXCount. It should be refreshed after any approved post-oral revision. References
 are not included by TeXCount.
 
-## Evidence boundary
+## Evaluation scope
 
-- The primary comparison aligns eight cumulative stage passes: Static E8 versus
-  Full E4 (Static E4 transfer followed by four Full stages).
+- The primary comparison aligns eight cumulative training epochs: Static E8 versus
+  Full E4 (Static E4 transfer followed by four Full epochs).
 - Full E8 remains the original extended-training endpoint, not the primary fairness
   comparison.
 - The alpha audit is a separate intervention on the selected Full E1 checkpoint.
-- All headline classification metrics use the frozen 612-annotation validation split.
+- All headline classification metrics use the same 612-annotation validation split.
 
 ## Required manual completion
 

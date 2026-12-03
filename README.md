@@ -21,9 +21,9 @@ GitHub exposes the repository's machine-readable citation through [`CITATION.cff
 No open-source licence is granted by this repository at present; contact the author before reusing
 or redistributing the implementation beyond permitted academic review.
 
-## Frozen reported result
+## Reported result
 
-The report's primary comparison uses one frozen validation split and seed 7. Higher is better for
+The report's primary comparison uses one fixed validation split and seed 7. Higher is better for
 all three metrics.
 
 | Reporting endpoint | Top-1 (%) | Top-5 (%) | Mean recall (%) |
@@ -32,22 +32,22 @@ all three metrics.
 | Full E4 | 9.9673 | 30.5147 | 10.0036 |
 | Full E4 - Static E8 (percentage points) | +1.3480 | +1.3480 | +0.7650 |
 
-Static E8 contains eight Static stages; Full E4 contains four Static stages followed by four Full
-stages. The primary comparison therefore aligns eight cumulative stage passes. Full E4 is
+Static E8 contains eight Static epochs; Full E4 contains four Static epochs followed by four Full
+epochs. The primary comparison therefore aligns eight cumulative training epochs. Full E4 is
 numerically higher in 10 of 12 horizon-by-metric cells and improves Top-1 and Top-5 at every
 horizon. Mean recall is lower by 0.1546 points at 1 second and 0.2997 points at 2 seconds, which
 shows that the ranking gains are uneven across classes. A class-level cause cannot be assigned
 without a per-class audit and more seeds.
 
-This remains a **single-seed, frozen-validation, system-level comparison**, not a compute-matched
+This remains a **single-seed, validation-set, system-level comparison**, not a compute-matched
 component ablation: the two recipes differ in sampling, optimisation, X3D scheduling and auxiliary
 supervision, and their FLOPs were not equated. Full E8 is retained only as the original extended
 endpoint; it adds 0.2860 Top-1, 0.3268 Top-5 and 0.3089 mean-recall points over Full E4. A separate
 same-checkpoint audit uses Full E1 and changes only the joint inference-time routing coefficient;
-it must not be conflated with the aligned-stage comparison. See the report for the complete
-horizon table, artifact hashes and limitations.
+it must not be conflated with the epoch-aligned comparison. See the report for the complete
+horizon table and limitations.
 
-## Frozen experiment contract
+## Experiment configuration
 
 - Horizons: `0.5, 1, 2, 4` seconds.
 - Observation: the half-open interval `[s-h-L, s-h)`; the boundary frame at `s-h` is excluded.

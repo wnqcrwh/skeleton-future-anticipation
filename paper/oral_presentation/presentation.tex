@@ -161,7 +161,7 @@
     \begin{column}{0.48\textwidth}
       \textbf{Evidence objectives}
       \begin{itemize}
-        \item compare Static E8 with Full E4 at eight cumulative stages
+        \item compare Static E8 with Full E4 at eight cumulative training epochs
         \item intervene on routing at one fixed checkpoint
         \item retain complete logs, hashes, and horizon tables
       \end{itemize}
@@ -427,7 +427,7 @@
 
 % 13 --------------------------------------------------------------------------
 \settime{2:00}
-\begin{frame}{The headline comparison aligns eight cumulative stage passes}
+\begin{frame}{The headline comparison aligns eight cumulative training epochs}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.49\textwidth}
       \begin{block}{Static E8}
@@ -449,9 +449,9 @@
   \end{columns}
   \vspace{0.25cm}
   \begin{alertblock}{Interpretation boundary}
-    Both endpoints contain eight cumulative stage passes. They do not match FLOPs or isolate one variable because the stage recipes, sampling, and objectives differ.
+    Both endpoints contain eight cumulative training epochs. They do not match FLOPs or isolate one variable because the training recipes, sampling, and objectives differ.
   \end{alertblock}
-  \note{Define the main claim before showing the result. Static E8 contains eight Static stages. Full E4 contains four Static stages followed by four Full stages, so both endpoints have eight cumulative stage passes. The reporting rule was adopted retrospectively to remove the twelve-versus-eight pass imbalance; E4 was not selected by validation score. It does not equalize FLOPs or make a component ablation because sampling, X3D schedule, auxiliary losses, and initialization differ. Therefore the result supports the integrated Full recipe at aligned cumulative stage count, not a single-variable causal claim.}
+  \note{Define the main claim before showing the result. Static E8 contains eight Static epochs. Full E4 contains four Static epochs followed by four Full epochs, so both endpoints have eight cumulative training epochs. The reporting rule was adopted retrospectively to remove the twelve-versus-eight epoch imbalance; E4 was not selected by validation score. It does not equalize FLOPs or make a component ablation because sampling, X3D schedule, auxiliary losses, and initialization differ. Therefore the result supports the integrated Full recipe at aligned cumulative epoch count, not a single-variable causal claim.}
 \end{frame}
 
 % 14 --------------------------------------------------------------------------
@@ -485,10 +485,10 @@
   \end{columns}
   \vspace{0.35cm}
   \begin{exampleblock}{Budget-aligned descriptive result}
-    Full is higher on all three aggregate metrics after the same number of cumulative stage passes.
+    Full is higher on all three aggregate metrics after the same number of cumulative training epochs.
   \end{exampleblock}
   \sourcefoot{Frozen 612-annotation validation split. Higher is better. Differences are Full E4 minus Static E8 in percentage points.}
-  \note{Lead with the exact overall values: Static 8.6193 Top-1, 29.1667 Top-5, and 9.2386 MR; Full E4 9.9673, 30.5147, and 10.0036. Then give the differences. Emphasize that both endpoints have eight cumulative stage passes. Avoid treating the composite loss difference as comparable because Static and Full optimize different objectives.}
+  \note{Lead with the exact overall values: Static 8.6193 Top-1, 29.1667 Top-5, and 9.2386 MR; Full E4 9.9673, 30.5147, and 10.0036. Then give the differences. Emphasize that both endpoints have eight cumulative training epochs. Avoid treating the composite loss difference as comparable because Static and Full optimize different objectives.}
 \end{frame}
 
 % 15 --------------------------------------------------------------------------
@@ -572,7 +572,7 @@
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.31\textwidth}
       \begin{block}{Aligned endpoint}
-        Full E4 is higher than Static E8 overall and in 10 of 12 horizon cells at equal cumulative stage count.
+        Full E4 is higher than Static E8 overall and in 10 of 12 horizon cells at equal cumulative epoch count.
       \end{block}
     \end{column}
     \begin{column}{0.31\textwidth}
@@ -625,7 +625,7 @@
         \begin{itemize}
           \item one random seed
           \item repeatedly evaluated validation split
-          \item cumulative stages align, but FLOPs and recipes differ
+          \item cumulative epochs align, but FLOPs and recipes differ
           \item pseudo-labelled future pose
         \end{itemize}
       \end{block}
@@ -669,7 +669,7 @@
   \end{columns}
   \vspace{0.75cm}
   \begin{block}{Final answer}
-    A future-motion forecast can serve as a useful internal routing signal. At eight cumulative stage passes, Full is stronger overall and improves Top-1 and Top-5 at every horizon.
+    A future-motion forecast can serve as a useful internal routing signal. At eight cumulative training epochs, Full is stronger overall and improves Top-1 and Top-5 at every horizon.
   \end{block}
   \vspace{0.2cm}
   \small\color{sfagrey}The conclusion is evidence-led, system-level, and limited to the audited single-seed project setting.
@@ -820,24 +820,14 @@
 
 % 26 --------------------------------------------------------------------------
 \settime{Backup}
-\begin{frame}{Backup: frozen evidence artefacts}
-  \scriptsize
-  \begin{tabularx}{\linewidth}{@{}p{0.29\linewidth}X@{}}
-    \toprule
-    Artefact & SHA-256 (abbreviated; full digests in report) \\
-    \midrule
-    Static E8 checkpoint & \texttt{61ee6156...0155e21} \\
-    Full E4 primary checkpoint & \texttt{a832111b...ea74d324} \\
-    Full E8 extended endpoint & \texttt{219cebbb...0584f08} \\
-    Full E1 alpha checkpoint & \texttt{9511c54a...70482fb0b} \\
-    Full-run configuration & \texttt{d0b5c3f0...288c438} \\
-    Future interval plan & \texttt{0fdeafdc...28e916c} \\
-    Label mapping & \texttt{06aea04f...6799e77} \\
-    Action prototypes & \texttt{f06d0263...a5bd4f4} \\
-    X3D-S initialization & \texttt{26b95f16...a9c8682f} \\
-    \bottomrule
-  \end{tabularx}
-  \vspace{0.4cm}
+\begin{frame}{Backup: reproducibility materials}
+  \small
+  \begin{block}{Retained experimental records}
+    Checkpoints, configurations, manifests, evaluation outputs, future-pose plans,
+    class mappings, and prototype metadata were retained for verification. Licensed
+    videos and derived pose artefacts are not distributed in the public repository.
+  \end{block}
+  \vspace{0.2cm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.48\textwidth}
       \begin{block}{Before training}
@@ -857,7 +847,7 @@
 \begin{frame}{Q\&A prep: fairness, checkpoint choice, and causality}
   \small
   \begin{block}{Why call Full better if the recipes differ?}
-    Static E8 and Full E4 both contain eight cumulative stage passes. The reporting rule was adopted retrospectively to remove the twelve-versus-eight mismatch; E4 was not selected by validation score. The recipes and FLOPs are not strictly matched. I therefore report a system-level comparison and do not attribute the gap to one module; matched multi-seed variants remain the decisive follow-up.
+    Static E8 and Full E4 both contain eight cumulative training epochs. The reporting rule was adopted retrospectively to remove the twelve-versus-eight mismatch; E4 was not selected by validation score. The recipes and FLOPs are not strictly matched. I therefore report a system-level comparison and do not attribute the gap to one module; matched multi-seed variants remain the decisive follow-up.
   \end{block}
   \begin{block}{Why use E1 for the alpha audit?}
     The alpha=1-only ranking was specified before consulting alpha=0. E1 and E8 tied on Top-1; E1 had higher Top-5 and MR. Alpha=0 never influenced selection.

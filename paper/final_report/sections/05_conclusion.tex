@@ -1,56 +1,50 @@
 \section{Conclusion and Future Work}
 \label{sec:conclusion}
+\enlargethispage{3\baselineskip}
 
-The principal observation is the cumulative-pass-aligned comparison on the frozen
-validation split. Static E8 and Full E4 after Static E4 each represent eight stage
-passes. Static achieves 8.6193\% Top-1, 29.1667\% Top-5, and 9.2386\% mean recall,
-whereas Full achieves 9.9673\%, 30.5147\%, and 10.0036\%. The differences are
-$+1.3480$, $+1.3480$, and $+0.7650$ percentage points. Ten of twelve predefined
-horizon--metric cells are positive. The two exceptions are small MR decreases at
-1 s and 2 s, while Top-1 and Top-5 improve at both horizons. This shows that ranking
-gains are not distributed uniformly across classes; class-level outputs and repeated
-seeds are required before assigning an exact cause. Within this single-seed,
-frozen-validation experiment, the integrated Full recipe therefore has the stronger
-aggregate classification endpoint under equal cumulative stage-pass count. This is
-a system-level observation, not a causal estimate of any one module's effect.
+This study investigated whether future whole-body motion could guide visual evidence
+selection for exocentric, multi-horizon action anticipation. The resulting Skeleton
+Future Anticipation model combines multi-scale WholeBody133 encoding, supervised 2D
+offset and transition-hazard prediction, forecast-guided visual routing, and a gated
+motion--semantic residual. All inference inputs precede the prediction boundary;
+future pose is used only as pseudo-label supervision during training.
 
-A separate same-checkpoint audit answers a narrower question at Full E1, not at
-the primary Full E4 endpoint. The checkpoint selected using only its normal $\alpha=1$
-validation result was evaluated on the same 612 annotations with $\alpha=1$ and
-$\alpha=0$. Overall scores were higher with the joint dynamic pathway enabled:
-$+0.3268$ percentage points in Top-1, $+0.6127$ in Top-5, and $+0.4414$ in mean
-recall. The horizon-level differences are heterogeneous, including negative cells at
-0.5 and 1 second. The audit therefore reports positive aggregate
-$\alpha=1-\alpha=0$ score differences for this checkpoint; it is not a
-parameter-matched retraining ablation and does not isolate the geometric route or
-semantic residual.
+The primary comparison aligned the systems by cumulative training epoch count.
+Static E8 achieved 8.6193\% Top-1, 29.1667\% Top-5, and 9.2386\% mean recall on the
+fixed validation split. Full E4 after Static E4 achieved 9.9673\%, 30.5147\%, and
+10.0036\%, corresponding to improvements of $1.3480$, $1.3480$, and $0.7650$
+percentage points. Full was higher in ten of twelve horizon--metric combinations.
+The two exceptions were small decreases in mean recall at 1 and 2 seconds, although
+Top-1 and Top-5 increased at both horizons. This pattern suggests that the ranking
+improvements were not distributed uniformly across classes and motivates a
+class-resolved analysis in future work.
 
-The final system implements a past-only contract: it encodes multi-scale
-WholeBody133 pose, predicts 2D pose offsets and transition hazards against a fixed
-RTMW pseudo-teacher, and uses the predictions to organise evidence from observed
-RGB. Inference receives only past RGB, past pose, and the requested horizon; future
-pose is training-only pseudo-supervision. Here, \emph{causal} describes the temporal
-protocol, not causal identification.
+A separate inference-time ablation evaluated the same Full E1 checkpoint with the
+joint dynamic pathway enabled and disabled. Enabling the pathway increased aggregate
+Top-1 by $0.3268$ percentage points, Top-5 by $0.6127$ points, and mean recall by
+$0.4414$ points. The horizon-specific differences were heterogeneous, so this result
+is best interpreted as an aggregate effect for the selected checkpoint. Moreover,
+the coefficient jointly controls geometric routing and the semantic residual and
+therefore does not identify their individual contributions.
 
-The evidence boundary remains substantial. The validation split was repeatedly
-observed during development and checkpoint selection, and only seed 7 was run.
-The primary endpoints are aligned at eight cumulative stage passes. Static and Full
-nevertheless differ in objective, sampling, transfer, optimisation, and per-pass computation, so the
-endpoint comparison is not FLOP matched and cannot attribute the gain to a single
-component. The originally designated Full E8 endpoint is retained as a secondary
-extended-training result: it improves over Full E4 by $+0.2860$, $+0.3268$, and
-$+0.3089$ percentage points in Top-1, Top-5, and MR. The non-primary Static E12
-sensitivity reference remains mixed against Full E8. Neither reported study
-independently evaluates forecast accuracy, hazard calibration, route localisation,
-or human interpretability. The defensible claim is consequently a stronger
-classification result for Full at the cumulative-pass-aligned comparison, not universal
-superiority or deployment readiness.
+Several limitations qualify these findings. Only one random seed was evaluated, the
+validation split was used throughout development, and the custom 67-class subset is
+not an official Ego-Exo4D benchmark split. Although the primary checkpoints represent
+the same number of cumulative training epochs, Static and Full differ in sampling,
+optimisation, auxiliary losses, transfer strategy, and per-epoch computation. The
+comparison is consequently neither FLOP matched nor a single-variable architectural
+ablation. In addition, the present evaluation does not directly measure trajectory
+error, hazard calibration, route localisation, or human interpretability. The
+results therefore demonstrate stronger classification performance for Full under the
+specified protocol but do not establish universal superiority or deployment
+readiness.
 
-The most informative next work is a parameter-matched, multi-seed study with paired
-uncertainty intervals and an untouched test split. Variants should isolate the offset
-loss, hazard loss, geometric route, and semantic residual, while separate tests
-measure forecast error, calibration, spatial agreement, and pseudo-teacher
-reliability. Frozen manifests and SHA-256 identifiers preserve the present evidence.
-In concise terms, Full E4 after Static E4 is numerically stronger overall than Static
-E8 at eight cumulative stage passes, and the separate Full E1 audit records positive
-aggregate score differences when the joint dynamic pathway is enabled.
+Future work should evaluate parameter- and compute-matched variants over multiple
+random seeds and an untouched test split. Separate ablations of the trajectory loss,
+hazard loss, geometric route, and semantic residual would clarify their individual
+effects. Class-level confusion analysis, calibrated trajectory metrics, spatial
+agreement with interaction regions, and systematic evaluation of pseudo-label
+quality would provide a more complete account of when and why motion-guided routing
+is effective. Within the present study, however, the results show that incorporating
+forecast-supervised whole-body routing can improve aggregate multi-horizon action
+anticipation relative to the Static baseline.

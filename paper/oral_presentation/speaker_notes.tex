@@ -103,8 +103,8 @@ central idea is to predict where the person's body is likely to move and use tha
 forecast to decide where the video model should look in the already observed frames.
 I call the final system Skeleton Future Anticipation, or \SFA.
 
-The main result compares two frozen system endpoints on the same 612-annotation
-validation split after eight cumulative stage passes. Full E4 is higher than
+The main result compares two fixed system endpoints on the same 612-annotation
+validation split after eight cumulative training epochs. Full E4 is higher than
 Static E8 in overall Top-1, Top-5, and mean recall, and in ten of the twelve
 combinations of four horizons and three metrics. I also perform a separate paired
 inference intervention on one fixed checkpoint to test whether the learned dynamic
@@ -340,10 +340,10 @@ remains the final task.
 
 \Slide{13}{Experimental contract and fairness boundary}{2:00}
 
-The headline aligns cumulative stage passes. Static E8 is an eight-epoch Static
+The headline aligns cumulative training epochs. Static E8 is an eight-epoch Static
 run with observed-motion routing, square-root balanced sampling, and a first-epoch
 X3D freeze. Full E4 transfers Static E4 and then trains four Full epochs with future
-losses and dynamic routes. Both therefore contain eight cumulative stage passes.
+losses and dynamic routes. Both therefore contain eight cumulative training epochs.
 
 Both use the same frozen split, vocabulary, prototypes, seed, precision, batch size,
 DINOv2 revision, and X3D-S initialization. Each reported Full epoch contains 292
@@ -354,7 +354,7 @@ The reporting rule was adopted retrospectively for that purpose; Full E4 was not
 selected by validation score.
 It still does not match FLOPs or isolate one variable because the stage recipes,
 sampling, X3D schedule, auxiliary losses, and initialization differ. The defensible
-claim is therefore system level: at equal cumulative stage count, the frozen Full
+claim is therefore system level: at equal cumulative epoch count, the fixed Full
 recipe performs better overall than the frozen Static E8 recipe. I do not assign the
 entire gap to one module or imply equal compute. Matched-recipe multi-seed variants
 remain the appropriate follow-up.
@@ -380,7 +380,7 @@ objectives, so their loss values are retained for provenance rather than ordered
 a fair performance comparison.
 
 \cue{Pause after each overall delta. Repeat that both endpoints contain eight
-cumulative stage passes.}
+cumulative training epochs.}
 
 \Slide{15}{Horizon-resolved aligned-stage result}{2:00}
 
@@ -482,7 +482,7 @@ references remain in the report and backup slide.}
 
 Four boundaries matter. The study uses one seed, so it has no empirical variance or
 confidence interval. The validation split was repeatedly inspected during
-development. Static and Full have the same cumulative stage count in the primary
+development. Static and Full have the same cumulative epoch count in the primary
 comparison, but their recipes and FLOPs differ, so this is not a component ablation
 or compute-matched study. Finally, future pose comes from a pseudo-teacher and may
 carry systematic errors under occlusion or unusual views.
@@ -499,12 +499,12 @@ an apology.}
 \Slide{21}{Conclusion}{1:30}
 
 The final result has three numbers worth remembering. Full is positive in ten of
-twelve horizon--metric cells after eight cumulative stage passes. Overall Top-1
+twelve horizon--metric cells after eight cumulative training epochs. Overall Top-1
 rises by 1.35 percentage points versus Static E8. In the separate paired Full E1
 audit, enabling the dynamic route adds 0.44 points in overall mean recall.
 
 These results support the central design idea: a future-motion forecast can serve as
-a useful internal routing signal. At aligned cumulative stage count, Full is stronger
+a useful internal routing signal. At aligned cumulative epoch count, Full is stronger
 overall and improves Top-1 and Top-5 at every horizon. Mean recall is slightly lower
 at one and two seconds, so the result is not uniform across every class-sensitive
 horizon metric. It does not claim equal FLOPs, universal superiority, or a multi-seed
@@ -531,14 +531,14 @@ question is asked.}
 
 \subsection*{Question 1: Is Full versus Static a fair comparison?}
 
-\textbf{Short answer.} Static E8 and Full E4 each contain eight cumulative stage
-passes, so the primary comparison removes the earlier twelve-versus-eight mismatch.
+\textbf{Short answer.} Static E8 and Full E4 each contain eight cumulative training
+epochs, so the primary comparison removes the earlier twelve-versus-eight mismatch.
 This reporting rule was adopted retrospectively, and E4 was not selected by validation
 score.
-It is still not a compute-matched component ablation because the stages differ in
+It is still not a compute-matched component ablation because the recipes differ in
 sampling, auxiliary objectives, and X3D schedules, and their FLOPs were not equated.
 I therefore claim that the integrated Full recipe performs better overall at aligned
-cumulative stage count. I do not attribute the whole gain to one module. The
+cumulative epoch count. I do not attribute the whole gain to one module. The
 follow-up should match measured compute and repeat both recipes across seeds.
 
 \textbf{Backup.} Slide 13 gives the contract; slide 20 gives the matched follow-up.
@@ -636,7 +636,7 @@ measures utility. The paired alpha intervention is the relevant behavioral test.
   training diagnostics every time they are mentioned.
   \item \textbf{Numbers:} use percentage points for differences. Say ``higher mean
   recall is better.'' Do not compare composite losses across Static and Full.
-  \item \textbf{Fairness:} volunteer that cumulative stage count is matched but
+  \item \textbf{Fairness:} volunteer that cumulative epoch count is matched but
   FLOPs and recipes are not. This prevents an examiner from having to uncover it.
   \item \textbf{Visual delivery:} face the audience after pointing; do not read the
   charts. Use the cursor only to identify a bar, cell, or pathway.
