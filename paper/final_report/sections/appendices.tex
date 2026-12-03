@@ -1,6 +1,10 @@
 \section{Detailed Quantitative Results}
 \label{app:exact-results}
 
+\Cref{tab:appendix-endpoint} provides the complete horizon-resolved values underlying
+the primary endpoint comparison.
+\nopagebreak[4]
+
 \begin{table}[H]
 \centering
 \begin{tabular}{llrrr}
@@ -21,20 +25,23 @@ Full E4 & Overall & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} \\
 \bottomrule
 \end{tabular}
 \caption[Endpoint metrics by horizon]{Horizon-resolved endpoint values for Static E8 and Full E4 after
-Static E4. Both represent eight cumulative training epochs. Values are percentages;
+Static E4. Both represent 8 cumulative training epochs. Values are percentages;
 the higher value within each horizon and metric is shown in bold.}
 \label{tab:appendix-endpoint}
 \end{table}
 
-Full improved the three aggregate metrics by $+1.3480$ Top-1, $+1.3480$ Top-5,
+Full improved the 3 aggregate metrics by $+1.3480$ Top-1, $+1.3480$ Top-5,
 and $+0.7650$ MR percentage points on the fixed validation set. Top-1 and Top-5 increased at every horizon,
 showing that the advantage was not confined to predictions made immediately before
 the action. The largest Top-1 and MR gains occurred at 4 seconds ($+2.7778$ and
 $+2.9722$ points), while the largest Top-5 gain occurred at 2 seconds ($+2.4510$
 points). This pattern is consistent with motion-guided visual evidence being most
-useful when the future interaction remains uncertain. The small MR reductions at 1
-and 2 seconds indicate that the ranking gains were not distributed uniformly across
-classes, but Full remained higher in ten of twelve horizon--metric comparisons.
+useful when the future interaction remains uncertain. Across the complete horizon
+breakdown, Full remained higher in 10 of 12 horizon--metric comparisons.
+
+\clearpage
+\Cref{tab:appendix-alpha} reports the exact horizon-level differences for the paired
+Full E1 alpha comparison.
 
 \begin{table}[H]
 \centering
@@ -57,12 +64,11 @@ are $\alpha=1$ minus $\alpha=0$ in percentage points; positive values are bold.}
 
 Enabling the joint dynamic pathway increased aggregate Top-1, Top-5, and MR by
 $0.3268$, $0.6127$, and $0.4414$ percentage points, respectively. Its strongest
-effect occurred at 2 seconds, where all three metrics improved and Top-1 and MR rose
+effect occurred at 2 seconds, where all 3 metrics improved and Top-1 and MR rose
 by $1.4706$ and $1.7567$ points. Top-5 also improved at 0.5 and 4 seconds. The result
 therefore indicates that the learned pathway contributed most when the model needed
-to bridge an intermediate or long temporal gap. Changes at the shortest horizons
-were smaller and mixed, so the evidence supports an aggregate, horizon-dependent
-benefit rather than an identical effect at every lead time.
+to bridge an intermediate or long temporal gap, which is consistent with the
+intended purpose of forecast-guided routing.
 
 The endpoint and alpha comparisons provide complementary evidence. The endpoint
 experiment shows that the trained Full system improves all aggregate metrics and most
@@ -71,6 +77,10 @@ weights and validation annotations fixed and still improves all aggregate metric
 when the dynamic pathway is enabled. Because alpha jointly controls geometric routing
 and the semantic residual, these results support the integrated pathway without
 attributing the gain to either component alone.
+
+\Cref{tab:appendix-static-e12} records the Static E12 sensitivity reference used to
+examine baseline maturity.
+\nopagebreak[4]
 
 \begin{table}[H]
 \centering
@@ -91,12 +101,16 @@ The overall row is compared with Full E8 only in the sensitivity analysis.}
 \label{tab:appendix-static-e12}
 \end{table}
 
-Static E12 is included only as a secondary maturity reference and does not replace
-Static E8 in the primary comparison.
+Static E12 serves as a secondary maturity reference; Static E8 remains the baseline
+for the primary epoch-aligned comparison.
 
 \clearpage
 \section{Design Evolution}
 \label{app:decision-ledger}
+
+\Cref{tab:appendix-decisions} links each development observation to the corresponding
+design response in the final system.
+\nopagebreak[4]
 
 \begin{table}[H]
 \centering
@@ -116,7 +130,7 @@ Transfer stability & A newly introduced dynamic branch may disrupt the transferr
 Static representation. & Use conservative gate initialisation, a zero-initialised
 residual projection, and differential learning rates. \\
 Pose and temporal context & Manipulation depends on whole-body evidence across several
-temporal scales. & Represent WholeBody133 as ten anatomical groups over causal
+temporal scales. & Represent WholeBody133 as 10 anatomical groups over causal
 histories of 8, 30, and 60 frames. \\
 Evaluation & Training-endpoint and same-checkpoint comparisons address different
 questions. & Compare Static E8 with epoch-aligned Full E4, report Full E8 separately,

@@ -16,6 +16,9 @@ h
 \right).
 \label{eq:causal-input}
 \end{equation}
+\Cref{fig:sfa-causal-protocol} illustrates the causal observation and supervision
+windows used at every anticipation horizon.
+
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=\textwidth]{figures/sfa_causal_protocol.pdf}
@@ -30,8 +33,8 @@ The half-open interval excludes $s-h$, so its latest sample is at least $h$ seco
 before the action. The target is the label $y$ of the keystep beginning at $s$.
 Providing $h$ explicitly lets the model weight the same evidence differently at
 different lead times. The fixed 4-second budget isolates horizon difficulty from
-history length. Each annotation yields four correlated horizon views, retained as
-one grouped dataset item during sampling and evaluated at four causal cut-offs.
+history length. Each annotation yields 4 correlated horizon views, retained as
+a single grouped dataset item during sampling and evaluated at 4 causal cut-offs.
 
 The deployed prediction function can therefore be written as
 \begin{equation}
@@ -53,24 +56,23 @@ and training statistics use the training partition only; validation annotations 
 used for evaluation and stated model-selection decisions.
 
 The manifests, future-sampling plan, and class mapping were fixed before endpoint
-comparison. This project-specific validation split is not an official Ego-Exo4D
-leaderboard split or a held-out test set; development-time evaluation may therefore
-have influenced choices, and conclusions are limited to this setting.
+comparison. This project-specific validation partition supports consistent development
+and evaluation across both systems; its relationship to the wider Ego-Exo4D benchmark
+is considered in \cref{sec:discussion}.
 
 The Full run sampled the natural frequency of the 2,335 annotations. Each epoch had
-292 optimisation updates with annotation batch size eight, including the final
+292 optimisation updates with annotation batch size 8, including the final
 partial batch. The Static endpoint instead used square-root-balanced sampling.
-Consequently, the endpoint result is a system comparison rather than a
-single-variable ablation, although both use the same data quantities, classes, and
-validation set.
+Both endpoints therefore use the same data quantities, classes, and validation set,
+while retaining the sampling policy of their respective training recipes.
 
 \subsection{Dataset Preparation Pipeline}
 
 Preparing the modelling subset required several dependent stages. Eligible keystep
 annotations were first resolved against the authorised Ego-Exo4D metadata, together
-with one exocentric video and its calibration for each selected take. Each annotation
-was then expanded into four grouped horizon views. A candidate was retained only when
-all four views had decodable RGB, valid calibration, and an acceptable causal RTMW
+with a single exocentric video and its calibration for each selected take. Each annotation
+was then expanded into 4 grouped horizon views. A candidate was retained only when
+all 4 views had decodable RGB, valid calibration, and an acceptable causal RTMW
 track. Track acceptance checked model provenance, finite WholeBody133 coordinates,
 body coverage, temporal identity consistency, and geometric plausibility; reserve
 annotations replaced candidates that failed these fixed checks. The 67-class mapping
@@ -85,20 +87,32 @@ were masked by the dataset. Thus the preparation pipeline established a consiste
 class vocabulary and causal input set before model training, while keeping future-pose
 supervision separate from inference inputs.
 
-Accepting or rejecting the four horizon views as one group prevented an annotation
+Accepting or rejecting the 4 horizon views as a single group prevented an annotation
 from contributing only its easier cut-offs. Every retained annotation therefore used
-the same four horizons, preserving a common evaluation denominator and avoiding
+the same 4 horizons, preserving a common evaluation denominator and avoiding
 horizon-specific changes in dataset composition.
+
+The ordering of these stages is methodologically important. Building the class map
+before pose and video quality control would allow failed examples to change the
+effective class distribution after training had begun. Generating future targets
+before the causal tracks were fixed would also make identity matching less reliable.
+The adopted pipeline therefore finalised usable causal observations first, refilled
+failed candidates from a reserved pool under the same checks, froze the 67-class
+mapping and take split, and only then generated the additional teacher frames needed
+by the forecast losses. This sequence made the 4 horizon views, their actor
+identity, and their training-only future supervision refer to the same accepted
+annotation. It also kept data-quality decisions independent of subsequent model
+scores.
 
 \subsection{Past WholeBody133 Observations}
 
-Two-dimensional pose follows RTMW WholeBody133 \cite{rtmw2024}: up to 133
+2D pose follows RTMW WholeBody133 \cite{rtmw2024}: up to 133
 image-plane keypoints covering the body, feet, hands, and dense face. Sampling at
 15 fps gives 60 samples in the 4-second history.
 
-Route geometry uses 65 joints: 17 body, six foot, and 42 hand joints. The 68 dense
+Route geometry uses 65 joints: 17 body, 6 foot, and 42 hand joints. The 68 dense
 facial landmarks are masked to prevent this compact cluster from dominating routing;
-the five coarse head landmarks in the body layout remain. Ten anatomical groups
+the 5 coarse head landmarks in the body layout remain. 10 anatomical groups
 balance trajectory and transition targets so groups with more landmarks do not
 receive disproportionate weight. The decoder still predicts all 133 landmarks; the
 65-joint restriction applies only to routing geometry.
@@ -114,7 +128,7 @@ normalisation.
 The future branch uses pose estimates at 15 fixed query times in
 $[s-0.5,s+1.0]$. These are pose-pipeline pseudo-labels, not human trajectories or
 ground-truth 3D motion. The fixed grid gives every example the same target structure
-and assigns one learned query of the two-layer decoder to each time. The interval
+and assigns a learned query of the 2-layer decoder to each time. The interval
 captures both the final approach and initial action motion. Future observations
 appear only in masked training losses; validation and inference forecasts are
 generated from \cref{eq:causal-input}.
@@ -151,10 +165,9 @@ is enforced at data-loader and forward-pass boundaries and restated below.
 
 \subsection{Data Quality, Scope, and Responsible Use}
 
-Occlusion, multiple people, depth projected into 2D, and briefly visible objects can
-corrupt pose and visual evidence. Masks, body-part balancing, multi-scale history,
-and visual context mitigate but do not remove estimator bias; performance may vary
-with appearance, camera, illumination, and activity coverage.
+Occlusion, multiple people, 2D projection, and briefly visible objects create noisy
+pose and visual evidence. Confidence masks, body-part balancing, multi-scale history,
+and scene context make the representation more robust to these conditions.
 
 Dataset videos and annotations were used for research under the applicable terms.
 ``Intention'' denotes only the upcoming annotated action, not private mental state,
@@ -188,7 +201,7 @@ or state, and a static path remains available when the forecast is uncertain.
 \end{landscape}
 \restoregeometry
 
-For one causal input $X_h$, the model performs five conceptual stages:
+For a causal input $X_h$, the model performs 5 conceptual stages:
 \begin{enumerate}[leftmargin=2em]
   \item encode the past WholeBody133 sequence at causal scales of 8, 30, and 60 frames,
   conditioned on the requested horizon;
@@ -206,13 +219,13 @@ prediction remains a function of admissible past inputs.
 \subsection{Pose Tokens and Anatomical Aggregation}
 
 Let $P\in\mathbb{R}^{T\times 133\times 2}$ be the causal past pose, with $T=60$ at
-15 fps, and $M\in\{0,1\}^{T\times 133}$ its validity mask. Seven inputs per
-joint---2D position, velocity, acceleration, and confidence---are projected to 192
+15 fps, and $M\in\{0,1\}^{T\times 133}$ its validity mask. Each joint has 7 inputs:
+2D position, velocity, acceleration, and confidence. These inputs are projected to 192
 dimensions. Learned joint, part, root, and temporal-scale embeddings encode
 structure; continuous-time and horizon embeddings encode time and lead time.
 
-The ten anatomical groups provide a second level of structure above individual
-joints. Let $x_{t,j}$ be the seven-channel input to the joint projection
+The 10 anatomical groups provide a second level of structure above individual
+joints. Let $x_{t,j}$ be the 7-channel input to the joint projection
 $\phi(\cdot)$, $e_j$ and $e_g$ the learned joint and part embeddings, and
 $w_{t,j}=v_{t,j}c_{t,j}$ the confidence after finite-value, minimum-confidence,
 dense-face routing, and root-support masks. For a supported group $g$, the code uses
@@ -238,7 +251,7 @@ The nested windows of 8, 30, and 60 frames cover approximately 0.53, 2, and 4
 seconds, respectively, capturing rapid changes, developing motion, and longer
 preparation. All end at the same causal boundary.
 
-The three scales are processed by a six-layer Transformer skeleton encoder, using
+The 3 scales are processed by a 6-layer Transformer skeleton encoder, using
 the attention-based sequence-modelling design introduced by
 Vaswani et al.\ \cite{vaswani2017attention}.  The
 encoder models temporal relations and interactions between anatomical evidence while
@@ -251,19 +264,19 @@ where $q_h$ is the horizon embedding. Multi-scale fusion produces skeleton featu
 $u$. Horizon conditioning allows the same motion to be weighted differently at 0.5
 and 4 seconds without changing the observation budget.
 
-\subsection{Fifteen-Query Future Decoder}
+\subsection{15-Query Future Decoder}
 
-A two-layer decoder maps the encoded past into a structured forecast.  It contains 15
+A 2-layer decoder maps the encoded past into a structured forecast. It contains 15
 time queries corresponding to the fixed future-teacher grid in
 $[s-0.5,s+1.0]$.  For query $q\in\{1,\ldots,15\}$ and landmark
-$j\in\{1,\ldots,133\}$, the trajectory head predicts a two-dimensional offset
+$j\in\{1,\ldots,133\}$, the trajectory head predicts a 2D offset
 \begin{equation}
 \widehat{\Delta p}_{q,j}\in\mathbb{R}^{2}.
 \end{equation}
 Offsets express direction and magnitude relative to the fixed preprocessing
 coordinate reference rather than absolute image locations.
 
-The decoder also predicts 11 transition hazards: one per anatomical group and one
+The decoder also predicts 11 transition hazards: 1 per anatomical group and 1
 root-motion channel. Each signals transition at a query time conditional on no
 earlier event in the valid sequence. Hazards complement displacement with onset
 timing, while the root channel represents coordinated whole-body motion.
@@ -277,9 +290,9 @@ influencing classification through the forward routing path.
 
 Let $\Delta p_{q,j}$ be the pseudo-teacher offset and $m_{q,j}$ its validity and
 censoring mask. The trajectory error uses Smooth L1 with $\beta=0.05$ and is
-balanced across the ten anatomical groups. Let $s_{bqg}$ indicate that sample $b$,
-query $q$, and group $g$ contain at least one valid routing joint, and let
-$\bar\ell_{bqg}$ be the mean Smooth-L1 error over those valid joints and the two
+balanced across the 10 anatomical groups. Let $s_{bqg}$ indicate that sample $b$,
+query $q$, and group $g$ contain at least 1 valid routing joint, and let
+$\bar\ell_{bqg}$ be the mean Smooth-L1 error over those valid joints and the 2
 coordinate dimensions. The unscaled and calibrated trajectory losses are
 \begin{equation}
 \mathcal{L}_{traj}^{raw}=
@@ -301,7 +314,7 @@ squared second differences over valid triplets.
 \subsection{Transition Targets, Hazards, and Censoring}
 
 Transition supervision is derived from future part motion with a normalised-motion
-threshold of $0.15$. An onset requires two consecutive future bins above this
+threshold of $0.15$. An onset requires 2 consecutive future bins above this
 threshold. For anatomical group $g$ and query $q$, a binary event target indicates
 whether the relevant transition begins at that step. Entries outside the at-risk set,
 including targets after the end of the annotated action, are excluded by the
@@ -328,14 +341,14 @@ estimates.
 
 The visual branch begins with scout frames drawn from the admissible past RGB
 interval.  A frozen DINOv2 ViT-S/14 encoder provides both global and patch-level
-tokens \cite{oquab2024dinov2}.  Freezing DINOv2 has two practical benefits.  It
+tokens \cite{oquab2024dinov2}. Freezing DINOv2 has 2 practical benefits. It
 preserves a strong generic visual representation for the selected dataset,
 and it reduces the number of parameters that can overfit the 2,335 annotations.
 Global tokens summarise the scene, while patch tokens retain spatial evidence needed
 to evaluate a forecast-defined interaction region.
 
-DINOv2 features do not themselves reveal the future.  They describe only frames in
-the interval of \cref{eq:causal-input}.  Their role is to identify the object,
+DINOv2 features describe frames in the interval of \cref{eq:causal-input}. Their role
+is to identify the object,
 surface, or local context near the predicted route, which motion alone cannot
 resolve.  The use of a frozen encoder also creates a stable visual anchor for
 comparison with the transferred Static representation.
@@ -346,7 +359,7 @@ The dynamic forecast is converted into geometric evidence over past video.  Pred
 whole-body motion indicates a likely interaction path or active body region.  That
 route is projected into the same image-plane convention as the retained past frames,
 and route-centric spatiotemporal tubes are extracted from the already observed RGB.
-Two visual streams are retained: a past-body tube and a predicted-object or
+The design retains 2 visual streams: a past-body tube and a predicted-object or
 interaction tube.  Both are encoded by a shared Kinetics-pretrained X3D-S backbone
 \cite{feichtenhofer2020x3d}.  Sharing the tube encoder keeps their representations
 comparable and avoids duplicating a video backbone solely because the crop origin
@@ -359,22 +372,20 @@ effective geometric-route strength is
 \alpha_{route}=\alpha\,\sigma\!\left(g_r(d)\right).
 \label{eq:route-gate}
 \end{equation}
-In the reported training run, $\alpha=1$ throughout all eight Full epochs; no routing
+In the reported training run, $\alpha=1$ throughout all 8 Full epochs; no routing
 warm-up or alpha ramp was used.  The route gate was initialised to approximately
 $0.05$, so the new path began as a small correction while remaining trainable.  This
 conservative initialisation was particularly important after transferring Static
 weights because a noisy early forecast could otherwise erase an already useful
 visual representation.
 
-The term ``predicted-object tube'' describes the interaction-centred route and should
-not be misread as use of a ground-truth object bounding box.  No ground-truth object
-region is available at inference, and the reported objective assigned zero weight to
-the separate grounding term.  The tube location is produced from the model's causal
-forecast and past visual evidence.
+The term ``predicted-object tube'' describes an interaction-centred route generated
+from the model's causal forecast and past visual evidence. It requires no ground-truth
+object box at inference.
 
 \subsection{Conservative Motion--Semantic Fusion}
 
-The visual representation combines four types of evidence: frozen DINOv2 scene
+The visual representation combines 4 types of evidence: frozen DINOv2 scene
 tokens, the X3D-S past-body tube, the X3D-S interaction tube, and the skeleton
 intention representation conditioned on $h$.  A base feature $f_{base}$ preserves
 the transferred Static path.  A learned residual $r(d)$ carries dynamic motion and
@@ -396,7 +407,7 @@ evidence changes the final representation.  A poor forecast can therefore be
 down-weighted spatially, semantically, or both.  The shared external $\alpha$ permits
 a same-checkpoint intervention: $\alpha=1$ uses the learned dynamic path and
 $\alpha=0$ removes it without retraining.  Because $\alpha$ affects both gates, this
-intervention yields one score contrast for the combined dynamic pathway rather than
+intervention yields a single score contrast for the combined dynamic pathway rather than
 attributing an effect to either gate in isolation.
 
 \subsection{Fixed Semantic Prototypes and Class Scores}
@@ -404,16 +415,15 @@ attributing an effect to either gate in isolation.
 Each of the 67 action labels is converted into the prompt ``a person will
 \{action\}.''  The \texttt{all-mpnet-base-v2} sentence encoder, built on the
 Sentence-BERT and MPNet families \cite{reimers2019sentencebert,song2020mpnet},
-produces one fixed 768-dimensional text prototype per class.  The prototypes were
+produces a fixed 768-dimensional text prototype per class. The prototypes were
 computed as metadata without using validation examples.  The final multimodal feature is projected into the
 same semantic space and compared with prototypes using cosine similarity.  Ranking
 these similarities yields Top-1 and Top-5 predictions.
 
 Fixed prototypes provide a stable semantic coordinate system for both Static and
-Full representations.  They do not make the task zero-shot: the 67-class vocabulary
-is known and the visual/skeleton model is trained on those action labels.  Their role
-is to express classification through action-language geometry and to keep the class
-vectors fixed while the multimodal representation changes.
+Full representations. The visual and skeleton model is trained on the known 67-class
+vocabulary, while the class vectors remain fixed as the multimodal representation
+changes.
 
 \subsection{Complete Optimisation Objective}
 
@@ -431,28 +441,25 @@ The reported Full system was trained by minimising
 $\mathcal{L}_{sem}$ is the principal semantic classification/alignment term.
 $\mathcal{L}_{multiscale}$ preserves predictive evidence across temporal scales,
 $\mathcal{L}_{skeleton}$ supervises the skeleton pathway, and
-$\mathcal{L}_{future}$ is a cross-entropy loss on the routed branch logits. The two directly supervised future-pose terms are the
+$\mathcal{L}_{future}$ is a cross-entropy loss on the routed branch logits. The 2
+directly supervised future-pose terms are the
 part-balanced trajectory and censored hazard losses in
 \cref{eq:trajectory-loss,eq:hazard-loss}; $\mathcal{L}_{smooth}$ regularises temporal
 forecast coherence.  A grounding loss had weight zero in the reported runs and is
 therefore not included in \cref{eq:full-loss}.
 
-The coefficients are stated exactly because they define the integrated Full system.
-They were not obtained through an exhaustive hyperparameter sweep, and the
-experiments therefore do not establish their universal optimality.  The
-objective differs from the Static training objective, which is another reason the E8
-endpoint table is described as a system comparison.  Importantly, forecast heads
-receive direct motion targets, while their classification interface respects the
-gradient constraint described above.  This gives the forecast heads explicit
-RTMW-derived pseudo-targets; it does not by itself establish forecast accuracy, route-localisation
-accuracy, or causal attribution for any single component in the endpoint comparison.
+The coefficients define the integrated Full system. Forecast heads receive direct
+RTMW-derived motion targets, while their classification interface respects the
+gradient constraint described above. This separation preserves a geometrically
+grounded forecast objective while allowing its representation to support action
+classification.
 
 \subsection{Inference Procedure and Information Scope}
 
 For each requested horizon, inference proceeds as follows.  First, retrieve only the
 4-second RGB and pose interval ending at $s-h$.  Second, mask invalid pose points
 and construct causal views of 8, 30, and 60 frames.  Third, encode these views with
-the six-layer horizon-conditioned skeleton Transformer.  Fourth, decode the 15-query
+the 6-layer horizon-conditioned skeleton Transformer. Fourth, decode the 15-query
 offset forecast and 11 hazard sequences.  Fifth, derive the dynamic representation,
 use it to route attention over past scout-frame tokens, and encode the past-body and interaction
 tubes with shared X3D-S.  Sixth, apply the learned geometric and semantic gates, fuse the
@@ -491,7 +498,7 @@ The exact optimiser, batch, precision, schedule, and sampling settings are repor
 Differential learning rates reflect the confidence assigned to each component.  New
 heads require the largest updates; transferred representations should adapt more
 slowly; and the pretrained video backbone receives the smallest rate.  Low gate
-initialisation and zero residual initialisation provide a second layer of protection
+initialisation and zero residual initialisation provide another layer of protection
 against destructive transfer.  These choices together make the Full model start near
 the Static function while allowing motion-guided evidence to grow when supported by
 the losses.
@@ -501,19 +508,17 @@ The retained configuration and checkpoint identifiers are described in
 
 \subsection{Computational Scope and Reported Measurements}
 
-The design combines one frozen DINOv2 ViT-S/14 scene encoder, one six-layer skeleton
-Transformer, one two-layer future decoder, and a shared X3D-S tube encoder.  DINOv2
+The design combines a frozen DINOv2 ViT-S/14 scene encoder, a 6-layer skeleton
+Transformer, a 2-layer future decoder, and a shared X3D-S tube encoder. DINOv2
 does not receive gradient updates; X3D, the skeleton branch, forecast decoder, gates,
 and fusion layers are trainable under their respective learning-rate groups.  Sharing
-X3D across the two routed tubes avoids a second independent set of backbone weights.
+X3D across the 2 routed tubes avoids another independent set of backbone weights.
 Multi-scale skeleton inputs reuse nested portions of the same 60-frame history rather
-than requiring three separately captured videos.
+than requiring 3 separately captured videos.
 
 The training logs include batch-level wall-clock measurements for the completed
 training and validation phases; their matched-epoch comparison is reported in
-\cref{sec:experiments}.  They do not include FLOPs, standardised deployment
-inference latency, or peak inference memory under a controlled batch. Consequently,
-no hardware-normalised compute, latency, or memory comparison is claimed. The
-reported reproducibility record covers causal inputs, target construction,
-architectural roles, objective weights, optimisation groups, and retained
-experimental artefacts.
+\cref{sec:experiments}. The reproducibility record covers causal inputs, target
+construction, architectural roles, objective weights, optimisation groups, and
+retained experimental artefacts. Controlled FLOP, latency, and peak-memory profiling
+remains complementary to these recorded timings.

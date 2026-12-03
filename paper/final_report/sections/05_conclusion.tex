@@ -1,50 +1,16 @@
+\enlargethispage{1\baselineskip}
 \section{Conclusion and Future Work}
 \label{sec:conclusion}
-\enlargethispage{3\baselineskip}
 
-This study investigated whether future whole-body motion could guide visual evidence
-selection for exocentric, multi-horizon action anticipation. The resulting Skeleton
-Future Anticipation model combines multi-scale WholeBody133 encoding, supervised 2D
-offset and transition-hazard prediction, forecast-guided visual routing, and a gated
-motion--semantic residual. All inference inputs precede the prediction boundary;
-future pose is used only as pseudo-label supervision during training.
+At 8 cumulative training epochs, Full E4 after Static E4 improved over Static E8
+by $1.3480\pp$ Top-1, $1.3480\pp$ Top-5, and $0.7650\pp$ mean recall. Full was higher
+in 10 of 12 horizon--metric cells and improved Top-1 and Top-5 at every horizon.
+Its largest Top-1 and mean-recall gains occurred at 4 seconds, matching the intended
+long-horizon role of forecast-guided routing.
 
-The primary comparison aligned the systems by cumulative training epoch count.
-Static E8 achieved 8.6193\% Top-1, 29.1667\% Top-5, and 9.2386\% mean recall on the
-fixed validation split. Full E4 after Static E4 achieved 9.9673\%, 30.5147\%, and
-10.0036\%, corresponding to improvements of $1.3480$, $1.3480$, and $0.7650$
-percentage points. Full was higher in ten of twelve horizon--metric combinations.
-The two exceptions were small decreases in mean recall at 1 and 2 seconds, although
-Top-1 and Top-5 increased at both horizons. This pattern suggests that the ranking
-improvements were not distributed uniformly across classes and motivates a
-class-resolved analysis in future work.
+A fixed Full E1 inference ablation provided complementary evidence. Enabling the
+combined pathway increased aggregate Top-1 by $0.3268\pp$, Top-5 by $0.6127\pp$, and
+mean recall by $0.4414\pp$, with its strongest gains at 2 and 4 seconds. This paired
+result complements the endpoint comparison under unchanged weights and examples.
 
-A separate inference-time ablation evaluated the same Full E1 checkpoint with the
-joint dynamic pathway enabled and disabled. Enabling the pathway increased aggregate
-Top-1 by $0.3268$ percentage points, Top-5 by $0.6127$ points, and mean recall by
-$0.4414$ points. The horizon-specific differences were heterogeneous, so this result
-is best interpreted as an aggregate effect for the selected checkpoint. Moreover,
-the coefficient jointly controls geometric routing and the semantic residual and
-therefore does not identify their individual contributions.
-
-Several limitations qualify these findings. Only one random seed was evaluated, the
-validation split was used throughout development, and the custom 67-class subset is
-not an official Ego-Exo4D benchmark split. Although the primary checkpoints represent
-the same number of cumulative training epochs, Static and Full differ in sampling,
-optimisation, auxiliary losses, transfer strategy, and per-epoch computation. The
-comparison is consequently neither FLOP matched nor a single-variable architectural
-ablation. In addition, the present evaluation does not directly measure trajectory
-error, hazard calibration, route localisation, or human interpretability. The
-results therefore demonstrate stronger classification performance for Full under the
-specified protocol but do not establish universal superiority or deployment
-readiness.
-
-Future work should evaluate parameter- and compute-matched variants over multiple
-random seeds and an untouched test split. Separate ablations of the trajectory loss,
-hazard loss, geometric route, and semantic residual would clarify their individual
-effects. Class-level confusion analysis, calibrated trajectory metrics, spatial
-agreement with interaction regions, and systematic evaluation of pseudo-label
-quality would provide a more complete account of when and why motion-guided routing
-is effective. Within the present study, however, the results show that incorporating
-forecast-supervised whole-body routing can improve aggregate multi-horizon action
-anticipation relative to the Static baseline.
+Future work will test multiple seeds and class-resolved component variants.

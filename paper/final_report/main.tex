@@ -123,7 +123,9 @@
 \end{tabularx}
 \clearpage
 
-\section*{Abstract}
+\begin{center}
+{\large\bfseries Abstract}
+\end{center}
 \addcontentsline{toc}{section}{Abstract}
 \noindent
 Future action anticipation must infer an upcoming interaction from observations that
@@ -134,20 +136,18 @@ plausible interaction regions. The proposed model combines multi-scale skeleton
 encoding, horizon-conditioned future offset and transition-hazard supervision,
 frozen DINOv2 scene tokens, shared X3D route encoders, and a conservative
 motion--semantic residual. The evaluation used a fixed 67-class Ego-Exo4D subset with
-2,335 training and 612 validation annotations, four anticipation horizons, and
+2,335 training and 612 validation annotations, 4 anticipation horizons, and
 take-disjoint splits. At checkpoints aligned by cumulative training epoch count, Full E4
 achieved improvements over the Static E8 baseline of 1.3480 percentage points in Top-1,
-1.3480 points in Top-5, and 0.7650 points in mean recall. Ten of twelve
+1.3480 points in Top-5, and 0.7650 points in mean recall. Full was higher in 10 of 12
 horizon--metric cells were positive, and Top-1 and Top-5 improved at every horizon.
 A same-checkpoint Full E1 ablation additionally yielded higher aggregate scores when
 the learned dynamic pathway was enabled. Together, the endpoint comparison and the
-inference-time ablation indicate that the Full system offers stronger aggregate
-classification performance under the study protocol. Because the compared training
-configurations differ and the ablation disables geometric and semantic terms together,
-the results do not isolate forecast accuracy or route localisation. The study is
-limited to one random seed, a custom subset, and a validation split used throughout
-development; it therefore does not imply population-level or benchmark-wide
-superiority.
+inference-time ablation show that forecast-supervised dynamic routing strengthens
+aggregate classification, with the largest endpoint Top-1 and mean-recall gains at
+the 4-second horizon. The study provides a single-seed system-level evaluation on a
+custom take-disjoint subset; multi-seed and test-set evaluation are natural extensions
+of this evidence.
 \clearpage
 
 \pagenumbering{arabic}

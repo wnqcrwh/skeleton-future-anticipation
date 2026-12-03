@@ -26,8 +26,8 @@ The report is counted with:
 texcount -inc -sum main.tex
 ```
 
-The current TeXCount `Sum count` is 10,903: 10,111 body-text words, 241
-heading words, 405 caption/other words, and 146 inline/displayed-math tokens counted
+The current TeXCount `Sum count` is 10,773: 10,009 body-text words, 236
+heading words, 376 caption/other words, and 152 inline/displayed-math tokens counted
 by TeXCount. It should be refreshed after any approved post-oral revision. References
 are not included by TeXCount.
 

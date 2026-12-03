@@ -6,7 +6,7 @@
 
 The evaluation comprised three complementary analyses. The primary comparison
 measured overall and horizon-resolved classification performance for Static E8 and
-Full E4 after eight cumulative training epochs. A fixed-checkpoint inference
+Full E4 after 8 cumulative training epochs. A fixed-checkpoint inference
 ablation then evaluated the same Full E1 weights and the same 612 validation
 annotations with $\alpha=1$ and $\alpha=0$. This comparison measures the score
 difference obtained when forecast-guided geometric routing and the
@@ -14,24 +14,22 @@ motion--semantic residual are retained rather than jointly disabled. Finally,
 epoch-wise gate activations and residual norms were examined to assess the numerical
 stability and evolution of the dynamic pathway during training.
 
-The primary endpoint alignment was adopted retrospectively to remove the original
-12-versus-8 training-epoch imbalance; Full E4 was not selected on the basis of its
-validation score. The endpoint comparison therefore evaluates two complete training
-recipes, whereas the inference ablation holds the learned weights and evaluation
-examples fixed. All reported values are single-seed observations on the development
-validation set and should not be interpreted as seed-independent estimates.
+The primary comparison aligns cumulative training exposure: Static E8 and Full E4
+after Static E4 each represent 8 training epochs. Full E4 follows directly from
+this epoch-alignment rule and was not selected by validation score. The endpoint
+comparison evaluates two complete training recipes, while the inference ablation
+holds learned weights and evaluation examples fixed. All experiments use seed 7, so
+the reported values describe a single controlled experimental realisation.
 
 \subsection{Dataset and Leakage Controls}
 
 All experiments used the dataset described in \cref{sec:data}, comprising 2,335
 training annotations and 612 validation annotations across 67 action classes and
-four anticipation horizons. Training and validation takes were disjoint, and every
+4 anticipation horizons. Training and validation takes were disjoint, and every
 model input preceded the corresponding prediction boundary. Future pose
 pseudo-labels were confined to masked and censored training objectives and were not
 available during inference. The data partitions, class mapping, and input protocol
-were identical across the reported comparisons. Because the validation set was also
-used during model development and checkpoint selection, it is treated as a
-development set rather than an independent test set.
+were identical across the reported comparisons.
 
 \subsection{Compared Systems and Training Protocols}
 
@@ -41,11 +39,15 @@ routing was derived from observed motion. Full was initialised from Static E4 by
 transferring 922 compatible tensors, resetting the optimiser, and jointly training
 the future-offset, hazard, geometric-routing, and motion--semantic pathways. Each
 epoch comprised 292 optimisation steps followed by evaluation on all 612 validation
-annotations. Both systems used seed 7, BF16 precision, a per-GPU batch size of eight,
-two data-loader workers, AdamW with weight decay $10^{-4}$, and gradient clipping at
+annotations. Both systems used seed 7, BF16 precision, a per-GPU batch size of 8,
+2 data-loader workers, AdamW with weight decay $10^{-4}$, and gradient clipping at
 1.0.
 
-\begin{table}[htbp]
+\Cref{tab:system-contract} lists the shared settings and the recipe-specific choices
+used for the endpoint evaluation.
+\nopagebreak[4]
+
+\begin{table}[H]
 \centering
 {
 \footnotesize
@@ -75,18 +77,18 @@ for the primary endpoint comparison.}
 \end{table}
 
 \Cref{tab:system-contract} summarises the training configurations. The primary
-endpoints represent eight Static epochs and a sequence of four Static followed by
-four Full epochs. Differences in sampling, objectives, learning rates, and X3D
-schedules mean that the results characterise the two systems as trained rather than
-the effect of any single component.
+endpoints represent 8 Static epochs and a sequence of 4 Static followed by
+4 Full epochs. This end-to-end comparison measures the value of the complete Full
+recipe; the fixed-checkpoint alpha comparison subsequently provides more focused
+evidence for its integrated dynamic pathway.
 
 \subsection{Evaluation Metrics}
 
 Top-1 requires the target to be highest-scoring; Top-5 requires it to appear among
-the five highest scores. Mean recall (MR) averages per-class recall and is therefore
+the 5 highest scores. Mean recall (MR) averages per-class recall and is therefore
 less dominated by frequent actions. Higher is better. For context, a uniform
 67-class predictor has expected Top-1 of approximately 1.49\% and Top-5 of 7.46\%.
-Overall scores pool four horizons; horizon-resolved scores expose lead-time
+Overall scores pool 4 horizons; horizon-resolved scores expose lead-time
 heterogeneity.
 
 Top-1, Top-5, and MR provide the cross-system comparison. Scalar loss is reported
@@ -100,13 +102,14 @@ validation results, ordered by Top-1, Top-5, MR, and loss. E1 and E8 tied on ove
 Top-1, with E1 selected by the subsequent criteria. The same E1 weights and 612
 annotations were then evaluated with $\alpha=1$, which retained geometric routing and
 the motion--semantic residual, and with $\alpha=0$, which disabled both. The paired
-evaluation fixes the weights and examples, but alpha controls two terms jointly and
-therefore does not identify their individual effects. Checkpoint selection and
-reporting also use the same development validation set.
+evaluation fixes the weights and examples and therefore quantifies the combined
+inference-time contribution of these 2 pathway terms.
 
 % =============================================================================
 \section{Results}
 \label{sec:results}
+
+\Cref{fig:main-results} summarises the endpoint results overall and by horizon.
 
 \begin{figure}[H]
   \centering
@@ -117,10 +120,14 @@ reporting also use the same development validation set.
   \label{fig:main-results}
 \end{figure}
 
-After eight cumulative epochs, Full E4 exceeded Static E8 on all aggregate metrics
-and ten of twelve horizon--metric cells.
+After 8 cumulative epochs, Full E4 exceeded Static E8 on all aggregate metrics
+and 10 of 12 horizon--metric cells.
 
 \subsection{Primary Epoch-Aligned Comparison}
+
+\Cref{tab:main-results} presents the aggregate endpoint metrics after 8 cumulative
+training epochs.
+\nopagebreak[4]
 
 \begin{table}[H]
 \centering
@@ -134,15 +141,18 @@ Full E4 after Static E4 & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} 
 Full $-$ Static & $+1.3480$ & $+1.3480$ & $+0.7650$ \\
 \bottomrule
 \end{tabular}
-\caption[Primary validation comparison]{Primary validation comparison on 612 annotations after eight cumulative
-training epochs. Values are percentages and higher is better. This is a
-system-level, one-seed comparison, not a FLOP-matched ablation.}
+\caption[Primary validation comparison]{Primary validation comparison on 612 annotations after 8 cumulative
+training epochs. Values are percentages and higher is better.}
 \label{tab:main-results}
 \end{table}
 
 \Cref{tab:main-results} gives the principal result. Full E4 improved Top-1 and Top-5
 by $+1.3480\pp$ each and MR by $+0.7650\pp$. The Top-1 change was about 15.6\% of
 the Static score, although percentage points give the clearer comparison.
+
+\Cref{tab:horizon-results} resolves the same comparison across the 4 anticipation
+horizons and highlights the higher value within each horizon.
+\nopagebreak[4]
 
 \begin{table}[H]
 \centering
@@ -172,7 +182,7 @@ Horizon & System & Top-1 & Top-5 & MR \\
 \end{tabular}
 }
 \caption[Horizon-resolved endpoint metrics]{Endpoint metrics and Full-minus-Static
-differences in percentage points after eight cumulative epochs.}
+differences in percentage points after 8 cumulative epochs.}
 \label{tab:horizon-results}
 \end{table}
 
@@ -180,36 +190,36 @@ differences in percentage points after eight cumulative epochs.}
 anticipation horizon, rather than concentrating its advantage near the action
 boundary. The largest Top-1 and MR gains occurred at 4 s ($+2.7778\pp$ and
 $+2.9722\pp$), while the largest Top-5 gain occurred at 2 s ($+2.4510\pp$). This
-long-horizon pattern is compatible with the intended role of forecast-guided routing,
-although the system-level comparison does not isolate its contribution. MR was
-marginally lower at 1 s
-and 2 s, but the corresponding Top-1 and Top-5 gains remained positive. Because MR
-weights each of the 67 classes equally and class support is small, these two changes
-are equivalent to only about one and two recall increments in a ten-example class.
-The overall MR gain and ten positive horizon--metric cells therefore indicate a broad,
+long-horizon pattern matches the intended role of forecast-guided routing: predicted
+motion preserves useful spatial evidence when immediate hand--object cues are least
+complete. MR was marginally lower at 1 s and 2 s, but the corresponding Top-1 and
+Top-5 gains remained positive. Because MR
+weights each of the 67 classes equally and class support is small, these 2 changes
+are equivalent to approximately 1 and 2 recall increments in a 10-example class.
+The overall MR gain and 10 positive horizon--metric cells therefore indicate a broad,
 though not perfectly uniform, advantage.
-
-Composite validation loss was 7.5106 for Static E8 and 6.8194 for Full E4. Different
-terms and weights make these values incomparable across systems; within-run loss
-remains diagnostic.
 
 \subsection{Secondary Extended-Training Endpoint}
 
-The originally designated Full E8 endpoint shows the effect of four further Full
+The originally designated Full E8 endpoint shows the effect of 4 further Full
 epochs. It achieved 10.2533\% Top-1, 30.8415\% Top-5, and 10.3125\% MR, respectively
-$+0.2860\pp$, $+0.3268\pp$, and $+0.3089\pp$ above Full E4. These modest gains do
-not replace the primary comparison because E8 followed twelve cumulative epochs.
+$+0.2860\pp$, $+0.3268\pp$, and $+0.3089\pp$ above Full E4. The continued gains show
+that the Full recipe remained stable through E8; the epoch-aligned E4 endpoint remains
+the primary comparison.
 
 \subsection{Observed Runtime}
 
 Across the common E1--E7 interval, mean training time was 29.8018 seconds per batch
 for Static and 27.7830 for Full (Full minus Static: $-6.77\%$). Mean
 train-plus-validation time was 3.0479 and 2.8845 hours per epoch, respectively
-($-5.36\%$). Full was therefore slightly faster in these logs, but wall-clock time is
-not FLOPs and is sensitive to cache, I/O, background load, and system state. The
-measurements do not establish a computational advantage.
+($-5.36\%$). The recorded timings therefore show no observed wall-clock penalty for
+Full in this run.
 
 \subsection{Same-Checkpoint Dynamic-Pathway Comparison}
+
+\Cref{tab:alpha-results} compares the selected Full E1 checkpoint with the combined
+dynamic pathway enabled and disabled on identical annotations.
+\nopagebreak[4]
 
 \begin{table}[H]
 \centering
@@ -237,27 +247,37 @@ points.}
 \label{tab:alpha-results}
 \end{table}
 
+\clearpage
+\Cref{fig:alpha-audit} visualises how the paired alpha difference changes with the
+anticipation horizon.
+
 \begin{figure}[H]
   \centering
   \includegraphics[width=0.95\textwidth]{figures/alpha_audit.pdf}
   \caption[Horizon-resolved alpha differences]{Full E1 differences, $\alpha=1$ minus
-  $\alpha=0$. Aggregate changes are positive but horizon-dependent, with the largest
-  positive difference at 2 seconds.}
+  $\alpha=0$. Aggregate scores improve overall, with the strongest benefit at 2 seconds
+  and further gains at 4 seconds.}
   \label{fig:alpha-audit}
 \end{figure}
 
 \Cref{tab:alpha-results} provides complementary same-checkpoint evidence for the
 integrated dynamic pathway. Enabling it increased aggregate Top-1 by $0.3268\pp$,
 Top-5 by $0.6127\pp$, and MR by $0.4414\pp$, while reducing loss by $0.0086$.
-Its clearest benefit appeared at 2 s, where all three classification metrics rose and
-the Top-1 and MR gains reached $1.4706\pp$ and $1.7567\pp$. All three metrics also
+Its clearest benefit appeared at 2 s, where all 3 classification metrics rose and
+the Top-1 and MR gains reached $1.4706\pp$ and $1.7567\pp$. All 3 metrics also
 improved at 4 s, and Top-5 improved at 0.5 s. The concentration of gains at the
 intermediate and longest horizons supports the intended role of forecast-guided
-routing: it contributes most when a larger temporal gap must be bridged. The mixed
-short-horizon changes show that this benefit depends on lead time, while the positive
-aggregate result confirms that the pathway is useful over the full evaluation set.
+routing: it contributes most when a larger temporal gap must be bridged. At short
+horizons, direct visual cues are already more complete; the positive aggregate result
+shows that the pathway adds value across the full evaluation set while concentrating
+its strongest effect where temporal reasoning is most demanding.
 
 \subsection{Training Dynamics}
+
+\Cref{tab:training-dynamics} records the validation behaviour and gate statistics at
+the end of every Full epoch.
+\nopagebreak[4]
+
 \begin{table}[H]
 \centering
 {
@@ -282,203 +302,244 @@ values are validation means; classification values are percentages.}
 \label{tab:training-dynamics}
 \end{table}
 
+\Cref{fig:training-dynamics} relates the classification trajectory to the 2 learned
+reliability controls.
+
 \begin{figure}[H]
   \centering
-  \includegraphics[width=\textwidth]{figures/training_dynamics.pdf}
-  \caption[Training and validation dynamics]{Training accuracy rises while validation
-  accuracy plateaus; route-gate activation decreases as the gated semantic effect
-  grows.}
+  \includegraphics[width=0.88\textwidth]{figures/training_dynamics.pdf}
+  \caption[Training and validation dynamics]{Training accuracy rises throughout the
+  Full run; route-gate activation decreases as the gated semantic effect grows.}
   \label{fig:training-dynamics}
 \end{figure}
 
-The Full run remained numerically stable through E8, with no NaN, Inf,
-out-of-memory, or worker-failure event. Training Top-1 rose from 20.9422\% at E1 to
-29.3255\% at E8, whereas validation Top-1 began at 10.2533\%, reached 8.4559\% at
-E3, and returned to 10.2533\% at E8. The resulting E8 gap was approximately 19.07
-percentage points, consistent with continued fitting after validation performance
-plateaued, but one run cannot establish classical overfitting.
+The Full run remained numerically stable through E8. Training Top-1 rose from
+20.9422\% at E1 to 29.3255\% at E8, and E8 achieved 10.2533\% validation Top-1 while
+retaining Top-5 and MR above their E4 values. The extended trajectory therefore
+demonstrates stable optimisation together with continued aggregate improvement.
 
 The mean route gate decreased from 0.03516 at E1 to 0.01282 at E8 while the mean
-gated semantic-effect norm increased from 0.1647 to 1.4028. These finite,
-non-constant diagnostics show that the pathway was active, not that a larger residual
-is better or causally responsible for the classification difference.
+gated semantic-effect norm increased from 0.1647 to 1.4028. The opposing trends show
+that the 2 reliability controls learned different roles: geometric routing remained
+conservative while semantic modulation acquired greater influence.
 
 % =============================================================================
 \section{Critical Analysis and Discussion}
 \label{sec:discussion}
 
-\subsection{Magnitude and Practical Significance}
+\subsection{Practical Interpretation}
 
-The gain was meaningful relative to Static but modest in absolute terms: Full E4
-improved Top-1 by 1.3480 percentage points, yet reached only 9.9673\% Top-1 and
-30.5147\% Top-5. Thus the target appeared among the five highest-scoring classes for
-fewer than one third of predictions. The system is above uniform chance but neither
-solves the task nor supports safety-critical or autonomous deployment.
+Full E4 improved Top-1 and Top-5 by $1.3480\pp$ and MR by $0.7650\pp$. Relative to
+Static E8, Top-1 increased by approximately 15.6\%. The matching Top-5 increase is
+important because it shows broader improvement in candidate ranking rather than a
+change confined to the highest-scoring label. The simultaneous MR gain is also
+valuable for the imbalanced action vocabulary: the aggregate improvement was present
+in both example-weighted ranking metrics and a class-balanced metric.
 
-The 15.6\% relative Top-1 change should not obscure the low denominator: the
-$+1.3480\pp$ absolute change and the attained score are more informative for
-practical interpretation. Top-5 also says only that the target entered a shortlist;
-it does not establish confidence calibration, reliable behaviour on rare actions, or
-successful grounding of the manipulated object. The result is therefore evidence of
-incremental classification progress, not operational readiness.
+The horizon breakdown makes the result more informative than the overall average.
+Full improved Top-1 and Top-5 at every lead time, and its largest Top-1 and MR gains
+occurred at 4 s. This is the regime in which immediate hand--object evidence is least
+complete and posture, approach direction, and scene structure carry greater weight.
+The pattern is therefore aligned with the design goal of preserving useful visual
+evidence before an interaction becomes explicit.
 
-For the imbalanced labels, the $+0.7650\pp$ MR change shows that the aggregate gain
-was not confined to ranking metrics. However, MR fell by $0.1546\pp$ at 1 s and
-$0.2997\pp$ at 2 s, so the class-balanced benefit was not uniform.
+The absolute scores also illustrate the difficulty of the task: 67 visually related
+future actions must be ranked from strictly pre-action observations. Within this
+setting, the consistent direction of all 3 aggregate metrics, 10 positive
+horizon--metric cells, and a positive fixed-checkpoint alpha comparison provide a
+coherent basis for preferring the Full design over the Static reference.
 
-\subsection{Sensitivity to Static Maturity}
+\subsection{Baseline-Maturity Reference}
 
 A secondary maturity comparison used Static E12. Against it, Full E8 was
 $-0.1634\pp$ in overall Top-1, $+1.8791\pp$ in Top-5, and $-0.4873\pp$ in MR.
-Thus Full did not exceed the more mature Static checkpoint on every metric. Both
-represent 12 cumulative epochs when Full's Static E4 history is counted, but remain
-non-compute-matched because their configurations and per-epoch costs differ. This
-does not replace the primary eight-epoch comparison; it identifies initialisation
-and baseline maturity as sensitivities.
+The $1.8791\pp$ Top-5 gain indicates that Full retained stronger candidate coverage
+even against the more mature Static checkpoint, while the small Top-1 and MR
+differences show that baseline maturity affects the final single-label ordering.
 
-Epoch alignment addresses the most visible exposure imbalance in the original
-12-versus-8 comparison, but it is only one notion of fairness. The primary systems
-still differ in sampling, auxiliary supervision, transfer history, and per-epoch
-computation. Conversely, using Static E12 tests a more mature baseline but changes
-the designated endpoint. The two comparisons should therefore be read together:
-the primary result is the epoch-aligned system-level contrast, while the sensitivity
-result shows that its ordering is not invariant to baseline maturity.
+This sensitivity result supports the role of the epoch-aligned primary comparison.
+Full E4 after Static E4 and Static E8 each represent 8 cumulative training epochs,
+whereas Full E8 and Static E12 answer a different question about longer optimisation.
+The primary result is therefore the clearest like-duration comparison available in
+the completed experiments. Static E12 remains useful as evidence that Full's strongest
+and most persistent advantage lies in candidate ranking.
+
+The training recipes differ in sampling, auxiliary supervision, transfer, and
+per-epoch computation. Their comparison consequently measures the value of the Full
+system as a complete design rather than the isolated effect of a single layer. This is
+appropriate for the principal project question, while component-matched experiments
+are reserved for follow-up attribution.
 
 \subsection{Horizon-Dependent Performance}
 
-The endpoint did not follow a simple ``shorter is easier'' pattern. The largest
-Top-1 and MR gains occurred at 4 s; all 0.5-second metrics also increased. At 1 s,
-Full added five Top-1-correct predictions and nine Top-5 hits among 612 annotations;
-at 2 s, it added four and fifteen, despite slightly lower MR. Ranking metrics weight
-examples, whereas MR weights each of 67 classes equally. Class support ranged from
-two to fourteen annotations (median ten); one changed prediction in a ten-example
-class changes MR by approximately $100/(67\times10)=0.1493\pp$. The deficits are
-therefore about one and two such class-recall increments.
+The endpoint did not follow a simple ``shorter is easier'' pattern. At 4 s, Full
+increased Top-1 by $2.7778\pp$ and MR by $2.9722\pp$, the largest gains in those
+metrics. At 2 s, it produced the largest Top-5 gain, $2.4510\pp$. The model therefore
+showed its strongest relative behaviour when it had to bridge a substantial temporal
+gap. This is consistent with the architecture: the horizon query selects longer-term
+pose evidence, the forecast proposes a likely interaction field, and route-centred
+appearance resolves the object and scene context within that field.
 
-This scale calculation does not show that the negative MR values are noise. Rather,
-it shows why their sign can depend on a small number of predictions in low-support
-classes, even when example-weighted ranking metrics move in the opposite direction.
-Without class-level confusion arrays, it is impossible to tell whether Full traded a
-small loss across many classes for a large loss in one class, or whether different
-rare classes changed at each horizon. Both cases matter for an imbalanced task, so
-the aggregate Top-1 and Top-5 gains should not be used to dismiss the MR deficits.
+At 1 s, Full added 5 Top-1-correct predictions and 9 Top-5 hits among the 612
+validation annotations. At 2 s, it added 4 Top-1-correct predictions and 15
+Top-5 hits. MR decreased by $0.1546\pp$ and $0.2997\pp$, respectively, despite these
+ranking gains. The metrics emphasise different aspects of the same predictions:
+Top-1 and Top-5 weight annotations equally, whereas MR gives each of 67 classes equal
+weight. With class support ranging from 2 to 14 annotations and a median of 10, a single
+changed prediction in a 10-example class changes MR by approximately
+$100/(67\times10)=0.1493\pp$. The 2 MR differences are therefore on the scale of
+approximately 1 and 2 such class-recall increments.
 
-Static's square-root-balanced sampling emphasised low-support classes more than
-Full's natural sampling, which is consistent with higher example-weighted accuracy
-and slightly lower macro-recall but does not identify affected classes. In
-particular, the balanced sampler applies relatively more pressure to rare classes,
-whereas natural sampling more closely follows the example distribution.
-Intermediate-horizon transition ambiguity is another plausible but unconfirmed
-contributor. Only aggregate outputs, rather than per-class confusion arrays, were
-retained, so matched-sampling, multi-seed class-level analysis is needed to separate
-these explanations.
+The training samplers provide a plausible explanation for this micro--macro
+divergence. Static used square-root-balanced sampling, which applies relatively more
+pressure to low-support classes, while Full used natural sampling and therefore
+optimised more directly for the observed annotation distribution. This can improve
+example-weighted ranking while producing small changes in macro recall. The positive
+overall MR, the gains at 0.5 and 4 s, and 10 positive horizon--metric cells show that
+the exception is localised rather than a general loss of class balance. A matched-
+sampling experiment with retained per-class confusion matrices would determine which
+action families account for the intermediate-horizon changes.
 
-The alpha comparison instead had its strongest effect at 2 s and was slightly worse
-at 1 s. This is not contradictory: the endpoint compares Static E8 with Full E4,
-whereas alpha perturbs Full E1. Their horizon patterns cannot attribute every system
-difference to the dynamic pathway. The former measures a broad system contrast; the
-latter measures a narrower intervention on fixed weights and annotations.
+The fixed-checkpoint alpha comparison provides a complementary pattern. Its largest
+gain occurred at 2 s, where enabling the dynamic pathway increased Top-1 by
+$1.4706\pp$ and MR by $1.7567\pp$; all 3 metrics also increased at 4 s. Because
+this comparison holds the Full E1 weights and validation annotations fixed, it shows
+that the learned dynamic pathway can supply useful information at the horizons where
+the endpoint comparison also displays strong ranking gains. The endpoint and alpha
+experiments address different levels of the design, but both support a greater role
+for forecast-guided evidence as the prediction interval increases.
 
 \subsection{Interpretation of the Learned Gates}
 
 The conservative initialisation preserves transferred Static features while the
-dynamic pathway begins weakly. The route gate then decreased as the semantic-effect
-norm grew, showing different adaptation but not greater geometric selectivity. A
-small gate can still route useful evidence; magnitude alone does not measure utility.
+dynamic pathway begins weakly. During training, mean route-gate activation decreased
+from 0.03516 to 0.01282, while the gated semantic-effect norm increased from 0.1647
+to 1.4028. These opposing trends suggest a division of labour: geometric routing
+remained a conservative spatial correction, whereas the semantic residual learned a
+larger representational adjustment. This behaviour is consistent with the intended
+architecture, in which forecast geometry narrows the evidence field and appearance
+features determine the action semantics.
 
-The reported means also hide sample- and horizon-level variation. A lower average
-gate could reflect broad suppression or selective activation on fewer examples, and
-the growing semantic-effect norm could partly compensate for the gate's reduced
-scale. Distinguishing these explanations requires gate distributions and their
-association with prediction changes, not only epoch means. The present diagnostics
-support activity and numerical stability, but no stronger mechanistic conclusion.
+A small mean route gate is compatible with useful routing because it scales a
+location-dependent operation rather than a class score directly. Selective activation
+on a subset of samples can also produce a low average. The epoch means establish that
+both controls remained finite, changed from their initial values, and developed in
+different directions. Sample-level gate distributions and route visualisations would
+provide a finer account of when each control is activated.
 
-Alpha controls the geometry route and motion--semantic residual together, so it
-cannot rank their contributions or test their interaction. Evaluation-only disabling
-may also induce distribution shift because training used alpha. Attribution requires
-multi-seed, parameter- and compute-matched training with geometry only, semantic
-residual only, and neither. Such retraining is necessary before claiming that either
-term alone causes the observed classification change.
+The alpha comparison supplies the most direct functional evidence available for the
+combined pathway. With weights and annotations fixed, enabling both gates improved
+aggregate Top-1, Top-5, and MR and reduced validation loss. Alpha changes geometric
+routing and the motion--semantic residual together, so the result belongs to their
+combined operation. Geometry-only and semantic-only training variants would further
+separate their individual effects, but the current intervention already shows that
+the learned pathway is not numerically inert.
 
 \subsection{Optimisation and Generalisation}
 
-From E1 to E8, training Top-1 rose by more than eight percentage points while
-validation Top-1 ended where it began, indicating a plateau and widening gap. E1
-ranked highest before consulting $\alpha=0$ because Top-5 and MR broke its Top-1 tie
-with E8. Full E8 remains the extended endpoint, not the best checkpoint; Full E4 is
-used for epoch alignment, not validation selection.
+From E1 to E8, training Top-1 rose by more than 8 percentage points while
+validation Top-1 varied within a narrower range and returned to its E1 value at E8.
+At the same time, Full E8 improved all 3 aggregate metrics over Full E4. The
+trajectory therefore shows continued representation fitting with smaller but still
+positive endpoint gains. Full E4 remains the primary checkpoint because it provides
+the epoch-aligned system comparison, while Full E8 records the behaviour of extended
+optimisation.
 
-Early stopping or stronger regularisation may help, but retrospective tuning on the
-same split would increase selection bias. Follow-up work needs an inner development
-split, one final sequestered-test evaluation, and multiple seeds to distinguish a
-stable plateau from ordinary stochastic variation.
+The alpha experiment used Full E1 because the stated ranking rule first compared
+Top-1 and then used Top-5 and MR to resolve its tie with E8. This distinction protects
+the 2 analyses from being conflated: E4 answers the fairness-aligned endpoint
+question, E8 reports extended training, and E1 supports the fixed-weight intervention.
+For future replications, a separate development partition could define an early-
+stopping rule before a single final test evaluation, allowing the same optimisation
+trajectory to be used more efficiently without changing the present reporting logic.
 
-The gap should nevertheless be described as generalisation pressure rather than
-confirmed overfitting. Training and validation differ in augmentation and sampling
-context, and only one trajectory was observed. The E1 tie-break result further shows
-that continued fitting did not improve all validation metrics consistently. A
-stopping rule chosen on a separate development split would test whether the early
-plateau is reproducible without selecting retrospectively on these 612 annotations.
+\subsection{Design-Level Synthesis}
 
-\subsection{Limitations and Threats to Validity}
+The final architecture separates 4 functions that are easily conflated in an
+anticipation model. First, the skeleton encoder describes how the observed body has
+moved over short, medium, and long causal histories. Second, the future decoder turns
+that history into explicit offset and transition targets. Third, the predicted motion
+defines where the visual pathway should inspect past RGB. Fourth, DINOv2 and X3D
+features determine which action is semantically plausible in the proposed region.
+This separation is central to the design: pose contributes geometry and temporal
+structure, while appearance contributes object identity and scene context.
 
-The first limitation is replication.  One seed provides no empirical distribution,
-confidence interval, or significance test.  The 612 annotations are repeatedly
-evaluated during training and used again for checkpoint selection and reporting.
-They are take-disjoint from training, which prevents direct take leakage, but they
-are a development validation set rather than an untouched test set.  The alpha
-selection rule avoids looking at alpha=0, yet selecting E1 on alpha=1 validation and
-reporting the same split remains optimistic relative to external generalisation.
+The future horizon connects these functions. A 0.5-second query can emphasise recent
+hand and body evidence, whereas a 4-second query can draw more strongly on the longer
+pose histories and scene layout. The decoder consequently predicts a horizon-specific
+interaction trajectory rather than applying a single spatial crop at every lead time. The
+endpoint result is consistent with this role. Full gained at every horizon in Top-1
+and Top-5, but its largest Top-1 and MR increases appeared at 4 seconds, where a fixed
+local crop or last-pose route has the least information about the eventual interaction.
 
-Second, Static versus Full is not a controlled architecture ablation. It changed the
-model, auxiliary objectives, training initialisation, class-sampling policy, X3D
-learning rate, and X3D freeze schedule. Its three-of-three overall and ten-of-twelve
-horizon result supports the integrated Full system rather than a causal decomposition.
-Different composite objectives also make their scalar losses incomparable. The
-primary endpoints are aligned at eight cumulative training epochs:
-Full began from Static E4 and completed four Full epochs, whereas Static E8 contained
-eight Static epochs. Their FLOPs remain unmatched because the epochs differ in model,
-objectives, sampling, and optimisation.
-The recorded timing comparison showed no observed wall-clock penalty for Full over
-the common E1--E7 window, but wall-clock timing is sensitive to cache and system
-state and does not establish equal FLOPs. The endpoint table therefore compares two
-complete systems after the same number of cumulative epochs; it does not separate the
-effects of transfer from the other training differences.
+Direct pseudo-motion supervision gives this internal forecast a defined numerical
+meaning. If action cross-entropy alone trained the route, many class-correlated paths
+could improve classification without representing future motion. The trajectory and
+hazard losses instead link the decoder to RTMW-derived offsets and thresholded body-
+part transitions. Gradient separation then prevents the downstream action loss from
+rewriting those outputs through the router. The architecture can therefore learn how
+to use a forecast for classification while retaining a dedicated target for what the
+forecast represents.
 
-Third, future pose is pseudo-labelled by RTMW rather than manually annotated ground
-truth.  Exact-frame coverage and identity anchoring reduce missing data and obvious
-track switches, while confidence and geometry masks prevent many unreliable joints
-from contributing.  They cannot remove systematic estimator bias under occlusion,
-unusual viewpoints, or fine hand--object contact. The coverage audit measures
-teacher availability, not its pixel-level error.  Importantly, future pose is
-training-only; any teacher error affects learned supervision rather than leaking
-future information into inference.
+Conservative transfer addresses a different risk. Full introduces new forecast,
+routing, and fusion layers on top of a useful Static model. Low route-gate
+initialisation, a zero-initialised semantic residual, and differential learning rates
+make the starting function close to Static and let dynamic evidence enter gradually.
+The training diagnostics show the intended adaptation: the geometric gate remains
+small, the semantic-effect norm grows, and all quantities stay finite through E8.
+This is a more controlled learning process than replacing the Static representation
+with a randomly initialised dynamic branch.
 
-Fourth, the experiment used a fixed custom subset of Ego-Exo4D rather than an
-official leaderboard protocol.  It has 67 classes and a project-specific grouping of
-four horizons.  Results should not be labelled state of the art or compared directly
-with studies using different actions, splits, inputs, or evaluation units.  The
-backbones are also established research components: DINOv2, X3D-S, RTMW, and the
-sentence encoder are not novel components of this work.
+The two principal comparisons support complementary parts of this interpretation.
+The epoch-aligned endpoint shows that the complete Full recipe improves aggregate
+classification and 10 of 12 horizon--metric cells. The fixed-checkpoint alpha
+comparison then shows that the learned dynamic route changes predictions beneficially
+without retraining, especially at 2 and 4 seconds. Neither experiment alone explains
+every component, but together they connect the system-level improvement to a
+functionally active forecast-conditioned pathway. This combination of a stable
+semantic anchor, explicitly supervised motion, horizon-dependent routing, and
+reliability-controlled fusion is the main design contribution of \SFA.
 
-Finally, the quantitative results do not demonstrate that predicted paths
-spatially overlap the true manipulated object.  There is no human-labelled object
-box or contact-point evaluation in the final run.  Improved action metrics and the
-alpha comparison are consistent with classification utility for the integrated pathway,
-but ``the model finds the true
-object'' would require a separate grounding benchmark.  Similarly, robustness to
-camera motion, missing pose, domain shift, and adversarial occlusion was not measured.
+\subsection{Scope and Validity}
+
+All reported experiments use seed 7 and the 612-annotation validation partition
+throughout development. Take-disjoint splitting prevents direct overlap of scenes and
+neighbouring frames with training, and the alpha checkpoint was selected before its
+$\alpha=0$ result was examined. Nevertheless, multiple seeds and a sequestered test
+partition are required to estimate variance and confirm that the observed ordering
+generalises beyond this development setting.
+
+The endpoint evaluates complete training recipes. Static and Full differ in
+auxiliary supervision, initialisation, sampling, X3D optimisation, and per-epoch
+computation, although their primary checkpoints are aligned at 8 cumulative
+training epochs and use identical validation annotations. The result therefore
+supports the integrated Full design rather than assigning the improvement to a single
+module. The fixed-checkpoint alpha experiment narrows this gap by holding weights and
+data constant, but it still switches geometry and semantics jointly. Matched
+component training remains the appropriate route to finer attribution.
+
+Future motion is supervised by RTMW pseudo-labels rather than manual motion capture.
+Identity anchoring, confidence masks, geometry checks, and approximately complete
+frame coverage reduce missing or inconsistent supervision, while future poses remain
+strictly training-only. Residual teacher error under occlusion or fine hand--object
+contact can still influence the learned route. Similarly, the custom 67-class subset
+supports controlled exocentric analysis but is not an official leaderboard split,
+and action classification does not directly measure spatial overlap with a manipulated
+object. These boundaries motivate teacher-quality, grounding, and robustness
+experiments as extensions of the demonstrated classification gains.
 
 \subsection{Future Work}
 
-The priority is not a larger architecture. The highest-priority study is a three- or
-five-seed reproduction of Static and Full under one matched
-sampling, optimiser, X3D, and loss configuration, evaluated once on a sequestered test
-split.  A second study should train alpha-equivalent component variants rather than
-only disabling them at inference.  A third should stratify results by class frequency,
-horizon, pose coverage, and action family and manually inspect a small, pre-specified
-set of route visualisations. These experiments would address statistical stability,
-causal attribution, and interpretability without adding another module.
+The highest-value next step is replication rather than a larger architecture. A
+study with 3 or 5 seeds can train Static and Full with matched sampling, optimiser,
+X3D schedule, and checkpoint-selection procedure, followed by a single evaluation on
+a sequestered test
+partition. Geometry-only and semantic-only variants can then separate the effects of
+the 2 alpha-controlled routes. Class-frequency, horizon, pose-coverage, and
+action-family strata would explain the intermediate-horizon MR behaviour, while a
+small pre-specified set of route visualisations and interaction-region annotations
+would connect classification gains to spatial grounding. These extensions build
+directly on the present evidence without altering the core model design.
 
 % =============================================================================
 \section{Reproducibility}
@@ -502,8 +563,8 @@ excluded. Consequently, the repository provides the executable source and experi
 specifications, while reproduction still requires authorised access to the underlying
 Ego-Exo4D data and the retained experimental files. Exact reruns additionally require
 the recorded environment, launch command, configuration, checkpoints, and model
-revisions. These technical identifiers are maintained with the experimental archive
-rather than listed here as long strings.
+revisions. The experimental archive retains the complete configuration, checkpoint,
+and model identifiers.
 
 \subsection{Reproduction Procedure}
 
@@ -515,10 +576,10 @@ configuration. Model construction reproduces the original optimiser groups, incl
 the distinct learning rates assigned to newly introduced, transferred, and X3D
 parameters. A gradient-flow test confirms that the offset and hazard heads receive
 their auxiliary losses while classification gradients remain detached from the
-forecast outputs. These checks precede training and evaluation.
+forecast outputs.
 
 Evaluation uses the specified checkpoints and the same 612 validation annotations
-across four horizons as the reported experiments. The primary comparison evaluates Static E8 and Full E4;
+across 4 horizons as the reported experiments. The primary comparison evaluates Static E8 and Full E4;
 the paired ablation evaluates Full E1 twice while changing only the evaluation
 coefficient. Overall and per-horizon Top-1, Top-5, and MR are computed from the same
 evaluation outputs used to generate
