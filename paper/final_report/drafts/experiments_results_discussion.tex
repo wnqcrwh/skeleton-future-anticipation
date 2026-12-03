@@ -47,9 +47,7 @@ two data-loader workers, AdamW with weight decay $10^{-4}$, and gradient clippin
 
 \begin{table}[htbp]
 \centering
-\caption[Training configurations for Static and Full]{Training configurations used
-for the primary endpoint comparison.}
-\label{tab:system-contract}
+{
 \footnotesize
 \renewcommand{\arraystretch}{0.96}
 \begin{tabularx}{\textwidth}{@{}p{0.25\textwidth}YY@{}}
@@ -70,6 +68,10 @@ Precision, batch, workers, seed & BF16, 8, 2, 7 & BF16, 8, 2, 7 \\
 DINOv2 encoder & \multicolumn{2}{c}{Identical fixed ViT-S/14 weights} \\
 \bottomrule
 \end{tabularx}
+}
+\caption[Training configurations for Static and Full]{Training configurations used
+for the primary endpoint comparison.}
+\label{tab:system-contract}
 \end{table}
 
 \Cref{tab:system-contract} summarises the training configurations. The primary
@@ -122,10 +124,6 @@ and ten of twelve horizon--metric cells.
 
 \begin{table}[H]
 \centering
-\caption[Primary validation comparison]{Primary validation comparison on 612 annotations after eight cumulative
-training epochs. Values are percentages and higher is better. This is a
-system-level, one-seed comparison, not a FLOP-matched ablation.}
-\label{tab:main-results}
 \begin{tabular}{lrrr}
 \toprule
 System & Top-1 & Top-5 & MR \\
@@ -136,6 +134,10 @@ Full E4 after Static E4 & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} 
 Full $-$ Static & $+1.3480$ & $+1.3480$ & $+0.7650$ \\
 \bottomrule
 \end{tabular}
+\caption[Primary validation comparison]{Primary validation comparison on 612 annotations after eight cumulative
+training epochs. Values are percentages and higher is better. This is a
+system-level, one-seed comparison, not a FLOP-matched ablation.}
+\label{tab:main-results}
 \end{table}
 
 \Cref{tab:main-results} gives the principal result. Full E4 improved Top-1 and Top-5
@@ -144,9 +146,7 @@ the Static score, although percentage points give the clearer comparison.
 
 \begin{table}[H]
 \centering
-\caption[Horizon-resolved endpoint metrics]{Endpoint metrics and Full-minus-Static
-differences in percentage points after eight cumulative epochs.}
-\label{tab:horizon-results}
+{
 \small
 \setlength{\tabcolsep}{9pt}
 \begin{tabular}{llrrr}
@@ -170,6 +170,10 @@ Horizon & System & Top-1 & Top-5 & MR \\
  & Difference & $\mathbf{+2.7778}$ & $\mathbf{+1.1438}$ & $\mathbf{+2.9722}$ \\
 \bottomrule
 \end{tabular}
+}
+\caption[Horizon-resolved endpoint metrics]{Endpoint metrics and Full-minus-Static
+differences in percentage points after eight cumulative epochs.}
+\label{tab:horizon-results}
 \end{table}
 
 \Cref{tab:horizon-results} shows that Full improved Top-1 and Top-5 at every
@@ -209,10 +213,7 @@ measurements do not establish a computational advantage.
 
 \begin{table}[H]
 \centering
-  \caption[Same-checkpoint inference-time comparison]{Paired Full E1 comparison on
-  identical annotations. Differences are $\alpha=1$ minus $\alpha=0$ in percentage
-  points.}
-\label{tab:alpha-results}
+{
 \small
 \begin{tabular}{llrrrr}
 \toprule
@@ -229,6 +230,11 @@ Scope & Setting & Loss & Top-1 & Top-5 & MR \\
 4.0 s & Difference & -- & $+0.3268$ & $+0.9804$ & $+0.2511$ \\
 \bottomrule
 \end{tabular}
+}
+\caption[Same-checkpoint inference-time comparison]{Paired Full E1 comparison on
+identical annotations. Differences are $\alpha=1$ minus $\alpha=0$ in percentage
+points.}
+\label{tab:alpha-results}
 \end{table}
 
 \begin{figure}[H]
@@ -254,9 +260,7 @@ aggregate result confirms that the pathway is useful over the full evaluation se
 \subsection{Training Dynamics}
 \begin{table}[H]
 \centering
-\caption[Full-run epoch-end dynamics]{Epoch-end Full-run dynamics. Gate and effect
-values are validation means; classification values are percentages.}
-\label{tab:training-dynamics}
+{
 \small
 \begin{tabular}{rrrrr}
 \toprule
@@ -272,6 +276,10 @@ Full epoch & Train Top-1 & Val Top-1 & Route gate & Semantic effect norm \\
 8 & 29.3255 & 10.2533 & 0.012824 & 1.402760 \\
 \bottomrule
 \end{tabular}
+}
+\caption[Full-run epoch-end dynamics]{Epoch-end Full-run dynamics. Gate and effect
+values are validation means; classification values are percentages.}
+\label{tab:training-dynamics}
 \end{table}
 
 \begin{figure}[H]

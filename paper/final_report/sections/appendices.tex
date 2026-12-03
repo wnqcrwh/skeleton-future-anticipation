@@ -3,10 +3,6 @@
 
 \begin{table}[H]
 \centering
-\caption[Endpoint metrics by horizon]{Horizon-resolved endpoint values for Static E8 and Full E4 after
-Static E4. Both represent eight cumulative training epochs. Values are percentages;
-the higher value within each horizon and metric is shown in bold.}
-\label{tab:appendix-endpoint}
 \begin{tabular}{llrrr}
 \toprule
 System & Horizon & Top-1 & Top-5 & MR \\
@@ -24,6 +20,10 @@ Static E8 & Overall & 8.6193 & 29.1667 & 9.2386 \\
 Full E4 & Overall & \textbf{9.9673} & \textbf{30.5147} & \textbf{10.0036} \\
 \bottomrule
 \end{tabular}
+\caption[Endpoint metrics by horizon]{Horizon-resolved endpoint values for Static E8 and Full E4 after
+Static E4. Both represent eight cumulative training epochs. Values are percentages;
+the higher value within each horizon and metric is shown in bold.}
+\label{tab:appendix-endpoint}
 \end{table}
 
 Full improved the three aggregate metrics by $+1.3480$ Top-1, $+1.3480$ Top-5,
@@ -38,9 +38,6 @@ classes, but Full remained higher in ten of twelve horizon--metric comparisons.
 
 \begin{table}[H]
 \centering
-\caption[Same-checkpoint alpha comparison]{Same-checkpoint alpha comparison on the selected Full E1 checkpoint. Differences
-are $\alpha=1$ minus $\alpha=0$ in percentage points; positive values are bold.}
-\label{tab:appendix-alpha}
 \begin{tabular}{lrrr}
 \toprule
 Horizon & $\Delta$Top-1 & $\Delta$Top-5 & $\Delta$MR \\
@@ -53,6 +50,9 @@ Horizon & $\Delta$Top-1 & $\Delta$Top-5 & $\Delta$MR \\
 Overall & $\mathbf{+0.3268}$ & $\mathbf{+0.6127}$ & $\mathbf{+0.4414}$ \\
 \bottomrule
 \end{tabular}
+\caption[Same-checkpoint alpha comparison]{Same-checkpoint alpha comparison on the selected Full E1 checkpoint. Differences
+are $\alpha=1$ minus $\alpha=0$ in percentage points; positive values are bold.}
+\label{tab:appendix-alpha}
 \end{table}
 
 Enabling the joint dynamic pathway increased aggregate Top-1, Top-5, and MR by
@@ -74,9 +74,6 @@ attributing the gain to either component alone.
 
 \begin{table}[H]
 \centering
-\caption[Static E12 sensitivity reference]{Secondary Static E12 maturity reference on the same validation set.
-The overall row is compared with Full E8 only in the sensitivity analysis.}
-\label{tab:appendix-static-e12}
 \begin{tabular}{lrrr}
 \toprule
 Scope & Top-1 & Top-5 & MR \\
@@ -89,6 +86,9 @@ Scope & Top-1 & Top-5 & MR \\
 Overall & 10.4167 & 28.9624 & 10.7998 \\
 \bottomrule
 \end{tabular}
+\caption[Static E12 sensitivity reference]{Secondary Static E12 maturity reference on the same validation set.
+The overall row is compared with Full E8 only in the sensitivity analysis.}
+\label{tab:appendix-static-e12}
 \end{table}
 
 Static E12 is included only as a secondary maturity reference and does not replace
@@ -100,8 +100,7 @@ Static E8 in the primary comparison.
 
 \begin{table}[H]
 \centering
-\caption[Model development]{Principal changes from the interim specification to the final method.}
-\label{tab:appendix-decisions}
+{
 \small
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.20\textwidth}>{\raggedright\arraybackslash}p{0.34\textwidth}Y@{}}
 \toprule
@@ -124,6 +123,9 @@ questions. & Compare Static E8 with epoch-aligned Full E4, report Full E8 separa
 and ablate the joint dynamic pathway at the Full E1 checkpoint. \\
 \bottomrule
 \end{tabularx}
+}
+\caption[Model development]{Principal changes from the interim specification to the final method.}
+\label{tab:appendix-decisions}
 \end{table}
 
 \section{Use of Generative Artificial Intelligence}

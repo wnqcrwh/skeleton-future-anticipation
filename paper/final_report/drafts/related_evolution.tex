@@ -144,11 +144,8 @@ complete dataset.
 
 \begin{table}[htbp]
 \centering
+{
 \small
-\caption[Positioning relative to prior work]{Prior work, its use in \SFA, and the
-evaluation boundary. Implementation alone does not establish an independent
-accuracy contribution.}
-\label{tab:literature-boundary}
 \begin{tabularx}{\textwidth}{@{}p{0.16\textwidth}YYY@{}}
 \toprule
 Source & Established prior & Implementation in \SFA & Scope in this study \\
@@ -162,6 +159,11 @@ DINOv2/X3D \cite{oquab2024dinov2,feichtenhofer2020x3d} & Transferable image toke
 RTMW/Ego-Exo4D \cite{rtmw2024,grauman2024egoexo4d} & Whole-body pose and synchronised activity data & Causal track, future pseudo-teacher, custom split & Subject to pseudo-label and protocol limits \\
 \bottomrule
 \end{tabularx}
+}
+\caption[Positioning relative to prior work]{Prior work, its use in \SFA, and the
+evaluation boundary. Implementation alone does not establish an independent
+accuracy contribution.}
+\label{tab:literature-boundary}
 \end{table}
 
 Dynamic temporal scale, local skeletal evidence, structured joint--time attention,
