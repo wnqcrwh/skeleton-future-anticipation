@@ -1,0 +1,54 @@
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+The principal observation is the fixed eight-epoch endpoint on the frozen validation
+split. Static E8 achieves 8.6193\% Top-1, 29.1667\% Top-5, and 9.2386\% mean
+recall, whereas Full A E8 achieves 10.2533\%, 30.8415\%, and 10.3125\%. The
+differences are $+1.6340$, $+1.6748$, and $+1.0738$ percentage points. Full A E8
+is also numerically higher at 0.5, 1, 2, and 4 seconds for each metric, so all twelve
+predefined horizon--metric cells have the same direction. Within this single-seed,
+frozen-validation experiment, the integrated Full A recipe therefore has a stronger
+classification endpoint than the archived Static E8 recipe. This is a system-level
+observation, not a causal estimate of any one module's effect.
+
+A separate same-checkpoint audit answers a narrower question at Full A E1, not at
+the Full A E8 endpoint. The checkpoint selected using only its normal $\alpha=1$
+validation result was evaluated on the same 612 annotations with $\alpha=1$ and
+$\alpha=0$. Overall scores were higher with the joint dynamic pathway enabled:
+$+0.3268$ percentage points in Top-1, $+0.6127$ in Top-5, and $+0.4414$ in mean
+recall. The horizon-level differences are heterogeneous, including negative cells at
+0.5 and 1 second. The audit therefore reports positive aggregate
+$\alpha=1-\alpha=0$ score differences for this checkpoint; it is not a
+parameter-matched retraining ablation and does not isolate the geometric route or
+semantic residual.
+
+The final system operationalises the interim hypothesis through a past-only
+inference contract. It encodes multi-scale WholeBody133 pose, predicts future 2D
+pose offsets and transition hazards against a fixed RTMW pseudo-teacher, and uses
+those predictions to organise geometric and semantic evidence from observed RGB.
+Inference receives only past exocentric RGB, past pose, and the requested horizon;
+future pose is training-only pseudo-supervision, while future RGB, labels, object
+regions, and action-progress signals are excluded. Here, \emph{causal} describes
+that temporal protocol only and does not imply causal identification.
+
+The evidence boundary remains substantial. The validation split was repeatedly
+observed during development and checkpoint selection, and only seed 7 was run.
+Static and Full also differ in objective, sampling, transfer state, and optimisation,
+so the endpoint comparison cannot attribute the gain to a single component. The
+non-primary Static E12 sensitivity reference is mixed: it exceeds Full A E8 in Top-1
+and mean recall, whereas Full A E8 remains higher in Top-5. Neither reported study
+independently evaluates forecast accuracy, hazard calibration, route localisation,
+or human interpretability. The defensible claim is consequently a stronger
+classification result for Full A at the designated E8 comparison, not universal
+superiority or deployment readiness.
+
+The most informative next work is a parameter-matched, multi-seed study with paired
+uncertainty intervals and an untouched test split. Retraining variants should isolate
+the offset loss, hazard loss, geometric route, and semantic residual; separate tests
+should quantify forecast error, calibration, spatial agreement with interaction
+regions, and pseudo-teacher reliability. Frozen manifests, checkpoint rules, and
+SHA-256 identifiers preserve the current evidence for that follow-up. In concise
+terms, the answer to the report's narrow question is yes: Full A is numerically
+stronger than Static E8 at the designated E8 endpoint, and the separate A E1 audit
+records positive aggregate score differences when the joint dynamic pathway is
+enabled.

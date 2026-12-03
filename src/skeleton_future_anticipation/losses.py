@@ -7,7 +7,11 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from .parts import WHOLEBODY133_NUM_JOINTS, WHOLEBODY133_ROUTING_JOINTS, wholebody133_parts
 from .temporal import bounded_interpolation_valid, interpolate_missing
+
+FUTURE_TRANSITION_MOTION_THRESHOLD = 0.15
+FUTURE_TRANSITION_PERSISTENCE_BINS = 2
 
 
 def distributed_masked_mean_for_backward(
@@ -77,8 +81,179 @@ def canonical_curve_statistics(
     return (energy * second_valid).sum(), second_valid.sum()
 
 
+def part_balanced_trajectory_statistics(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    beta: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a routing-part-balanced SmoothL1 sum and valid part-time count."""
+
+    expected_tail = (WHOLEBODY133_NUM_JOINTS, 2)
+    if prediction.ndim != 4 or prediction.shape[-2:] != expected_tail:
+        raise ValueError("future pose prediction must have shape [B,K,133,2]")
+    if target.shape != prediction.shape:
+        raise ValueError("future pose target must match the prediction")
+    if valid.shape != prediction.shape[:-1] or valid.dtype != torch.bool:
+        raise ValueError("future pose validity must be boolean [B,K,133]")
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError("trajectory SmoothL1 beta must be positive")
+    if not torch.isfinite(prediction).all():
+        raise ValueError("future pose prediction must be finite")
+
+    finite_target = torch.isfinite(target).all(dim=-1)
+    valid = valid.to(device=prediction.device) & finite_target.to(device=prediction.device)
+    target = torch.nan_to_num(target.to(device=prediction.device, dtype=prediction.dtype))
+    joint_loss = F.smooth_l1_loss(
+        prediction,
+        target,
+        reduction="none",
+        beta=beta,
+    ).mean(dim=-1)
+    routing_joints = set(WHOLEBODY133_ROUTING_JOINTS)
+    total = prediction.sum() * 0
+    count = prediction.new_zeros(())
+    for part in wholebody133_parts():
+        joints = tuple(joint for joint in part.joints if joint in routing_joints)
+        if not joints:
+            continue
+        indices = torch.tensor(joints, device=prediction.device, dtype=torch.long)
+        part_valid = valid.index_select(-1, indices)
+        part_count = part_valid.sum(dim=-1)
+        part_values = joint_loss.index_select(-1, indices)
+        part_mean = (part_values * part_valid).sum(dim=-1) / part_count.clamp_min(1)
+        supported = part_count > 0
+        total = total + (part_mean * supported).sum()
+        count = count + supported.sum().to(count.dtype)
+    return total, count
+
+
+def future_transition_hazard_targets(
+    target: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    motion_threshold: float = FUTURE_TRANSITION_MOTION_THRESHOLD,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive right-censored motion-onset hazards for ten parts plus the root.
+
+    Part motion is root-relative while root motion remains absolute. Both use the
+    sequence-level median body width as their coordinate scale. Bin zero is the
+    reference state and an onset requires two consecutive bins above threshold.
+    """
+
+    expected_tail = (WHOLEBODY133_NUM_JOINTS, 2)
+    if target.ndim != 4 or target.shape[-2:] != expected_tail:
+        raise ValueError("future pose target must have shape [B,K,133,2]")
+    if valid.shape != target.shape[:-1] or valid.dtype != torch.bool:
+        raise ValueError("future pose validity must be boolean [B,K,133]")
+    if target.shape[1] < FUTURE_TRANSITION_PERSISTENCE_BINS + 1:
+        raise ValueError("future pose target needs a reference and two future bins")
+    if not math.isfinite(motion_threshold) or motion_threshold <= 0:
+        raise ValueError("transition motion threshold must be finite and positive")
+
+    finite = torch.isfinite(target).all(dim=-1)
+    valid = valid.to(device=target.device) & finite
+    coordinates = torch.nan_to_num(target)
+    steps = target.shape[1]
+
+    hip_valid = valid[:, :, 11] & valid[:, :, 12]
+    shoulder_valid = valid[:, :, 5] & valid[:, :, 6]
+    hip_center = coordinates[:, :, (11, 12)].mean(dim=2)
+    shoulder_center = coordinates[:, :, (5, 6)].mean(dim=2)
+    hip_coverage = hip_valid.sum(dim=1)
+    shoulder_coverage = shoulder_valid.sum(dim=1)
+    use_hip = (hip_coverage > 0) & (2 * hip_coverage >= shoulder_coverage)
+    use_shoulder = ~use_hip & (shoulder_coverage > 0)
+    root = torch.where(use_hip[:, None, None], hip_center, shoulder_center)
+    root_valid = torch.where(use_hip[:, None], hip_valid, shoulder_valid)
+    root_valid = root_valid & (use_hip | use_shoulder)[:, None]
+
+    shoulder_width = (coordinates[:, :, 5] - coordinates[:, :, 6]).norm(dim=-1)
+    hip_width = (coordinates[:, :, 11] - coordinates[:, :, 12]).norm(dim=-1)
+    use_shoulder_scale = (shoulder_coverage > 0) & (2 * shoulder_coverage >= hip_coverage)
+    width = torch.where(use_shoulder_scale[:, None], shoulder_width, hip_width)
+    width_valid = torch.where(use_shoulder_scale[:, None], shoulder_valid, hip_valid)
+    scale = torch.nanmedian(torch.where(width_valid, width, torch.nan), dim=1).values
+    has_scale = width_valid.any(dim=1) & torch.isfinite(scale)
+    scale = torch.nan_to_num(scale, nan=1.0).clamp_min(0.05)
+
+    routing_joints = set(WHOLEBODY133_ROUTING_JOINTS)
+    part_displacements = []
+    part_validities = []
+    for part in wholebody133_parts():
+        joints = tuple(joint for joint in part.joints if joint in routing_joints)
+        indices = torch.tensor(joints, device=target.device, dtype=torch.long)
+        joint_valid = valid.index_select(2, indices)
+        common = joint_valid & joint_valid[:, :1]
+        common_count = common.sum(dim=2)
+        relative = coordinates.index_select(2, indices) - root[:, :, None]
+        joint_motion = relative - relative[:, :1]
+        center_motion = (joint_motion * common[..., None]).sum(dim=2)
+        center_motion = center_motion / common_count.clamp_min(1)[..., None]
+        part_displacements.append(center_motion.norm(dim=-1) / scale[:, None])
+        part_validities.append((common_count > 0) & root_valid & root_valid[:, :1])
+
+    displacement = torch.stack(part_displacements, dim=2)
+    unit_valid = torch.stack(part_validities, dim=2)
+    root_displacement = (root - root[:, :1]).norm(dim=-1) / scale[:, None]
+    displacement = torch.cat((displacement, root_displacement[:, :, None]), dim=2)
+    unit_valid = torch.cat((unit_valid, root_valid[:, :, None]), dim=2)
+    unit_valid = unit_valid & has_scale[:, None, None]
+
+    # A missing teacher value terminates the at-risk interval. It cannot safely
+    # re-enter later because an onset may have occurred inside the missing gap.
+    at_risk = unit_valid.to(torch.int64).cumprod(dim=1).bool()
+    at_risk = at_risk & unit_valid[:, :1]
+    above = (displacement >= motion_threshold) & at_risk
+    onset_candidate = above[:, :-1] & above[:, 1:]
+    onset_candidate = torch.cat((onset_candidate, torch.zeros_like(onset_candidate[:, :1])), dim=1)
+    has_onset = onset_candidate.any(dim=1)
+    onset_bin = onset_candidate.to(torch.int64).argmax(dim=1)
+
+    bins = torch.arange(steps, device=target.device).view(1, steps, 1)
+    decision_valid = at_risk & (bins > 0)
+    decision_valid = decision_valid & (~has_onset[:, None] | (bins <= onset_bin[:, None]))
+    hazard_target = decision_valid & has_onset[:, None] & (bins == onset_bin[:, None])
+    return hazard_target.to(target.dtype), decision_valid, has_onset
+
+
+def part_balanced_transition_statistics(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    motion_threshold: float = FUTURE_TRANSITION_MOTION_THRESHOLD,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return part-balanced censored-BCE statistics for motion onset."""
+
+    if logits.ndim != 3 or logits.shape[-1] != len(wholebody133_parts()) + 1:
+        raise ValueError("future hazard logits must have shape [B,K,11]")
+    if logits.shape[:2] != target.shape[:2]:
+        raise ValueError("future hazard logits and teacher bins must match")
+    if not torch.isfinite(logits).all():
+        raise ValueError("future hazard logits must be finite")
+    hazard_target, decision_valid, has_onset = future_transition_hazard_targets(
+        target,
+        valid,
+        motion_threshold=motion_threshold,
+    )
+    hazard_target = hazard_target.to(device=logits.device, dtype=logits.dtype)
+    decision_valid = decision_valid.to(device=logits.device)
+    has_onset = has_onset.to(device=logits.device)
+    values = F.binary_cross_entropy_with_logits(logits, hazard_target, reduction="none")
+    decision_count = decision_valid.sum(dim=1)
+    unit_mean = (values * decision_valid).sum(dim=1) / decision_count.clamp_min(1)
+    supported = decision_count > 0
+    total = (unit_mean * supported).sum()
+    count = supported.sum().to(logits.dtype)
+    event_count = (has_onset & supported).sum().to(logits.dtype)
+    censored_count = (~has_onset & supported).sum().to(logits.dtype)
+    return total, count, event_count, censored_count, decision_valid.sum().to(logits.dtype)
+
+
 class SkeletonFutureLoss(nn.Module):
-    """Past-only training objective for semantic prediction and grounded routing."""
+    """Causal inference objective with training-only future-state supervision."""
 
     def __init__(
         self,
@@ -96,6 +271,11 @@ class SkeletonFutureLoss(nn.Module):
         grounding_mode_weight: float = 0.1,
         grounding_margin: float = 0.1,
         smoothness_weight: float = 0.02,
+        trajectory_weight: float = 0.0,
+        trajectory_beta: float = 0.05,
+        trajectory_scale: float = 0.0758,
+        transition_weight: float = 0.1,
+        transition_motion_threshold: float = FUTURE_TRANSITION_MOTION_THRESHOLD,
         distributed_backward: bool = True,
     ) -> None:
         super().__init__()
@@ -108,6 +288,8 @@ class SkeletonFutureLoss(nn.Module):
             grounding_weight,
             grounding_mode_weight,
             smoothness_weight,
+            trajectory_weight,
+            transition_weight,
         )
         if not all(math.isfinite(value) and value >= 0 for value in weights):
             raise ValueError("loss weights must be finite and non-negative")
@@ -124,6 +306,12 @@ class SkeletonFutureLoss(nn.Module):
             raise ValueError("minimum semantic entropy fractions must be in [0,1]")
         if not math.isfinite(grounding_margin) or grounding_margin < 0:
             raise ValueError("grounding_margin must be finite and non-negative")
+        if not all(
+            math.isfinite(value) and value > 0 for value in (trajectory_beta, trajectory_scale)
+        ):
+            raise ValueError("trajectory beta and scale must be finite and positive")
+        if not math.isfinite(transition_motion_threshold) or transition_motion_threshold <= 0:
+            raise ValueError("transition motion threshold must be finite and positive")
         self.semantic_weight = semantic_weight
         self.semantic_temperature = semantic_temperature
         self.prototype_temperature = prototype_temperature
@@ -137,6 +325,11 @@ class SkeletonFutureLoss(nn.Module):
         self.grounding_mode_weight = grounding_mode_weight
         self.grounding_margin = grounding_margin
         self.smoothness_weight = smoothness_weight
+        self.trajectory_weight = trajectory_weight
+        self.trajectory_beta = trajectory_beta
+        self.trajectory_scale = trajectory_scale
+        self.transition_weight = transition_weight
+        self.transition_motion_threshold = transition_motion_threshold
         self.distributed_backward = distributed_backward
 
     def forward(
@@ -147,6 +340,8 @@ class SkeletonFutureLoss(nn.Module):
         interaction_object_mask: torch.Tensor | None = None,
         interaction_object_valid: torch.Tensor | None = None,
         interaction_object_confidence: torch.Tensor | None = None,
+        future_pose2d_target: torch.Tensor | None = None,
+        future_pose2d_valid: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if outputs["logits"].ndim == 3:
             batch, horizons = outputs["logits"].shape[:2]
@@ -172,6 +367,8 @@ class SkeletonFutureLoss(nn.Module):
                 interaction_object_mask=flatten(interaction_object_mask),
                 interaction_object_valid=flatten(interaction_object_valid),
                 interaction_object_confidence=flatten(interaction_object_confidence),
+                future_pose2d_target=flatten(future_pose2d_target),
+                future_pose2d_valid=flatten(future_pose2d_valid),
             )
 
         if targets.ndim != 1 or outputs["logits"].shape[0] != targets.shape[0]:
@@ -382,13 +579,59 @@ class SkeletonFutureLoss(nn.Module):
                 )
             grounding = grounding_mass + self.grounding_mode_weight * grounding_mode
 
+        trajectory_raw = zero
+        trajectory = zero
+        if self.trajectory_weight:
+            if future_pose2d_target is None or future_pose2d_valid is None:
+                raise ValueError("positive trajectory weight requires future pose targets")
+            prediction = outputs.get("future_pose2d_raw")
+            if prediction is None:
+                raise ValueError("future_pose2d_raw is required for trajectory supervision")
+            trajectory_sum, trajectory_count = part_balanced_trajectory_statistics(
+                prediction,
+                future_pose2d_target,
+                future_pose2d_valid,
+                beta=self.trajectory_beta,
+            )
+            trajectory_raw = masked_mean("trajectory_raw", trajectory_sum, trajectory_count)
+            # Normalize the small coordinate loss to the CE scale. The scale is
+            # measured once from the constant-last-pose baseline on the teacher set.
+            trajectory = (
+                trajectory_raw * math.log(outputs["logits"].shape[-1]) / self.trajectory_scale
+            )
+
+        transition_raw = zero
+        transition = zero
+        transition_event_count = zero.detach()
+        transition_censored_count = zero.detach()
+        transition_decision_count = zero.detach()
+        if self.transition_weight:
+            if future_pose2d_target is None or future_pose2d_valid is None:
+                raise ValueError("positive transition weight requires future pose targets")
+            hazard_logits = outputs.get("future_hazard_logits")
+            if hazard_logits is None:
+                raise ValueError("future_hazard_logits is required for transition supervision")
+            (
+                transition_sum,
+                transition_count,
+                transition_event_count,
+                transition_censored_count,
+                transition_decision_count,
+            ) = part_balanced_transition_statistics(
+                hazard_logits,
+                future_pose2d_target,
+                future_pose2d_valid,
+                motion_threshold=self.transition_motion_threshold,
+            )
+            transition_raw = masked_mean("transition_raw", transition_sum, transition_count)
+            transition = transition_raw * math.log(outputs["logits"].shape[-1]) / math.log(2)
+
         smoothness = zero
         if self.smoothness_weight:
             required = (
                 "past_body_centers",
                 "past_body_route_valid",
                 "object_centers",
-                "future_pose2d",
             )
             if any(name not in outputs for name in required):
                 raise ValueError("route outputs are required for smoothness")
@@ -396,11 +639,9 @@ class SkeletonFutureLoss(nn.Module):
                 outputs["past_body_centers"], outputs["past_body_route_valid"]
             )
             object_sum, object_count = canonical_curve_statistics(outputs["object_centers"])
-            future_sum, future_count = canonical_curve_statistics(outputs["future_pose2d"])
             body_smooth = masked_mean("body_smooth", body_sum, body_count)
             object_smooth = masked_mean("object_smooth", object_sum, object_count)
-            future_smooth = masked_mean("future_smooth", future_sum, future_count)
-            smoothness = body_smooth + object_smooth + future_smooth
+            smoothness = body_smooth + object_smooth
 
         statistics["final_sum"] = statistics["semantic_sum"]
         statistics["final_count"] = statistics["semantic_count"]
@@ -410,6 +651,8 @@ class SkeletonFutureLoss(nn.Module):
             ("semantic_temporal_coverage", semantic_temporal_coverage),
             ("semantic_scale_coverage", semantic_scale_coverage),
             ("grounding", grounding),
+            ("trajectory", trajectory),
+            ("transition", transition),
             ("smoothness", smoothness),
         ):
             statistics.setdefault(f"{name}_sum", value.detach() * count)
@@ -418,12 +661,28 @@ class SkeletonFutureLoss(nn.Module):
             statistics.setdefault(f"{name}_sum", zero.detach())
             statistics.setdefault(f"{name}_count", zero.detach())
 
+        diagnostics: dict[str, torch.Tensor] = {}
+        for name in (
+            "dynamic_route_gate",
+            "dynamic_semantic_gate",
+            "dynamic_semantic_residual_norm",
+            "dynamic_semantic_effect_norm",
+        ):
+            value = outputs.get(name)
+            if isinstance(value, torch.Tensor):
+                values = value.detach().float().reshape(-1)
+                diagnostics[name] = values.mean()
+                statistics[f"{name}_sum"] = values.sum()
+                statistics[f"{name}_count"] = values.new_tensor(values.numel())
+
         total = (
             self.semantic_weight * semantic
             + self.semantic_multiscale_weight * semantic_multiscale
             + self.skeleton_weight * skeleton
             + self.future_branch_weight * future_branch
             + self.grounding_weight * grounding
+            + self.trajectory_weight * trajectory
+            + self.transition_weight * transition
             + self.smoothness_weight * smoothness
         )
         return {
@@ -441,6 +700,14 @@ class SkeletonFutureLoss(nn.Module):
             "grounding_mode": grounding_mode,
             "grounding_valid_count": grounding_valid_count,
             "attention_mass_inside_object": attention_mass_inside_object,
+            "trajectory": trajectory,
+            "trajectory_raw": trajectory_raw,
+            "transition": transition,
+            "transition_raw": transition_raw,
+            "transition_event_count": transition_event_count.detach(),
+            "transition_censored_count": transition_censored_count.detach(),
+            "transition_decision_count": transition_decision_count.detach(),
             "smoothness": smoothness,
+            **diagnostics,
             **statistics,
         }

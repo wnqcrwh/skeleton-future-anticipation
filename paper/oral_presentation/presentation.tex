@@ -1,0 +1,899 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usetheme{metropolis}
+\metroset{progressbar=frametitle,numbering=fraction,block=fill}
+\usepackage{appendixnumberbeamer}
+\usepackage{booktabs}
+\usepackage{colortbl}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,decorations.pathreplacing}
+\usepackage{amsmath}
+\usepackage{siunitx}
+\usepackage{ragged2e}
+\usepackage{microtype}
+
+\definecolor{sfanavy}{HTML}{17324D}
+\definecolor{sfablue}{HTML}{2E6F9E}
+\definecolor{sfaorange}{HTML}{E77C3C}
+\definecolor{sfagreen}{HTML}{4E9A6D}
+\definecolor{sfapurple}{HTML}{7554A3}
+\definecolor{sfalight}{HTML}{EEF4F8}
+\definecolor{sfagrey}{HTML}{5E6B75}
+\setbeamercolor{normal text}{fg=sfanavy,bg=white}
+\setbeamercolor{frametitle}{fg=white,bg=sfanavy}
+\setbeamercolor{progress bar}{fg=sfaorange,bg=sfalight}
+\setbeamercolor{progress bar in head/foot}{fg=sfaorange,bg=sfalight}
+\setbeamercolor{alerted text}{fg=sfaorange}
+\setbeamercolor{block title}{fg=white,bg=sfablue}
+\setbeamercolor{block body}{fg=sfanavy,bg=sfalight}
+\setbeamercolor{block title example}{fg=white,bg=sfagreen}
+\setbeamercolor{block body example}{fg=sfanavy,bg=sfagreen!10}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize item}{\color{sfaorange}\small\raise0.15ex\hbox{$\blacktriangleright$}}
+\setbeamertemplate{itemize subitem}{\color{sfablue}\scriptsize\raise0.15ex\hbox{$\blacktriangleright$}}
+\setlength{\leftmargini}{1.4em}
+\setlength{\leftmarginii}{1.2em}
+
+\newcommand{\SFA}{\textsc{SFA}}
+\newcommand{\pp}{\,pp}
+\newcommand{\slidetime}{--}
+\newcommand{\settime}[1]{\renewcommand{\slidetime}{#1}}
+\setbeamertemplate{frame footer}{\scriptsize\color{sfagrey}{Li Shiyi \enspace | \enspace planned speaking time: \slidetime}}
+
+\newcommand{\metricbox}[3]{%
+  \begin{minipage}[t]{0.30\linewidth}
+    \centering
+    {\scriptsize\color{sfagrey}#1}\par\vspace{0.2em}
+    {\LARGE\bfseries\color{sfaorange}#2}\par\vspace{0.15em}
+    {\scriptsize #3}
+  \end{minipage}}
+
+\newcommand{\sourcefoot}[1]{%
+  \par\vspace{0.12cm}\begingroup\fontsize{6.7}{7.6}\selectfont\color{sfagrey}#1\par\endgroup}
+
+\title{Skeleton Future Anticipation}
+\subtitle{Whole-body forecast-guided visual routing for multi-horizon action anticipation}
+\author{Li Shiyi}
+\institute{ARIN7600 Artificial Intelligence Project\\The University of Hong Kong}
+\date{December 2026}
+
+\begin{document}
+
+% 1 ---------------------------------------------------------------------------
+\settime{1:00}
+\begin{frame}[plain]
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.43\textwidth}
+      \vspace{0.8cm}
+      {\color{sfaorange}\rule{2.4cm}{2.5pt}}\par\vspace{0.55cm}
+      {\fontsize{27}{31}\selectfont\bfseries\color{sfanavy}Skeleton Future\\Anticipation}\par
+      \vspace{0.35cm}
+      {\large Whole-body forecast-guided visual routing for multi-horizon action anticipation}\par
+      \vspace{0.75cm}
+      {\normalsize Li Shiyi}\par
+      {\small ARIN7600 Artificial Intelligence Project}\par
+      {\small The University of Hong Kong}\par
+      \vfill
+      {\scriptsize\color{sfagrey}Oral presentation \enspace | \enspace 40 minutes + 10 minutes Q\&A}
+    \end{column}
+    \begin{column}{0.55\textwidth}
+      \vspace{0.18cm}
+      \includegraphics[width=\linewidth,height=0.88\textheight,keepaspectratio]{../final_report/figures/figure2_interaction_field.png}
+      \vspace{-0.2cm}
+      {\tiny\color{sfagrey}Concept illustration: similar motion, different object context.}
+    \end{column}
+  \end{columns}
+  \note{Open with the task distinction: the model must predict an action before it starts. State the central idea in one sentence: predict where the body is likely to move, then use that forecast to decide where the video model should look. Preview the fixed E8 result and the paired alpha audit without giving every number yet.}
+\end{frame}
+
+% 2 ---------------------------------------------------------------------------
+\settime{1:00}
+\begin{frame}{Talk map}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{1. Problem and project evolution}
+        Why future motion can guide visual evidence, and how the interim design changed
+      \end{block}
+      \begin{block}{2. Data, protocol, and model}
+        Leakage-safe multi-horizon evaluation and the final Full architecture
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{exampleblock}{3. Evidence}
+        Fixed E8 comparison, horizon consistency, and same-checkpoint routing audit
+      \end{exampleblock}
+      \begin{block}{4. Interpretation}
+        What the results establish, what remains open, and the next decisive tests
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{0.2cm}
+  \centering\small\color{sfagrey}The first 31 minutes establish the evidence; the final 9 minutes interpret and defend it.
+  \note{Explain the talk structure and the evidence hierarchy. The endpoint comparison answers whether the complete Full recipe performed better. The alpha audit answers whether the learned dynamic path contributes on one fixed checkpoint. The training diagnostics show that the path learned without numerical failure.}
+\end{frame}
+
+% 3 ---------------------------------------------------------------------------
+\settime{2:30}
+\begin{frame}{Similar reaches require different visual evidence}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.62\textwidth}
+      \includegraphics[width=\linewidth]{../final_report/figures/figure2_interaction_field.png}
+      \vspace{0.04cm}\par
+      {\tiny\color{sfagrey}Project concept illustration; not an Ego-Exo4D sample.}
+    \end{column}
+    \begin{column}{0.34\textwidth}
+      \small
+      \vspace{0.08cm}
+      \begin{block}{Anticipation constraint}
+        The observation stops before the target action begins.
+      \end{block}
+      \vspace{0.15cm}
+      \begin{exampleblock}{Working hypothesis}
+        Body motion estimates \emph{where} the interaction will occur. Local RGB evidence helps decide \emph{what} the interaction means.
+      \end{exampleblock}
+      \vspace{0.15cm}
+      Global video features can emphasize salient but irrelevant objects. A future-motion prior can narrow the visual search.
+    \end{column}
+  \end{columns}
+  \note{Use the cup and drawer example. The early reaching posture is intentionally similar, so skeleton evidence alone can remain ambiguous. A global video encoder can also attend to unrelated objects. This motivates a directional pipeline: forecast body motion first, then use that prediction to route evidence in already observed frames. Emphasize that no future pixels enter inference.}
+\end{frame}
+
+% 4 ---------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{The project asks whether forecasted motion is a useful routing signal}
+  \begin{block}{Research question}
+    Can an integrated pathway trained with direct whole-body future-motion supervision provide a useful routing signal for multi-horizon exocentric action anticipation?
+  \end{block}
+  \vspace{0.35cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \textbf{Technical objectives}
+      \begin{itemize}
+        \item preserve temporal causality at 0.5, 1, 2, and 4 seconds
+        \item predict future offsets and transition hazards
+        \item route past visual features with conservative learned gates
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Evidence objectives}
+      \begin{itemize}
+        \item compare fixed Static E8 and Full A E8 endpoints
+        \item intervene on routing at one fixed checkpoint
+        \item retain complete logs, hashes, and horizon tables
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \note{Separate the engineering objective from the claim. The project does not claim the first skeleton Transformer or the first visual backbone. Its contribution is the controlled use of directly supervised future whole-body motion to route observed visual evidence. The evidence objective matters because the project changed substantially after the interim report.}
+\end{frame}
+
+% 5 ---------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{The interim concept became a safer and more trainable system}
+  \small
+  \renewcommand{\arraystretch}{1.28}
+  \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.25\linewidth}
+    >{\centering\arraybackslash}p{0.035\linewidth}
+    >{\raggedright\arraybackslash}p{0.32\linewidth}
+    >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Interim concept} & & \textbf{Final decision} & \textbf{Evidence-led reason} \\
+    \midrule
+    COCO-17 body skeleton & $\Rightarrow$ & \cellcolor{sfagreen!10}WholeBody133 with 65 routing joints & Hands and feet carry fine interaction cues \\
+    Optional active-hand refinement & $\Rightarrow$ & \cellcolor{sfagreen!10}Direct offset and censored hazard heads & Dense, mask-aware future supervision \\
+    Potentially strong dynamic branch & $\Rightarrow$ & \cellcolor{sfagreen!10}Low-initialized route and semantic gates & Preserve useful transferred Static features \\
+    Conceptual evaluation plan & $\Rightarrow$ & \cellcolor{sfagreen!10}Frozen manifests, hashes, and paired audit & Bind each claim to exact artefacts \\
+    \bottomrule
+  \end{tabularx}
+  \vspace{0.45cm}
+  \small\color{sfagrey}The trial history is used as design evidence: each retained change closes a specific failure mode or attribution risk.
+  \note{Trace the change from the interim report rather than presenting the final architecture as inevitable. The move to WholeBody133 follows the need for hand and foot detail. Direct trajectory and hazard losses prevent action classification from becoming the only learning signal. Conservative gates let the Full path begin near the transferred Static solution. Frozen manifests and hashes convert experiment monitoring into an auditable record.}
+\end{frame}
+
+% 6 ---------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{The frozen task contains 2,335 train and 612 validation annotations}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.42\textwidth}
+      \vspace{0.2cm}
+      \metricbox{Training annotations}{2,335}{225 takes}
+      \hfill
+      \metricbox{Validation annotations}{612}{59 takes}
+      \hfill
+      \metricbox{Action vocabulary}{67}{train-defined classes}
+      \vspace{0.65cm}
+      \begin{block}{Split contract}
+        Training and validation takes are disjoint. The class mapping and semantic prototypes are fixed from training-side artefacts.
+      \end{block}
+    \end{column}
+    \begin{column}{0.54\textwidth}
+      \textbf{Inference inputs}
+      \begin{itemize}
+        \item past exocentric RGB
+        \item past RTMW WholeBody133 2D pose
+        \item requested anticipation horizon
+      \end{itemize}
+      \vspace{0.15cm}
+      \textbf{Training-only pseudo-teacher}
+      \begin{itemize}
+        \item 15 future pose samples from $[s-0.5, s+1.0]$
+        \item invalid joints and times after action end are masked
+        \item future pose never enters the inference input
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \sourcefoot{Frozen custom Ego-Exo4D subset; figures are annotation counts, not four-horizon view counts.}
+  \note{Clarify the unit of analysis. One annotation is one action instance. It produces four horizon views, but those views stay grouped for splitting and sampling. State the take-disjoint split and the 67-class vocabulary. Then distinguish inputs from privileged supervision: future pose teaches the forecast head during training but cannot enter inference.}
+\end{frame}
+
+% 7 ---------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{Each horizon uses its own four-second causal history}
+  \centering
+  \begin{tikzpicture}[x=1.35cm,y=0.9cm,>=Stealth, font=\small]
+    \draw[->,thick,sfanavy] (-5.0,0) -- (1.2,0) node[right] {time};
+    \draw[very thick,sfaorange] (0,-0.18) -- (0,4.5);
+    \node[above,sfaorange] at (0,4.5) {action starts at $s$};
+    \foreach \y/\h/\col in {0.6/4/sfapurple,1.6/2/sfagreen,2.6/1/sfablue,3.6/0.5/sfaorange}{
+      \pgfmathsetmacro{\xend}{-\h/1.35}
+      \pgfmathsetmacro{\xstart}{\xend-4/1.35}
+      \draw[line width=7pt,\col!70] (\xstart,\y) -- (\xend,\y);
+      \draw[dashed,\col] (\xend,0.2) -- (\xend,\y+0.15);
+      \node[left] at (-5.0,\y) {$h=\h$ s};
+      \node[above,\col] at ({(\xstart+\xend)/2},\y+0.08) {$[s-h-4,\,s-h)$};
+    }
+    \node[draw=sfagreen,fill=sfagreen!10,rounded corners=2pt,align=left,text width=4.25cm] at (-2.5,-0.95)
+      {One annotation groups all four views.\\The boundary frame $s-h$ is excluded.};
+    \node[draw=sfablue,fill=sfablue!8,rounded corners=2pt,align=left,text width=4.25cm] at (1.55,1.9)
+      {The model predicts the same target action from four different causal cutoffs.};
+  \end{tikzpicture}
+  \sourcefoot{Implemented protocol: $h\in\{0.5,1,2,4\}$ seconds and observation length $L=4$ seconds.}
+  \note{Walk through the timing equation. For each target starting at s, the observation ends at s minus h and spans four seconds. The half-open interval excludes the boundary frame. The four windows are correlated views of one annotation, so they remain one grouped item during sampling and partitioning. This prevents horizon leakage and inflated annotation counts.}
+\end{frame}
+
+% 8 ---------------------------------------------------------------------------
+\settime{2:30}
+\begin{frame}{The Full system predicts motion before it routes visual evidence}
+  \centering
+  \resizebox{0.985\linewidth}{!}{%
+  \begin{tikzpicture}[node distance=0.33cm, font=\scriptsize,
+    box/.style={draw=sfanavy!65,rounded corners=2pt,minimum height=1.05cm,align=center,fill=white,text width=2.15cm},
+    dyn/.style={draw=sfaorange,rounded corners=2pt,minimum height=1.05cm,align=center,fill=sfaorange!10,text width=2.15cm},
+    vis/.style={draw=sfagreen,rounded corners=2pt,minimum height=1.05cm,align=center,fill=sfagreen!10,text width=2.15cm},
+    sem/.style={draw=sfapurple,rounded corners=2pt,minimum height=1.05cm,align=center,fill=sfapurple!10,text width=2.15cm}]
+    \node[box] (input) {Past RGB +\\WholeBody133 + horizon};
+    \node[box,right=of input] (pose) {Multi-scale causal\\skeleton encoder};
+    \node[dyn,right=of pose] (forecast) {15-step future offsets\\+ 11 hazards};
+    \node[vis,right=of forecast] (route) {Motion-guided route\\over past visual tokens};
+    \node[vis,right=of route] (tubes) {Shared X3D-S\\body and object tubes};
+    \node[sem,right=of tubes] (fuse) {Gated semantic residual\\+ fixed prototypes};
+    \draw[-{Stealth[length=2mm]},thick] (input)--(pose);
+    \draw[-{Stealth[length=2mm]},thick,sfaorange] (pose)--(forecast);
+    \draw[-{Stealth[length=2mm]},thick,sfaorange] (forecast)--(route);
+    \draw[-{Stealth[length=2mm]},thick,sfagreen] (route)--(tubes);
+    \draw[-{Stealth[length=2mm]},thick,sfapurple] (tubes)--(fuse);
+    \node[draw=sfaorange,dashed,fit=(forecast)(route),inner sep=5pt,label={[sfaorange]above:dynamic pathway}] {};
+    \node[below=0.55cm of pose,box,text width=2.25cm] (dino) {Frozen DINOv2\\global + patch tokens};
+    \draw[-{Stealth[length=2mm]},thick,sfablue] (input.south) |- (dino.west);
+    \draw[-{Stealth[length=2mm]},thick,sfablue] (dino.east) -| (route.south);
+    \node[below=0.55cm of fuse,sem,text width=2.25cm] (proto) {67 frozen 768-D\\text prototypes};
+    \draw[-{Stealth[length=2mm]},thick,sfapurple] (proto)--(fuse);
+  \end{tikzpicture}}
+  \vspace{0.55cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \small\textbf{No future input at inference}\par
+      \scriptsize The forecast is generated from the causal history, then used internally.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \small\textbf{Conservative transfer}\par
+      \scriptsize 922 Static E4 tensors initialize the Full model; dynamic routes begin weak.
+    \end{column}
+  \end{columns}
+  \note{Read the architecture left to right. The skeleton encoder consumes only past pose. The future decoder predicts trajectories and hazards. Those predictions guide DINOv2 token routing and X3D tube extraction. A semantic residual then adjusts the fused representation before cosine comparison with fixed text prototypes. Stress the order: the model does not observe the future and then explain it. It predicts the future from the past and uses that prediction to look at the past more selectively.}
+\end{frame}
+
+% 9 ---------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{Multi-scale skeleton tokens retain short and long motion cues}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.54\textwidth}
+      \centering
+      \begin{tikzpicture}[font=\small,>=Stealth]
+        \foreach \x/\lab/\col in {0/8 frames/sfaorange,1.7/30 frames/sfagreen,3.4/60 frames/sfablue}{
+          \draw[fill=\col!18,draw=\col,rounded corners=2pt] (\x,2.65) rectangle +(1.35,0.62);
+          \node at (\x+0.675,2.96) {\lab};
+          \draw[-{Stealth[length=2mm]},thick,\col] (\x+0.675,2.65) -- (2.38,1.8);
+        }
+        \draw[fill=sfalight,draw=sfanavy,rounded corners=2pt] (1.0,0.65) rectangle +(2.75,1.1);
+        \node[align=center] at (2.375,1.2) {6-layer Transformer\\horizon conditioned};
+        \draw[-{Stealth[length=2mm]},thick] (2.375,0.65) -- (2.375,-0.05);
+        \draw[fill=sfapurple!12,draw=sfapurple,rounded corners=2pt] (1.0,-0.68) rectangle +(2.75,0.62);
+        \node at (2.375,-0.37) {10 anatomical group tokens};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \begin{block}{Inputs per joint}
+        Position, velocity, acceleration, confidence, and validity on a person-centred canvas
+      \end{block}
+      \begin{exampleblock}{Retained global motion}
+        A separate root stream preserves image-plane translation removed by centring.
+      \end{exampleblock}
+      \small\textbf{Routing subset:} 65 joints across body, feet, and hands. Dense facial landmarks are masked except coarse head points.
+    \end{column}
+  \end{columns}
+  \note{Explain why three time scales share one four-second history. Short-scale tokens capture late movement; long-scale tokens preserve earlier intent and global translation. Anatomical grouping reduces the dense whole-body pose into ten explicit anatomical units. Confidence and validity masks are essential because RTMW is a pseudo-teacher and occlusion is common.}
+\end{frame}
+
+% 10 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{Direct supervision separates where the body moves from when it activates}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{block}{Trajectory head}
+        \centering
+        $\hat{P}_{t+k}=P_{\mathrm{last}}+\Delta P_k$\par\vspace{0.25cm}
+        \small 15 time queries predict WholeBody133 offsets. Part-balanced Smooth-L1 supervises valid joints.
+      \end{block}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{exampleblock}{Transition head}
+        \centering
+        $q_{p,k}=\sigma(z_{p,k})$\par
+        $\pi_{p,k}=q_{p,k}\prod_{\ell<k}(1-q_{p,\ell})$\par\vspace{0.18cm}
+        \small 11 censored hazards model the first activation time for each anatomical part.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+  \vspace{0.35cm}
+  \centering
+  \begin{tikzpicture}[font=\scriptsize,>=Stealth]
+    \draw[thick,sfagrey] (0,0) -- (10.3,0);
+    \foreach \x in {0,...,14}{\fill[sfablue!65] ({0.25+0.7*\x},0) circle (1.7pt);}
+    \node[above] at (0.25,0.08) {$s-0.5$};
+    \node[above] at (10.05,0.08) {$s+1.0$};
+    \draw[decorate,decoration={brace,amplitude=4pt},sfaorange] (0.25,-0.25) -- (10.05,-0.25);
+    \node[below=0.2cm] at (5.15,-0.25) {training-only future-pose search interval};
+  \end{tikzpicture}
+  \note{The two heads answer different questions. Offsets estimate spatial movement. Hazards estimate when each part first becomes active, with censoring after action end. Direct losses give the future branch its own learning signal. This matters for attribution because the action classifier cannot be the only route by which the forecast head learns.}
+\end{frame}
+
+% 11 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{Two low-initialized gates turn forecasts into routing evidence}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.52\textwidth}
+      \begin{block}{Geometric route}
+        \[
+          \alpha_{\mathrm{route}}=\alpha\,\sigma(g_r(d))
+        \]
+        Predicted part paths bias patch selection and body/object tube locations.
+      \end{block}
+      \begin{exampleblock}{Semantic residual}
+        \[
+          f=f_{\mathrm{base}}+\alpha\,\sigma(g_s(d))\,r(d)
+        \]
+        Motion-conditioned evidence adjusts the fused representation before prototype scoring.
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.44\textwidth}
+      \vspace{0.25cm}
+      \textbf{Initialization protects the transferred solution}
+      \begin{itemize}
+        \item route gate starts near 0.05
+        \item semantic gate starts near 0.25
+        \item residual output starts at zero
+        \item formal training keeps $\alpha=1$
+      \end{itemize}
+      \vspace{0.3cm}
+      \small The paired audit later changes only $\alpha$ at evaluation, disabling both dynamic terms on the same checkpoint.
+    \end{column}
+  \end{columns}
+  \note{Explain the conservative design. Static features transfer into Full. If new paths began with large random effects, they could destabilize useful representations. The gates and zero residual let the model add dynamic information gradually. Alpha is fixed at one during formal training; it becomes an intervention switch only during the paired evaluation.}
+\end{frame}
+
+% 12 --------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{The objective gives the future branch explicit, masked supervision}
+  \begin{block}{Full training objective}
+    \small
+    \[
+    \mathcal{L}=\mathcal{L}_{\mathrm{sem}}
+      +0.05\mathcal{L}_{\mathrm{multiscale}}
+      +0.30\mathcal{L}_{\mathrm{skeleton}}
+      +0.10\mathcal{L}_{\mathrm{future}}
+      +0.20\widetilde{\mathcal{L}}_{\mathrm{traj}}
+      +0.10\widetilde{\mathcal{L}}_{\mathrm{hazard}}
+      +0.02\mathcal{L}_{\mathrm{smooth}}.
+    \]
+  \end{block}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \small\textbf{Trajectory calibration}\par
+      \scriptsize Part-balanced Smooth-L1 with $\beta=0.05$ and frozen scale 0.0602647.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \small\textbf{Hazard calibration}\par
+      \scriptsize Part-balanced censored BCE with a 0.15 movement threshold.
+    \end{column}
+  \end{columns}
+  \vspace{0.35cm}
+  \centering\small\color{sfagrey}Missing pseudo-targets mask only their auxiliary loss; the action sample remains in training.
+  \note{Do not read every coefficient slowly. Explain the structure: semantic classification remains primary, skeleton and multiscale terms stabilize representation learning, and the trajectory and hazard losses supervise the future branch directly. The masks preserve samples even when a pseudo-target is unavailable.}
+\end{frame}
+
+% 13 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{The headline comparison uses fixed E8 endpoints}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{block}{Static E8}
+        Eight Static epochs with observed-motion routing, square-root balanced sampling, and first-epoch X3D freeze
+      \end{block}
+      \begin{exampleblock}{Full A E8}
+        Static E4 transfer followed by eight Full epochs with future losses and dynamic routes
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \textbf{Shared contract}
+      \begin{itemize}
+        \item frozen 67-class split and prototypes
+        \item seed 7, BF16, batch 8, AdamW
+        \item 292 train updates and 77 validation batches per epoch
+        \item same DINOv2 revision and X3D-S initialization
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \vspace{0.25cm}
+  \begin{alertblock}{Interpretation boundary}
+    This frozen system-level comparison is not compute matched: Full A includes four prior Static epochs. It does not isolate one architectural variable.
+  \end{alertblock}
+  \note{Define the main claim before showing the result. E8 was the fixed endpoint for both systems, not the best checkpoint selected after looking at the curve. Shared artefacts make the comparison meaningful, but sampling, X3D schedule, auxiliary losses, and initialization differ. Therefore the result supports the integrated Full recipe, not a single-variable causal claim.}
+\end{frame}
+
+% 14 --------------------------------------------------------------------------
+\settime{3:00}
+\begin{frame}{Full A E8 improves all three overall metrics}
+  \centering
+  \includegraphics[width=0.93\linewidth,height=0.59\textheight,keepaspectratio]{../final_report/figures/main_results.png}
+  \vspace{-0.1cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.32\textwidth}\centering
+      {\large\bfseries\color{sfaorange}+1.6340 pp}\par
+      {\scriptsize Top-1}
+    \end{column}
+    \begin{column}{0.32\textwidth}\centering
+      {\large\bfseries\color{sfaorange}+1.6748 pp}\par
+      {\scriptsize Top-5}
+    \end{column}
+    \begin{column}{0.32\textwidth}\centering
+      {\large\bfseries\color{sfaorange}+1.0738 pp}\par
+      {\scriptsize mean recall}
+    \end{column}
+  \end{columns}
+  \sourcefoot{Frozen 612-annotation validation split. Higher is better. Percentage-point differences are Full A E8 minus Static E8.}
+  \note{Lead with the exact overall values: Static 8.62 Top-1, 29.17 Top-5, and 9.24 MR; Full 10.25, 30.84, and 10.31. Then give the differences. The heat map previews the stronger observation: every horizon-metric cell is positive. Avoid treating the composite loss difference as comparable because Static and Full optimize different objectives.}
+\end{frame}
+
+% 15 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{The endpoint advantage is positive in all 12 horizon cells}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.62\textwidth}
+      \centering
+      \renewcommand{\arraystretch}{1.25}
+      \begin{tabular}{lrrr}
+        \toprule
+        Horizon & $\Delta$ Top-1 & $\Delta$ Top-5 & $\Delta$ MR \\
+        \midrule
+        0.5 s & \textbf{+2.61} & +0.98 & \textbf{+2.28} \\
+        1 s   & +1.14 & +1.31 & +0.17 \\
+        2 s   & +0.98 & \textbf{+2.29} & +0.07 \\
+        4 s   & +1.80 & +2.12 & +1.77 \\
+        \bottomrule
+      \end{tabular}
+      \vspace{0.3cm}
+      \scriptsize Full A E8 minus Static E8, percentage points
+    \end{column}
+    \begin{column}{0.34\textwidth}
+      \begin{exampleblock}{What the table shows}
+        The direction persists at near and distant horizons and for frequency-sensitive MR.
+      \end{exampleblock}
+      \begin{block}{What it does not show}
+        The magnitude is uneven. MR margins at 1 and 2 seconds are small.
+      \end{block}
+    \end{column}
+  \end{columns}
+  \sourcefoot{Exact source values are retained in backup slide 23 and the final report appendix.}
+  \note{This slide supports the central claim more strongly than the aggregate alone. Highlight the 0.5-second Top-1 and MR gains, the 2-second Top-5 gain, and the broad 4-second gain. Then acknowledge the small MR margins at one and two seconds. The correct conclusion is directional consistency across horizons, not equal improvement everywhere.}
+\end{frame}
+
+% 16 --------------------------------------------------------------------------
+\settime{2:30}
+\begin{frame}{A paired intervention gives a positive aggregate alpha contrast}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.66\textwidth}
+      \includegraphics[width=\linewidth]{../final_report/figures/alpha_audit.png}
+    \end{column}
+    \begin{column}{0.30\textwidth}
+      \begin{exampleblock}{Controlled change}
+        Same A E1 checkpoint, same 612 samples, same evaluator. Only inference $\alpha$ changes from 1 to 0.
+      \end{exampleblock}
+      \vspace{0.2cm}
+      \small Overall $\alpha=1$ minus $\alpha=0$:
+      \begin{itemize}
+        \item Top-1: $+0.3268\pp$
+        \item Top-5: $+0.6127\pp$
+        \item MR: $+0.4414\pp$
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \sourcefoot{Checkpoint selection used alpha=1 validation only. E1 and E8 tied on Top-1; E1 won the specified Top-5, MR, and loss tie-breaks.}
+  \note{Keep this distinct from the E8 comparison. The alpha-one-only ranking was specified before consulting alpha-zero and selected A E1. Both evaluations load the same checkpoint and enumerate the same validation samples. Overall metrics fall when the dynamic pathway is disabled. The horizon effect is heterogeneous and strongest at two seconds; one second is slightly negative. Therefore the audit records a positive aggregate checkpoint-level alpha contrast, not uniform benefit at every horizon or an isolated component effect.}
+\end{frame}
+
+% 17 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{The dynamic pathway learns while validation accuracy plateaus}
+  \centering
+  \includegraphics[width=0.94\linewidth]{../final_report/figures/training_dynamics.png}
+  \vspace{-0.1cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \small Train Top-1 rises from 20.94\% to 29.33\%, while validation Top-1 returns to 10.25\% at E8.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \small The mean route gate falls from 0.0352 to 0.0128 as semantic effect norm rises from 0.165 to 1.403.
+    \end{column}
+  \end{columns}
+  \sourcefoot{Run A epoch-end diagnostics. No current-run NaN, Inf, OOM, CUDA, or data-loader failure was recorded.}
+  \note{Interpret both panels together. The model continues fitting the training set after validation plateaus, which motivates stronger regularization or earlier stopping in future work. The dynamic path is not dormant: geometry becomes more selective while the semantic effect grows. Gate magnitude alone is not utility; the paired alpha audit provides the behavioral test.}
+\end{frame}
+
+% 18 --------------------------------------------------------------------------
+\settime{2:00}
+\begin{frame}{Three independent observations support the same project-level answer}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.31\textwidth}
+      \begin{block}{Fixed endpoint}
+        Full A E8 is higher than Static E8 overall and in all 12 horizon cells.
+      \end{block}
+    \end{column}
+    \begin{column}{0.31\textwidth}
+      \begin{exampleblock}{Paired intervention}
+        Disabling the dynamic path on A E1 lowers all three overall metrics.
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.31\textwidth}
+      \begin{block}{Learning diagnostics}
+        Route and residual statistics change materially without numerical failure.
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{0.55cm}
+  \begin{alertblock}{Qualified answer}
+    Within this frozen single-seed project setting, directly supervised future motion provides useful routing evidence for exocentric action anticipation.
+  \end{alertblock}
+  \note{This is the synthesis slide. The evidence types answer different questions, so their agreement matters. The endpoint result supports the integrated recipe. The alpha audit shows that the learned dynamic path contributes at one fixed checkpoint. Diagnostics show that the new path learned rather than staying at initialization. Together they support the research question within the stated experiment boundary.}
+\end{frame}
+
+% 19 --------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{The contribution lies in forecast-guided routing, not reused backbones}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \textbf{What prior work contributed}
+      \begin{itemize}
+        \item structured skeleton learning: ST-GCN, CTR-GCN, MotionBERT, SkateFormer
+        \item anticipative video and interaction regions: AVT, OCT, InAViT
+        \item reusable representations: DINOv2, X3D, RTMW, sentence embeddings
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \begin{exampleblock}{Project-specific contribution}
+        A causal, horizon-conditioned whole-body forecast directly supervises future dynamics and then routes past exocentric visual evidence through conservative geometry and semantic gates.
+      \end{exampleblock}
+      \small Fixed text prototypes provide a stable semantic output space; they are part of the system, not a claim of a new language model.
+    \end{column}
+  \end{columns}
+  \sourcefoot{Selected literature: Yan et al. 2018; Girdhar and Grauman 2021; Liu et al. 2022; Oquab et al. 2024; Do and Kim 2024; Jiang et al. 2024.}
+  \note{Use this slide to define the novelty boundary. The model builds on established pose, video, and language components. The new project contribution is their directional coupling: directly supervised future whole-body motion controls where already observed visual evidence is sampled and how it enters the semantic representation.}
+\end{frame}
+
+% 20 --------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{The next experiment should test stability and causal attribution}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.47\textwidth}
+      \begin{block}{Current evidence boundary}
+        \begin{itemize}
+          \item one random seed
+          \item repeatedly evaluated validation split
+          \item integrated recipes differ beyond one module
+          \item pseudo-labelled future pose
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{exampleblock}{Most informative follow-up}
+        \begin{itemize}
+          \item repeat Static and Full over 3--5 seeds
+          \item compare against Static E12 and match sampling, optimizer, and X3D schedules
+          \item train geometry-only, semantic-only, and neither variants
+          \item evaluate once on a sequestered test split
+        \end{itemize}
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+  \vspace{0.25cm}
+  \centering\small\color{sfagrey}These tests strengthen the claim more than adding another module.
+  \note{Present limitations as a plan for stronger evidence. One seed means no confidence interval. The validation set served development and reporting. Static and Full differ in several recipe choices, so the Full gain cannot be assigned to one component. RTMW provides useful but imperfect pseudo-labels. The proposed matched multi-seed study directly addresses these concerns.}
+\end{frame}
+
+% 21 --------------------------------------------------------------------------
+\settime{1:30}
+\begin{frame}{Full delivers a consistent endpoint gain and a positive alpha contrast}
+  \vspace{0.15cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.31\textwidth}
+      \centering
+      {\fontsize{30}{32}\selectfont\bfseries\color{sfaorange}12/12}\par
+      {\small positive horizon-metric cells at E8}
+    \end{column}
+    \begin{column}{0.31\textwidth}
+      \centering
+      {\fontsize{30}{32}\selectfont\bfseries\color{sfagreen}+1.63 pp}\par
+      {\small overall Top-1 versus Static E8}
+    \end{column}
+    \begin{column}{0.31\textwidth}
+      \centering
+      {\fontsize{30}{32}\selectfont\bfseries\color{sfapurple}+0.44 pp}\par
+      {\small A E1 aggregate MR: $\alpha=1$ minus $\alpha=0$}
+    \end{column}
+  \end{columns}
+  \vspace{0.75cm}
+  \begin{block}{Final answer}
+    A future-motion forecast can serve as a useful internal routing signal. The fixed Full endpoint is stronger than the fixed Static endpoint across every reported horizon and metric in the frozen experiment.
+  \end{block}
+  \vspace{0.2cm}
+  \small\color{sfagrey}The conclusion is evidence-led, system-level, and limited to the audited single-seed project setting.
+  \note{End with the evidence, not a slogan. Repeat the fixed endpoint rule and the 12-of-12 result. Mention that the paired intervention gives a smaller positive aggregate alpha contrast. State the claim boundary in the same breath: this is a strong project result, not a universal or multi-seed theorem.}
+\end{frame}
+
+% 22 --------------------------------------------------------------------------
+\settime{0:30}
+\begin{frame}[standout]
+  \centering
+  \Huge Questions
+  \vspace{0.45cm}
+
+  \normalsize Fixed E8 evidence \quad Causal protocol \quad Forecast-guided routing
+  \vspace{0.55cm}
+
+  \small Li Shiyi \enspace | \enspace ARIN7600
+  \note{Invite questions. Keep the backup section open at the metric table. Likely questions concern the fairness of Static versus Full, the reason for using A E1 in the alpha audit, the pseudo-teacher, and the meaning of the single-seed limitation.}
+\end{frame}
+
+% =============================================================================
+\appendix
+
+% 23 --------------------------------------------------------------------------
+\settime{Backup}
+\begin{frame}{Backup: exact fixed-endpoint metrics}
+  \centering\scriptsize
+  \renewcommand{\arraystretch}{1.08}
+  \begin{tabular}{llrrr}
+    \toprule
+    Horizon & System & Top-1 & Top-5 & MR \\
+    \midrule
+    Overall & Static E8 & 8.6193 & 29.1667 & 9.2386 \\
+            & Full A E8 & \textbf{10.2533} & \textbf{30.8415} & \textbf{10.3125} \\
+            & Difference & +1.6340 & +1.6748 & +1.0738 \\
+    \bottomrule
+  \end{tabular}
+  \vspace{0.25cm}
+
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \centering
+      \begin{tabular}{llrrr}
+        \toprule
+        Horizon & System & Top-1 & Top-5 & MR \\
+        \midrule
+        0.5 s & Static & 8.1699 & 29.5752 & 8.6750 \\
+              & Full & 10.7843 & 30.5556 & 10.9584 \\
+              & $\Delta$ & +2.6144 & +0.9804 & +2.2833 \\
+        \midrule
+        1 s & Static & 9.8039 & 30.0654 & 10.7137 \\
+            & Full & 10.9477 & 31.3726 & 10.8855 \\
+            & $\Delta$ & +1.1438 & +1.3072 & +0.1718 \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \centering
+      \begin{tabular}{llrrr}
+        \toprule
+        Horizon & System & Top-1 & Top-5 & MR \\
+        \midrule
+        2 s & Static & 8.8235 & 28.4314 & 9.8082 \\
+            & Full & 9.8039 & 30.7190 & 9.8774 \\
+            & $\Delta$ & +0.9804 & +2.2876 & +0.0692 \\
+        \midrule
+        4 s & Static & 7.6797 & 28.5948 & 7.7577 \\
+            & Full & 9.4771 & 30.7190 & 9.5287 \\
+            & $\Delta$ & +1.7974 & +2.1242 & +1.7711 \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+  \end{columns}
+  \vspace{0.18cm}
+
+  \scriptsize Higher is better. MR is macro mean recall across 67 classes; all values are percentages.
+\end{frame}
+
+% 24 --------------------------------------------------------------------------
+\settime{Backup}
+\begin{frame}{Backup: paired alpha audit on A E1}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.56\textwidth}
+      \centering\small
+      \resizebox{\linewidth}{!}{%
+      \begin{tabular}{lrrrr}
+        \toprule
+        Setting & Loss & Top-1 & Top-5 & MR \\
+        \midrule
+        $\alpha=1$ & 6.7371 & 10.2533 & 31.6585 & 10.5512 \\
+        $\alpha=0$ & 6.7457 & 9.9265 & 31.0458 & 10.1099 \\
+        Difference & $-0.0086$ & $+0.3268$ & $+0.6127$ & $+0.4414$ \\
+        \bottomrule
+      \end{tabular}}
+      \vspace{0.45cm}
+      \scriptsize
+      \begin{tabular}{lrrr}
+        \toprule
+        Horizon & $\Delta$ Top-1 & $\Delta$ Top-5 & $\Delta$ MR \\
+        \midrule
+        0.5 s & $-0.1634$ & $+0.9804$ & $-0.0445$ \\
+        1 s & $-0.3268$ & $-0.1634$ & $-0.1979$ \\
+        2 s & $+1.4706$ & $+0.6536$ & $+1.7567$ \\
+        4 s & $+0.3268$ & $+0.9804$ & $+0.2511$ \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+    \begin{column}{0.40\textwidth}
+      \begin{block}{Selection rule}
+        Rank alpha=1 checkpoints by Top-1, then Top-5, MR, and lower loss. Alpha=0 did not influence selection.
+      \end{block}
+      \begin{exampleblock}{Identity checks}
+        Same checkpoint SHA, checkpoint path, 612 samples, and evaluator; only $\alpha$ differs.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% 25 --------------------------------------------------------------------------
+\settime{Backup}
+\begin{frame}{Backup: loss and gradient contract}
+  \small
+  \begin{block}{Purpose of the contract}
+    The action objective must not create an unintended shortcut through physical trajectory and hazard outputs. Those heads receive their direct auxiliary losses.
+  \end{block}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \textbf{Directly supervised heads}
+      \begin{itemize}
+        \item future WholeBody133 offsets
+        \item part transition hazards
+        \item skeleton and multiscale semantics
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Detached target-defined pseudo-motion outputs}
+      \begin{itemize}
+        \item action CE does not rewrite offset/hazard heads through an accidental path
+        \item dynamic features still affect action prediction through designed route and residual modules
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \vspace{0.25cm}
+  \begin{alertblock}{Why it matters}
+    A useful action metric does not by itself prove forecast accuracy, calibration, or localisation.
+  \end{alertblock}
+\end{frame}
+
+% 26 --------------------------------------------------------------------------
+\settime{Backup}
+\begin{frame}{Backup: frozen evidence artefacts}
+  \scriptsize
+  \begin{tabularx}{\linewidth}{@{}p{0.29\linewidth}X@{}}
+    \toprule
+    Artefact & SHA-256 \\
+    \midrule
+    Static E8 checkpoint & \texttt{61ee6156...0155e21} \\
+    Full A E8 checkpoint & \texttt{219cebbb...0584f08} \\
+    A E1 alpha checkpoint & \texttt{9511c54a...70482fb0b} \\
+    Run A configuration & \texttt{d0b5c3f0...288c438} \\
+    Future interval plan & \texttt{0fdeafdc...28e916c} \\
+    Label mapping & \texttt{06aea04f...6799e77} \\
+    Action prototypes & \texttt{f06d0263...a5bd4f4} \\
+    X3D-S initialization & \texttt{26b95f16...a9c8682f} \\
+    \bottomrule
+  \end{tabularx}
+  \vspace{0.4cm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Before training}
+        Verify split, vocabulary, frame coverage, pose provenance, coordinate transforms, and optimizer groups.
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{exampleblock}{Before reporting}
+        Verify checkpoint identity, sample count, alpha value, complete horizon table, and regenerated plots.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% 27 --------------------------------------------------------------------------
+\settime{Q\&A}
+\begin{frame}{Q\&A prep: fairness, checkpoint choice, and causality}
+  \small
+  \begin{block}{Why call Full better if the recipes differ?}
+    The claim concerns the two frozen endpoint recipes. It is not compute matched: Full A transfers Static E4 and then runs eight Full epochs, while Static E8 has eight Static epochs. I do not attribute the gap to one module. Static E12 and matched multi-seed variants are the next fair tests.
+  \end{block}
+  \begin{block}{Why use E1 for the alpha audit?}
+    The alpha=1-only ranking was specified before consulting alpha=0. E1 and E8 tied on Top-1; E1 had higher Top-5 and MR. Alpha=0 never influenced selection.
+  \end{block}
+  \begin{block}{Does alpha prove the forecast finds the true object?}
+    No. The combined dynamic geometry and semantic path produced higher aggregate scores for this checkpoint. Object localization requires a separate grounding evaluation.
+  \end{block}
+\end{frame}
+
+% 28 --------------------------------------------------------------------------
+\settime{Q\&A}
+\begin{frame}{Q\&A prep: leakage, pseudo-labels, and statistical strength}
+  \small
+  \begin{block}{Does future pose leak into inference?}
+    No. It supplies masked training targets only. Inference uses past exocentric RGB, past 2D pose, and the horizon. The causal window excludes the $s-h$ boundary.
+  \end{block}
+  \begin{block}{How reliable is RTMW as a pseudo-teacher?}
+    Exact-frame and identity checks, confidence masks, and geometry masks reduce obvious failures. They do not remove estimator bias, so the report treats coverage as availability rather than ground-truth accuracy.
+  \end{block}
+  \begin{block}{Can one seed establish superiority?}
+    It establishes an observed result for the audited project setting, not a seed-independent population claim. Three to five matched seeds and a sequestered test split are required for stronger inference.
+  \end{block}
+\end{frame}
+
+% 29 --------------------------------------------------------------------------
+\settime{Backup}
+\begin{frame}{Backup: selected references and declared AI assistance}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.57\textwidth}
+      \scriptsize
+      \textbf{Selected references}\par\vspace{0.15cm}
+      Yan et al. (2018), \emph{ST-GCN}.\par
+      Girdhar and Grauman (2021), \emph{Anticipative Video Transformer}.\par
+      Liu et al. (2022), \emph{Object-Centric Transformer}.\par
+      Feichtenhofer (2020), \emph{X3D}.\par
+      Grauman et al. (2024), \emph{Ego-Exo4D}.\par
+      Oquab et al. (2024), \emph{DINOv2}.\par
+      Do and Kim (2024), \emph{SkateFormer}.\par
+      Jiang et al. (2024), \emph{RTMW}.\par
+      Reimers and Gurevych (2019), \emph{Sentence-BERT}.\par
+    \end{column}
+    \begin{column}{0.39\textwidth}
+      \begin{block}{Generative AI disclosure}
+        ChatGPT and Codex supported planning, code review, experiment monitoring, claim-boundary checks, drafting, and consistency review.
+      \end{block}
+      \begin{exampleblock}{Human control}
+        The author selected the design, authorized experiments, verified machine-generated logs and hashes, checked citations, and accepts responsibility for the submitted argument and wording.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}

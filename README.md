@@ -2,7 +2,42 @@
 
 This repository implements causal future action anticipation on Ego-Exo4D. The deployed model
 uses only past exocentric RGB, a past RTMW WholeBody133 track, and the requested anticipation
-horizon. It never reads future frames, future pose, or a privileged teacher.
+horizon. During training only, a frozen RTMW teacher supplies future 2D pose pseudo-labels; neither
+future RGB nor teacher pose is an inference-time input.
+
+## Project outputs
+
+- Final-report source and build instructions: [`paper/final_report/`](paper/final_report/)
+- Compiled pre-oral report: [`paper/final_report/main.pdf`](paper/final_report/main.pdf)
+- Forty-minute oral-presentation source and slides: [`paper/oral_presentation/`](paper/oral_presentation/)
+- Public source repository: <https://github.com/wnqcrwh/skeleton-future-anticipation>
+
+The repository intentionally excludes licensed videos, derived pose artifacts, checkpoints,
+training logs, frozen data-derived metadata, credentials and machine-specific secrets.
+Reproduction therefore requires an authorised Ego-Exo4D copy, the explicitly identified frozen
+metadata inputs, and regeneration of the remaining derived artifacts described below.
+
+GitHub exposes the repository's machine-readable citation through [`CITATION.cff`](CITATION.cff).
+No open-source licence is granted by this repository at present; contact the author before reusing
+or redistributing the implementation beyond permitted academic review.
+
+## Frozen reported result
+
+The report's primary comparison uses one frozen validation split and seed 7. Higher is better for
+all three metrics.
+
+| Reporting endpoint | Top-1 (%) | Top-5 (%) | Mean recall (%) |
+| --- | ---: | ---: | ---: |
+| Static E8 | 8.6193 | 29.1667 | 9.2386 |
+| Full A E8 | 10.2533 | 30.8415 | 10.3125 |
+| Full A E8 - Static E8 (percentage points) | +1.6340 | +1.6748 | +1.0738 |
+
+Full A E8 is numerically higher for all 12 horizon-by-metric cells (four horizons and three
+metrics). This is a **single-seed, frozen-validation, system-level comparison**, not a
+compute-matched component ablation: Full A starts from Static E4 and the two recipes also differ in
+sampling, optimisation and auxiliary supervision. A separate same-checkpoint audit uses Full A E1
+and changes only the joint inference-time routing coefficient; it must not be conflated with the E8
+endpoint comparison. See the report for the complete horizon table, artifact hashes and limitations.
 
 ## Frozen experiment contract
 
@@ -16,6 +51,8 @@ horizon. It never reads future frames, future pose, or a privileged teacher.
   landmarks remain active.
 - Training unit: one annotation containing all four horizons. A sample is accepted only when RGB
   and WholeBody133 pass the same frozen checks at all four horizons.
+- Training-only trajectory teacher: 15 fixed samples on `[s-0.5,s+1.0]`; samples after the action
+  end or without an exact tracker frame are masked rather than used to reject the annotation.
 - Label vocabulary: built from usable training annotations only; validation cannot create classes.
 
 The active body, foot and hand joints are routed into ten anatomical groups. Each wrist/hand group
@@ -27,7 +64,8 @@ model inputs.
 ## Final model design
 
 The model has one causal path. A WholeBody133 transition encoder represents ten anatomical groups
-and predicts future joint offsets, part activity and transition phase from past pose only. Those
+and predicts future joint offsets, part activity and transition phase from past pose only. A
+part-balanced SmoothL1 target supervises the raw future offsets during training. Those
 predictions form future part paths. A frozen DINOv2 scene encoder supplies global and patch tokens;
 the object router uses the predicted paths to attend to likely future interaction regions. X3D
 encodes two RGB tubes: the past body route and the predicted object route. Their features are fused
@@ -35,9 +73,9 @@ with skeleton intention and continuous horizon embeddings, then compared with fr
 prototypes. The RGB-only, skeleton-only and static-routing variants are ablations of this same
 contract, not separate data pipelines.
 
-There is no future teacher, privileged EgoPose input, COCO-17 production path or optional hand
-refinement branch. Grounding masks are optional training-only supervision and are never required at
-inference.
+There is no future RGB input, EgoPose dependency, COCO-17 production path or optional hand
+refinement branch. The future WholeBody133 track is a frozen training-only pseudo-label, not ground
+truth. Grounding masks are optional training-only supervision and are never required at inference.
 
 ## Repository layout
 
@@ -45,6 +83,8 @@ inference.
 - `experiments/ego_exo4d_probe/`: Lab22 selection/download and RTMW production scripts.
 - `deploy/`: machine-specific environment templates. Secrets belong in an ignored `.env` file.
 - `tests/`: CPU contract and regression tests.
+- `paper/final_report/`: LaTeX report, generated figures and compiled pre-oral PDF.
+- `paper/oral_presentation/`: Beamer deck, compiled slides and speaker notes for the 40-minute oral.
 
 Large videos, tracker artifacts, model weights, runs and secrets must not be committed.
 
@@ -57,6 +97,10 @@ without also installing their conflicting CPU/GUI packages:
 ```bash
 bash deploy/setup_autodl.sh
 ```
+
+For source inspection and CPU contract tests in an already compatible Python 3.12 environment,
+install the package and development tools with `python -m pip install -e ".[dev]"`. The AutoDL
+script remains the authoritative way to reproduce the pinned CUDA/RTMW environment.
 
 RTMW execution requires `onnxruntime-gpu` to expose `CUDAExecutionProvider`. The production runner
 fails instead of silently falling back to CPU.
@@ -139,6 +183,16 @@ automatic thresholds to recover failed samples; use the reserve refill instead.
 
 Build the final training mapping only after RGB and tracker QC:
 
+The exact candidate vocabulary is a frozen external metadata input derived from the authorised
+annotations after reserve refill and QC. It is not distributed in this source-only release and the
+repository does not claim a one-command reconstruction of that curation step. Before running the
+commands below, place the 69-candidate CSV at
+`$FINAL_ARTIFACTS_DIR/target_67_candidate_label_mapping.csv` and verify SHA-256
+`4445a73a066f63762ab00174d54f20a709bfb3fb97d91bb75a7f3a5cf5e0318c`. The subsequent
+`final-mapping` command deterministically removes candidates that fail the 30-sample gate and
+produces the reported 67-class mapping with SHA-256
+`06aea04fbf000f98c7eee2a41f19264367262f7d7d083c6b77c77e42f6799e77`.
+
 ```bash
 python prepare.py final-mapping \
   --data-root "$EGOEXO_DATA_ROOT" \
@@ -215,7 +269,53 @@ python prepare.py prototypes \
   --device cuda
 ```
 
+Only after the usable manifests are frozen, plan the exact teacher frames missing from the causal
+track and generate the independent training-only artifact without overwriting that track:
+
+```bash
+python experiments/ego_exo4d_probe/plan_future_pose_intervals.py \
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
+  --train-core-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --val-core-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --output "$SFA_ARTIFACTS_DIR/future_pose_teacher/future_pose_tracker_intervals.csv"
+
+python experiments/ego_exo4d_probe/run_rtmw_tracker.py \
+  --data-root "$EGOEXO_DATA_ROOT" \
+  --takes "$EGOEXO_DATA_ROOT/takes.json" \
+  --intervals "$SFA_ARTIFACTS_DIR/future_pose_teacher/future_pose_tracker_intervals.csv" \
+  --anchor-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --output-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
+  --mode performance \
+  --tracker-fps 15
+
+python experiments/ego_exo4d_probe/calibrate_trajectory_scale.py \
+  --data-root "$EGOEXO_DATA_ROOT" \
+  --takes "$EGOEXO_DATA_ROOT/takes.json" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --train-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
+  --beta 0.05 \
+  --output "$FINAL_ARTIFACTS_DIR/trajectory_scale.json"
+```
+
+The future plan includes eight recent frames from the frozen causal track before every independent
+refill segment. The future run hard-anchors RTMW selection to that identity, then requires at least
+five matching overlap frames per segment, median box IoU at least `0.70`, and median body-joint
+distance at most `0.10` of the anchor box diagonal. It fails closed instead of silently joining a
+different person. Anchor frames are used only for identity QC; the dataset continues to prefer the
+frozen causal artifact wherever it already has a frame. The formal calibration produced the
+trajectory scale `0.06026466475265795`; if any input artifact changes, recompute it rather than
+copying the reported constant.
+
 ## Train
+
+Rebuild the archived Static source run first. This command is reconstructed from the arguments
+embedded in its immutable checkpoint, not inferred from defaults. `epoch_004.pt` is the transfer
+source for Full A, `epoch_008.pt` is the primary Static reporting endpoint, and the Static job was
+configured for 12 epochs in total:
 
 ```bash
 python train.py \
@@ -229,16 +329,77 @@ python train.py \
   --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
-  --output-dir "$SFA_RUNS_DIR/main" \
+  --output-dir "$SFA_RUNS_DIR/static_routing_coverage90_67_batch8" \
   --dinov2-revision "$DINOV2_REVISION" \
-  --experiment-variant full \
+  --experiment-variant static-routing \
   --precision bf16 \
   --epochs 12 \
   --annotations-per-gpu 8 \
-  --workers 4 \
+  --workers 2 \
+  --lr 3e-4 \
+  --x3d-lr 3e-5 \
+  --freeze-x3d-epochs 1 \
+  --weight-decay 1e-4 \
+  --grad-clip 1.0 \
+  --grounding-weight 0 \
+  --train-sampling sqrt-balanced \
+  --seed 7 \
+  --checkpoint-every-batches 50 \
+  --device cuda
+```
+
+The command below is the formal Full A recipe template. Set `STATIC_E4_CHECKPOINT` to the verified
+`epoch_004.pt` from that Static run; the final report records the immutable experiment contract and
+hashes. Paths remain environment-specific and are deliberately not hard-coded in this repository.
+
+```bash
+python train.py \
+  --data-root "$EGOEXO_DATA_ROOT" \
+  --takes "$EGOEXO_DATA_ROOT/takes.json" \
+  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv" \
+  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json" \
+  --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json" \
+  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json" \
+  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
+  --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --train-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
+  --val-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
+  --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
+  --output-dir "$SFA_RUNS_DIR/full_motion_semantic_gated_from_static_e4_all2335" \
+  --resume "$STATIC_E4_CHECKPOINT" \
+  --transfer-static-to-full \
+  --dinov2-revision "$DINOV2_REVISION" \
+  --experiment-variant full \
+  --precision bf16 \
+  --epochs 8 \
+  --annotations-per-gpu 8 \
+  --workers 2 \
+  --lr 3e-4 \
+  --static-transfer-lr 3e-5 \
+  --x3d-lr 3e-6 \
+  --freeze-x3d-epochs 0 \
+  --static-routing-warmup-epochs 0 \
+  --dynamic-routing-ramp-epochs 0 \
+  --future-branch-weight 0.1 \
+  --trajectory-weight 0.2 \
+  --trajectory-beta 0.05 \
+  --trajectory-scale 0.06026466475265795 \
+  --transition-weight 0.1 \
+  --transition-motion-threshold 0.15 \
+  --grounding-weight 0 \
+  --train-sampling natural \
+  --seed 7 \
   --checkpoint-every-batches 100 \
   --device cuda
 ```
+
+`--transfer-static-to-full` is a weights-only initialization, not a resume. It loads only the
+shared modules that actually trained in the static checkpoint; the transition/path modules,
+optimizer, scheduler, epoch counter, best score and RNG state are reset. The formal Full A run uses
+no routing warm-up or alpha ramp: low gate priors and a zero-initialised semantic residual provide
+the conservative Static anchor instead. The trajectory scale is the frozen constant-last-pose
+SmoothL1 baseline; recompute and record it if the teacher artifact changes.
 
 `latest.pt` is atomically refreshed every 100 optimizer batches and again after every completed
 epoch. Every completed epoch is also retained as `checkpoints/epoch_XXX.pt`, so later metric
@@ -246,13 +407,15 @@ regression cannot erase an earlier model. Resuming an interrupted mid-epoch chec
 its saved model and optimizer state, then intentionally restarts that partially completed epoch
 from its first batch. A crash discards at most 99 optimizer updates made after the latest step
 checkpoint, but batches already represented by that checkpoint are replayed during the restarted
-epoch. `best.pt` remains the best completed validation epoch. Resume with the original command plus
-`--resume "$SFA_RUNS_DIR/main/latest.pt"`; use `--checkpoint-every-batches 0` only to disable step
-saves.
+epoch. `best.pt` remains the best completed validation epoch. To resume the new run, remove
+`--transfer-static-to-full` and point `--resume` to
+`$SFA_RUNS_DIR/full_motion_semantic_gated_from_static_e4_all2335/latest.pt`; use
+`--checkpoint-every-batches 0` only to disable step saves.
 
-Evaluate any frozen checkpoint without starting another training epoch. Use the same immutable
-arguments as its training run; the command writes `evaluation.json` with per-horizon and aggregate
-metrics:
+Evaluate any frozen checkpoint without starting another training epoch. Set `FULL_CHECKPOINT` to
+the intended immutable checkpoint (E8 for the primary endpoint or E1 for the separately reported
+same-checkpoint audit), and use the same arguments as its training run. The command writes
+`evaluation.json` with per-horizon and aggregate metrics:
 
 ```bash
 python evaluate.py \
@@ -265,64 +428,64 @@ python evaluate.py \
   --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json" \
   --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
   --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133" \
+  --train-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
+  --val-future-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133_future" \
   --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt" \
-  --output-dir "$SFA_RUNS_DIR/main" \
-  --resume "$SFA_RUNS_DIR/main/best.pt" \
+  --output-dir "$SFA_RUNS_DIR/full_a_frozen_eval" \
+  --resume "$FULL_CHECKPOINT" \
   --dinov2-revision "$DINOV2_REVISION" \
   --experiment-variant full \
+  --evaluation-routing-alpha 1.0 \
+  --lr 3e-4 \
+  --static-transfer-lr 3e-5 \
+  --x3d-lr 3e-6 \
+  --future-branch-weight 0.1 \
+  --trajectory-weight 0.2 \
+  --trajectory-beta 0.05 \
+  --trajectory-scale 0.06026466475265795 \
+  --transition-weight 0.1 \
+  --transition-motion-threshold 0.15 \
+  --grounding-weight 0 \
+  --epochs 8 \
+  --annotations-per-gpu 8 \
+  --freeze-x3d-epochs 0 \
+  --static-routing-warmup-epochs 0 \
+  --dynamic-routing-ramp-epochs 0 \
+  --train-sampling natural \
+  --seed 7 \
   --precision bf16 \
-  --workers 4 \
+  --workers 2 \
   --device cuda
 ```
+
+For the separately reported Full A E1 audit, repeat the same evaluation with
+`--evaluation-routing-alpha 0` and a different output directory. This is a paired joint-pathway
+intervention: the coefficient controls both forecast-guided geometry and the motion-semantic
+residual. It is not a retrained, one-variable architecture ablation. Historical static-routing runs
+also used the earlier objective without trajectory supervision.
 
 For multiple GPUs, launch the same command with `torchrun`; annotations are kept intact across
-ranks. Checkpoints include the frozen manifests, mapping, prototype, DINOv2 revision, verified
-X3D-S weight hash, precision and experiment variant. X3D-S is genuinely frozen for the first three
-epochs and then unfrozen; BF16 autocast is used on supported CUDA GPUs.
+ranks. Checkpoints include the frozen manifests, future-teacher tree hashes, mapping, prototype,
+DINOv2 revision, verified X3D-S weight hash, precision and experiment variant. In the documented
+static-transfer run X3D is trainable from the first new epoch; BF16 autocast is used on supported
+CUDA GPUs.
 
-The required architecture ablations reuse exactly the same manifests and command. Change only
-`--experiment-variant` and `--output-dir`:
-
-```bash
-common_args=(
-  --data-root "$EGOEXO_DATA_ROOT"
-  --takes "$EGOEXO_DATA_ROOT/takes.json"
-  --label-mapping "$FINAL_ARTIFACTS_DIR/final_label_mapping.csv"
-  --train-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_train.json"
-  --val-annotations "$EGOEXO_DATA_ROOT/annotations/keystep_val.json"
-  --train-usable-manifest "$FINAL_ARTIFACTS_DIR/train_usable.json"
-  --val-usable-manifest "$FINAL_ARTIFACTS_DIR/val_usable.json"
-  --train-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
-  --val-tracked-pose-dir "$SFA_ARTIFACTS_DIR/wholebody133"
-  --prototypes "$FINAL_ARTIFACTS_DIR/action_prototypes.pt"
-  --dinov2-revision "$DINOV2_REVISION"
-  --precision bf16
-  --workers 4
-  --device cuda
-)
-for variant in rgb-only skeleton-only static-routing body-only; do
-  python train.py \
-    "${common_args[@]}" \
-    --experiment-variant "$variant" \
-    --output-dir "$SFA_RUNS_DIR/$variant"
-done
-```
-
-`body-only` masks joints 17--132 while preserving the WholeBody133 tensor contract;
+The code also supports `rgb-only`, `skeleton-only`, `static-routing`, and `body-only` experiment
+variants. `body-only` masks joints 17--132 while preserving the WholeBody133 tensor contract;
 `static-routing` replaces predicted motion paths with the latest observed locations and uniform
 valid-part body routing. `rgb-only` and `skeleton-only` bypass the other modality and disable losses
-that require routed outputs. Grounding supervision is valid only for `full`, `body-only`, and
-`static-routing`.
+that require routed outputs. These variants are useful for future matched-recipe retraining, but
+the current report does not present them as completed evidence. Any formal comparison must carry
+the entire immutable data, optimisation and checkpoint contract rather than changing only the
+variant name in an otherwise default command.
 
-## Required evaluation
+## Evaluation protocol and follow-up work
 
-Report Top-1, Top-5 and class-mean recall for each horizon and their mean. The final ablation table
-must include RGB-only, skeleton-only, static routing, motion-guided routing, routed
-body+feet+hands versus body-only masking, optional grounding supervision, and efficiency
-(parameters, FLOPs, throughput).
-Qualitative results should show successful routing, identity/QC failures and representative error
-cases. External tracker robustness is measured by confidence/coverage perturbations of the frozen
-tracks; it does not change the formal input contract.
+Report Top-1, Top-5 and class-mean recall for each horizon and their aggregate. The submitted report
+uses the frozen Static E8 versus Full A E8 endpoint comparison and the separate Full A E1
+same-checkpoint alpha audit described above. RGB-only, skeleton-only, body-only masking, grounding,
+efficiency, tracker-perturbation and multi-seed experiments remain useful follow-up evaluations;
+they are not presented as completed evidence in the current report.
 
 ## Verification
 

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
+from experiments.ego_exo4d_probe.smoke_gradient_contract import (
+    _validate_completed_static_checkpoint,
+    _validate_smoke_initialization,
+    run_gradient_contract,
+)
 from skeleton_future_anticipation import (
     DINOv2Encoder,
     SkeletonFutureAnticipator,
@@ -16,7 +22,12 @@ from skeleton_future_anticipation import (
     X3DFeatureEncoder,
     wholebody133_parts,
 )
-from skeleton_future_anticipation.losses import canonical_curve_statistics
+from skeleton_future_anticipation.losses import (
+    canonical_curve_statistics,
+    future_transition_hazard_targets,
+    part_balanced_trajectory_statistics,
+    part_balanced_transition_statistics,
+)
 from skeleton_future_anticipation.parts import (
     WHOLEBODY133_FACE,
     WHOLEBODY133_FEET,
@@ -245,6 +256,7 @@ def test_model_forward_is_past_only_and_emits_133_point_future_routes() -> None:
     )
     assert outputs["logits"].shape == (2, 7)
     assert outputs["skeleton_logits"].shape == (2, 7)
+    assert outputs["future_pose2d_raw"].shape == (2, 6, 133, 2)
     assert outputs["future_pose2d"].shape == (2, 6, 133, 2)
     assert outputs["future_part_paths"].shape == (2, 6, 10, 2)
     assert outputs["frame_part_weights"].shape == (2, 12, 10)
@@ -291,6 +303,37 @@ def test_body_only_and_static_routing_have_frozen_ablation_semantics() -> None:
     )
 
 
+def test_full_routing_can_start_static_before_being_enabled() -> None:
+    model = small_model().eval()
+    model.set_dynamic_routing_alpha(0.0)
+    video, pose, horizon = past_inputs(model, batch=1)
+    with torch.no_grad():
+        outputs = model(video, pose, horizon)
+    assert torch.equal(
+        outputs["future_pose2d"],
+        outputs["future_pose2d"][:, :1].expand_as(outputs["future_pose2d"]),
+    )
+    model.set_dynamic_routing_alpha(0.5)
+    assert model.dynamic_routing_alpha == 0.5
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        model.set_dynamic_routing_alpha(1.1)
+
+
+def test_zero_initialized_raw_forecast_learns_while_route_stays_static() -> None:
+    model = small_model().eval()
+    model.set_dynamic_routing_alpha(0.0)
+    video, pose, horizon = past_inputs(model, batch=1)
+    with torch.no_grad():
+        initial = model(video, pose, horizon)
+    assert torch.equal(initial["future_pose2d_raw"], initial["future_pose2d"])
+
+    with torch.no_grad():
+        model.future_transition.pose_head[1].bias.fill_(0.1)
+        changed = model(video, pose, horizon)
+    assert not torch.equal(changed["future_pose2d_raw"], changed["future_pose2d"])
+    assert torch.equal(changed["future_pose2d"], initial["future_pose2d"])
+
+
 def test_four_horizons_remain_grouped_without_future_inputs() -> None:
     model = small_model().eval()
     video, pose, _ = past_inputs(model, batch=1)
@@ -303,14 +346,14 @@ def test_four_horizons_remain_grouped_without_future_inputs() -> None:
     assert outputs["future_pose2d"].shape == (1, 4, 6, 133, 2)
 
 
-def test_past_only_loss_backpropagates_through_future_routing() -> None:
+def test_action_loss_does_not_redefine_the_supervised_motion_forecast() -> None:
     model = small_model().train()
     video, pose, horizon = past_inputs(model)
     outputs = model(video, pose, horizon)
     height, width = outputs["object_grid_size"].tolist()
     mask = torch.zeros(2, model.config.scout_frames, height, width)
     mask[..., 1, 1] = 1
-    losses = SkeletonFutureLoss(grounding_weight=0.2)(
+    losses = SkeletonFutureLoss(grounding_weight=0.2, transition_weight=0)(
         outputs,
         torch.tensor([1, 4]),
         interaction_object_mask=mask,
@@ -322,22 +365,275 @@ def test_past_only_loss_backpropagates_through_future_routing() -> None:
     assert losses["future_branch"] > 0
     assert losses["grounding"] > 0
     assert model.skeleton_encoder.joint_projection[0].weight.grad is not None
-    assert model.future_transition.pose_head[1].weight.grad is not None
+    assert all(parameter.grad is None for parameter in model.future_transition.parameters())
+    assert model.motion_semantic_residual[-1].weight.grad is not None
+    assert model.route_reliability_gate[1].weight.grad is not None
     assert model.future_predictor.output_projection[1].weight.grad is not None
     assert model.object_router.query_projection.weight.grad is not None
     assert model.local_video_encoder.backbone[0].weight.grad is not None
     assert all(parameter.grad is None for parameter in model.scene_encoder.parameters())
 
 
-def test_loss_signature_contains_no_privileged_supervision() -> None:
+def test_full_motion_residual_starts_safe_but_can_change_action_logits() -> None:
+    model = small_model().eval()
+    video, pose, horizon = past_inputs(model, batch=1)
+    with torch.no_grad():
+        initial = model(video, pose, horizon)
+    assert torch.allclose(initial["dynamic_route_gate"], torch.full((1,), 0.05))
+    assert torch.allclose(initial["dynamic_semantic_gate"], torch.full((1,), 0.25))
+    assert torch.equal(
+        initial["dynamic_semantic_residual_norm"],
+        torch.zeros_like(initial["dynamic_semantic_residual_norm"]),
+    )
+
+    with torch.no_grad():
+        model.motion_semantic_residual[-1].bias.fill_(0.1)
+        changed = model(video, pose, horizon)
+    assert not torch.equal(changed["logits"], initial["logits"])
+    assert (changed["dynamic_semantic_residual_norm"] > 0).all()
+
+    model.set_dynamic_routing_alpha(0.0)
+    with torch.no_grad():
+        disabled = model(video, pose, horizon)
+        model.motion_semantic_residual[-1].bias.zero_()
+        disabled_without_residual = model(video, pose, horizon)
+    assert torch.equal(disabled["logits"], disabled_without_residual["logits"])
+    assert not disabled["dynamic_semantic_effect_norm"].any()
+
+
+def test_full_learned_gates_support_bfloat16_autocast() -> None:
+    # Exercise the training autocast path used by the formal CUDA run.  CPU
+    # TransformerEncoder's eval-only fused path requires matching FP32 weights.
+    model = small_model().train()
+    video, pose, horizon = past_inputs(model, batch=1)
+    with torch.no_grad(), torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        outputs = model(video, pose, horizon)
+    assert torch.isfinite(outputs["logits"]).all()
+    assert torch.isfinite(outputs["dynamic_route_gate"]).all()
+
+
+def test_training_only_future_teacher_is_a_loss_target_not_a_model_input() -> None:
     parameters = set(inspect.signature(SkeletonFutureLoss.forward).parameters)
-    forbidden = {
-        "future_pose3d",
-        "future_pose2d",
-        "future_ego_video",
-        "future_hand_pose2d",
-    }
-    assert parameters.isdisjoint(forbidden)
+    assert {"future_pose2d_target", "future_pose2d_valid"} <= parameters
+    assert "future_pose2d" not in inspect.signature(SkeletonFutureAnticipator.forward).parameters
+
+
+def test_trajectory_loss_directly_trains_zero_initialized_pose_head() -> None:
+    model = small_model().train()
+    model.set_dynamic_routing_alpha(0.0)
+    video, pose, horizon = past_inputs(model, batch=1)
+    outputs = model(video, pose, horizon)
+    target = outputs["future_pose2d_raw"].detach().clone()
+    target[:, :, 0, 0] += 0.1
+    valid = torch.zeros(target.shape[:-1], dtype=torch.bool)
+    valid[:, :, 0] = True
+    losses = SkeletonFutureLoss(
+        skeleton_weight=0,
+        semantic_multiscale_weight=0,
+        future_branch_weight=0,
+        smoothness_weight=0,
+        trajectory_weight=1,
+        trajectory_scale=1,
+        transition_weight=0,
+    )(
+        outputs,
+        torch.tensor([1]),
+        future_pose2d_target=target,
+        future_pose2d_valid=valid,
+    )
+    losses["loss"].backward()
+    gradient = model.future_transition.pose_head[1].weight.grad
+    assert losses["trajectory_raw"] > 0
+    assert gradient is not None and torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+
+
+def test_two_step_gradient_contract_keeps_alpha_zero_route_static() -> None:
+    model = small_model().train()
+    video, pose, _horizon = past_inputs(model, batch=1)
+    video = video[:, None].expand(-1, 4, -1, -1, -1, -1).contiguous()
+    pose = pose[:, None].expand(-1, 4, -1, -1, -1).contiguous()
+    horizon = torch.tensor([[0.5, 1.0, 2.0, 4.0]])
+    with torch.no_grad():
+        target = model(video, pose, horizon)["future_pose2d_raw"].clone()
+    target[..., 0, 0] += 0.1
+    target[..., 1:, 9, 0] += 1.0
+    valid = torch.zeros(target.shape[:-1], dtype=torch.bool)
+    valid[..., (0, 5, 6, 9, 11, 12)] = True
+    criterion = SkeletonFutureLoss(
+        skeleton_weight=0,
+        semantic_multiscale_weight=0,
+        future_branch_weight=0,
+        smoothness_weight=0,
+        trajectory_weight=1,
+        trajectory_scale=1,
+        transition_weight=1,
+    )
+    report = run_gradient_contract(
+        model,
+        criterion,
+        {
+            "exo_video": video,
+            "tracked_pose": pose,
+            "horizon": horizon,
+            "target": torch.tensor([1]),
+            "future_pose2d_target": target,
+            "future_pose2d_valid": valid,
+        },
+        torch.device("cpu"),
+        torch.optim.AdamW(model.parameters(), lr=1e-3),
+    )
+
+    assert report["trajectory_effective_count"] > 0
+    assert report["transition_effective_count"] > 0
+    assert report["pose_head_grad_l1_step1"] > 0
+    assert report["part_head_grad_l1_step1"] > 0
+    assert report["future_decoder_grad_l1_step2"] > 0
+    assert report["initial_raw_offset_l1"] == 0
+    assert report["raw_offset_l1_after_step1"] > 0
+    assert report["dynamic_routing_alpha"] == 0
+
+
+def test_gradient_smoke_accepts_only_fresh_or_static_transfer_initialization() -> None:
+    assert (
+        _validate_smoke_initialization(SimpleNamespace(transfer_static_to_full=False, resume=None))
+        == "from_scratch"
+    )
+    with pytest.raises(ValueError, match="cannot use --resume"):
+        _validate_smoke_initialization(
+            SimpleNamespace(transfer_static_to_full=False, resume="latest.pt")
+        )
+
+
+def test_gradient_smoke_accepts_any_completed_static_epoch(tmp_path) -> None:
+    checkpoint = tmp_path / "epoch_004.pt"
+    torch.save(
+        {
+            "epoch": 3,
+            "progress": None,
+            "arguments": {"experiment_variant": "static-routing"},
+        },
+        checkpoint,
+    )
+    _validate_completed_static_checkpoint(checkpoint)
+
+    torch.save(
+        {
+            "epoch": 3,
+            "progress": {"partial_epoch": 3},
+            "arguments": {"experiment_variant": "static-routing"},
+        },
+        checkpoint,
+    )
+    with pytest.raises(ValueError, match="completed static-routing checkpoint"):
+        _validate_completed_static_checkpoint(checkpoint)
+
+
+def _future_motion_teacher(steps: int = 5) -> tuple[torch.Tensor, torch.Tensor]:
+    target = torch.zeros(1, steps, 133, 2)
+    target[:, :, 5] = torch.tensor((-0.2, 0.0))
+    target[:, :, 6] = torch.tensor((0.2, 0.0))
+    target[:, :, 11] = torch.tensor((-0.15, 0.4))
+    target[:, :, 12] = torch.tensor((0.15, 0.4))
+    target[:, :, 9] = torch.tensor((-0.4, 0.0))
+    valid = torch.zeros(1, steps, 133, dtype=torch.bool)
+    valid[:, :, (5, 6, 9, 11, 12)] = True
+    return target, valid
+
+
+def test_future_transition_targets_separate_part_and_root_motion() -> None:
+    wrist_target, valid = _future_motion_teacher()
+    wrist_target[:, 2:, 9, 0] += 0.1
+    hazard, decision, event = future_transition_hazard_targets(wrist_target, valid)
+    assert hazard.shape == decision.shape == (1, 5, 11)
+    assert event.shape == (1, 11)
+    assert hazard[0, 2, 3]
+    assert torch.equal(decision[0, :, 3], torch.tensor([False, True, True, False, False]))
+    assert not hazard[0, :, 10].any()
+
+    translated, valid = _future_motion_teacher()
+    translated[:, 2:, valid[0, 0], 0] += 0.1
+    hazard, _decision, _event = future_transition_hazard_targets(translated, valid)
+    assert hazard[0, 2, 10]
+    assert not hazard[0, :, :10].any()
+
+
+def test_future_transition_targets_require_persistence_and_right_censor_gaps() -> None:
+    target, valid = _future_motion_teacher()
+    target[:, 2, 9, 0] += 0.1
+    hazard, decision, _event = future_transition_hazard_targets(target, valid)
+    assert not hazard.any()
+    assert decision[0, 4, 3]
+
+    target[:, 3:, 9, 0] += 0.1
+    valid[:, 2, 9] = False
+    hazard, decision, _event = future_transition_hazard_targets(target, valid)
+    assert not hazard[0, :, 3].any()
+    assert torch.equal(decision[0, :, 3], torch.tensor([False, True, False, False, False]))
+
+
+def test_future_transition_targets_ignore_changing_joint_visibility() -> None:
+    target, valid = _future_motion_teacher()
+    target[:, :, 91] = torch.tensor((-0.45, 0.0))
+    valid[:, :2, 91] = True
+    hazard, _decision, _event = future_transition_hazard_targets(target, valid)
+    assert not hazard[0, :, 3].any()
+
+
+def test_transition_statistics_are_part_balanced_censored_bce() -> None:
+    target, valid = _future_motion_teacher()
+    target[:, 2:, 9, 0] += 0.1
+    logits = torch.zeros(1, 5, 11, requires_grad=True)
+    value_sum, count, events, censored, decisions = part_balanced_transition_statistics(
+        logits, target, valid
+    )
+    assert torch.allclose(value_sum / count, logits.new_tensor(2.0).log())
+    assert count == events + censored
+    assert events == 1
+    assert decisions > count
+    value_sum.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_transition_loss_is_ce_scaled_and_reports_censor_metrics() -> None:
+    target, valid = _future_motion_teacher()
+    target[:, 2:, 9, 0] += 0.1
+    hazard_logits = torch.zeros(1, 5, 11, requires_grad=True)
+    losses = SkeletonFutureLoss(
+        semantic_weight=0,
+        semantic_multiscale_weight=0,
+        skeleton_weight=0,
+        future_branch_weight=0,
+        smoothness_weight=0,
+        transition_weight=1,
+    )(
+        {"logits": torch.zeros(1, 7), "future_hazard_logits": hazard_logits},
+        torch.tensor([0]),
+        future_pose2d_target=target,
+        future_pose2d_valid=valid,
+    )
+    assert torch.allclose(losses["transition"], hazard_logits.new_tensor(7.0).log())
+    assert losses["transition_raw_count"] == 3
+    assert losses["transition_event_count"] == 1
+    assert losses["transition_censored_count"] == 2
+    losses["loss"].backward()
+    assert hazard_logits.grad is not None and hazard_logits.grad.abs().sum() > 0
+
+
+def test_trajectory_statistics_ignore_face_and_balance_anatomical_parts() -> None:
+    prediction = torch.zeros(1, 2, 133, 2, requires_grad=True)
+    target = torch.ones_like(prediction)
+    face_only = torch.zeros(1, 2, 133, dtype=torch.bool)
+    face_only[:, :, WHOLEBODY133_FACE] = True
+    value_sum, count = part_balanced_trajectory_statistics(prediction, target, face_only, beta=0.05)
+    assert count == 0
+    assert value_sum == 0
+
+    routing = face_only.clone().fill_(False)
+    routing[:, :, 0] = True
+    routing[:, :, 9] = True
+    value_sum, count = part_balanced_trajectory_statistics(prediction, target, routing, beta=0.05)
+    assert count == 4  # two supported parts across two teacher steps
+    assert value_sum > 0
 
 
 def test_constant_velocity_routes_have_zero_smoothness() -> None:

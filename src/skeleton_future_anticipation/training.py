@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import subprocess
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from .config import EXPERIMENT_VARIANTS, SkeletonFutureConfig
 from .ego_exo4d import (
     REQUIRED_HORIZONS,
     CorePreflightContract,
+    EgoExo4DAnnotationSample,
     EgoExo4DAnticipationDataset,
     annotation_key,
     build_annotation_groups,
@@ -42,6 +44,7 @@ from .ego_exo4d import (
     load_prototype_metadata,
     load_take_streams,
     load_usable_annotation_manifest,
+    summarize_future_pose_coverage,
 )
 from .losses import SkeletonFutureLoss
 from .model import (
@@ -53,6 +56,94 @@ from .model import (
 from .spatial import DEFAULT_SPATIAL_FRAME_CONTRACT, SpatialFrameContract
 
 X3D_S_CHECKPOINT_SHA256 = "26b95f1605d49650b54049db40ba3a56e023b86b58c3b3e0e10e0992a9c8682f"
+
+
+@functools.cache
+def _artifact_directory_sha256(path: Path | None) -> str | None:
+    """Hash immutable NPZ artifacts and the sidecars that authorize their use."""
+
+    if path is None:
+        return None
+    files = sorted(
+        candidate
+        for candidate in path.rglob("*")
+        if candidate.is_file()
+        and (candidate.suffix == ".npz" or candidate.name.endswith(".npz.json"))
+    )
+    if not files:
+        raise ValueError(f"artifact directory contains no NPZ files: {path}")
+    digest = hashlib.sha256()
+    for artifact in files:
+        digest.update(artifact.relative_to(path).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file_sha256(artifact).encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _validate_future_pose_identity_artifacts(
+    samples: list[EgoExo4DAnnotationSample],
+    directory: Path,
+) -> dict[str, Any]:
+    """Reject future tracks that were not tied to each frozen causal identity."""
+
+    frozen_core: dict[str, tuple[Path, str]] = {}
+    for annotation in samples:
+        sample = annotation.horizons[0]
+        take_uid = sample.window.segment.take_uid
+        if sample.tracked_pose is None or sample.tracked_pose_sha256 is None:
+            raise ValueError("future identity QC requires a frozen core pose artifact")
+        value = (sample.tracked_pose, sample.tracked_pose_sha256)
+        previous = frozen_core.setdefault(take_uid, value)
+        if previous != value:
+            raise ValueError(f"take has inconsistent core identity artifacts: {take_uid}")
+
+    checked = 0
+    interval_hashes: set[str] = set()
+    for take_uid, (_core_path, core_sha256) in frozen_core.items():
+        artifact = directory / f"{take_uid}.npz"
+        if not artifact.is_file():
+            continue
+        sidecar = artifact.with_suffix(artifact.suffix + ".json")
+        if not sidecar.is_file():
+            raise ValueError(f"future pose identity sidecar is missing: {sidecar}")
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        identity_qc = metadata.get("identity_anchor_qc")
+        records = identity_qc.get("intervals") if isinstance(identity_qc, Mapping) else None
+        if (
+            metadata.get("artifact_sha256") != file_sha256(artifact)
+            or metadata.get("take_uid") != take_uid
+            or metadata.get("passed") is not True
+            or metadata.get("future_teacher_passed") is not True
+            or metadata.get("quality_profile") != "future_teacher_v1"
+            or metadata.get("identity_anchor_artifact_sha256") != core_sha256
+            or not isinstance(identity_qc, Mapping)
+            or identity_qc.get("passed") is not True
+            or not isinstance(records, list)
+            or not records
+            or any(
+                not isinstance(record, Mapping)
+                or record.get("passed") is not True
+                or int(record.get("matched_anchor_frames", 0)) < 5
+                or float(record.get("median_bbox_iou", 0.0)) < 0.7
+                or float(record.get("median_normalized_pose_distance", math.inf)) > 0.1
+                for record in records
+            )
+        ):
+            raise ValueError(f"future pose identity provenance is invalid: {artifact}")
+        intervals_sha256 = metadata.get("intervals_sha256")
+        if not isinstance(intervals_sha256, str) or len(intervals_sha256) != 64:
+            raise ValueError(f"future pose interval provenance is invalid: {artifact}")
+        interval_hashes.add(intervals_sha256)
+        checked += 1
+    if not checked:
+        raise ValueError("future pose directory contains no identity-anchored artifacts")
+    if len(interval_hashes) != 1:
+        raise ValueError("future pose artifacts were produced from different interval plans")
+    return {
+        "identity_anchored_artifacts": checked,
+        "intervals_sha256": next(iter(interval_hashes)),
+    }
 
 
 def select_device(name: str) -> torch.device:
@@ -135,7 +226,7 @@ class EpochWeightedAnnotationSampler(Sampler[int]):
 
 
 class NaturalDistributedAnnotationSampler(Sampler[int]):
-    """One deterministic global permutation, truncated to complete global batches."""
+    """One deterministic global permutation with equal, non-padding rank partitions."""
 
     def __init__(
         self,
@@ -154,8 +245,11 @@ class NaturalDistributedAnnotationSampler(Sampler[int]):
             or global_rank >= world_size
         ):
             raise ValueError("natural sampler arguments are invalid")
-        global_batch = annotations_per_gpu * world_size
-        self.usable_length = length - length % global_batch
+        # DDP requires every rank to execute the same number of optimizer steps,
+        # but the final per-rank batch may be partial.  Truncate only the samples
+        # that cannot be partitioned evenly across ranks; on one GPU this keeps
+        # the complete natural epoch, matching the historical Static baseline.
+        self.usable_length = length - length % world_size
         self.num_samples = self.usable_length // world_size
         self.length = length
         self.base_seed = base_seed
@@ -353,6 +447,8 @@ def _forward_loss(
         interaction_object_mask=batch.get("interaction_object_mask"),
         interaction_object_valid=batch.get("interaction_object_valid"),
         interaction_object_confidence=batch.get("interaction_object_confidence"),
+        future_pose2d_target=batch.get("future_pose2d_target"),
+        future_pose2d_valid=batch.get("future_pose2d_valid"),
     )
     return outputs, losses
 
@@ -513,13 +609,22 @@ def run_epoch(
                 scale = 1 if name.endswith(("_sum", "_count")) else batch_size
                 loss_sums[name] += float(value.detach()) * scale
         if batch_end_callback is not None:
+            running = {
+                "running_loss": loss_sums["loss"] / annotations,
+                "running_top1": top1 / examples,
+                "running_top5": top5 / examples,
+            }
+            for name in (
+                "dynamic_route_gate",
+                "dynamic_semantic_gate",
+                "dynamic_semantic_residual_norm",
+                "dynamic_semantic_effect_norm",
+            ):
+                if name in loss_sums:
+                    running[f"running_{name}"] = loss_sums[name] / annotations
             batch_end_callback(
                 batch_index + 1,
-                {
-                    "running_loss": loss_sums["loss"] / annotations,
-                    "running_top1": top1 / examples,
-                    "running_top5": top5 / examples,
-                },
+                running,
             )
 
     counts = torch.tensor([annotations, examples, top1, top5], device=device, dtype=torch.float64)
@@ -723,6 +828,25 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
     previous = checkpoint.get("arguments")
     if not isinstance(previous, dict):
         raise TypeError("checkpoint has no reproducible argument record")
+    legacy_defaults = {
+        "static_routing_warmup_epochs": 0,
+        "dynamic_routing_ramp_epochs": 0,
+        "trajectory_weight": 0.0,
+        "trajectory_beta": 0.05,
+        "trajectory_scale": 0.0758,
+        "transition_weight": 0.0,
+        "transition_motion_threshold": 0.15,
+        "train_future_pose_sha256": None,
+        "val_future_pose_sha256": None,
+        "min_future_pose_frame_coverage": 0.99,
+        "static_transfer_lr": 3e-4,
+        "future_branch_weight": 0.5,
+    }
+    previous = {**legacy_defaults, **previous}
+    current = {**legacy_defaults, **current}
+    for arguments in (previous, current):
+        if "horizons" in arguments:
+            arguments["horizons"] = tuple(float(value) for value in arguments["horizons"])
     invariant_keys = (
         "label_mapping_sha256",
         "prototype_sha256",
@@ -744,6 +868,16 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "weight_decay",
         "grad_clip",
         "grounding_weight",
+        "trajectory_weight",
+        "trajectory_beta",
+        "trajectory_scale",
+        "transition_weight",
+        "transition_motion_threshold",
+        "min_future_pose_frame_coverage",
+        "train_future_pose_sha256",
+        "val_future_pose_sha256",
+        "static_routing_warmup_epochs",
+        "dynamic_routing_ramp_epochs",
         "train_sampling",
         "dinov2_repo",
         "dinov2_model",
@@ -770,9 +904,99 @@ def _validate_resume_arguments(checkpoint: dict[str, Any], current: dict[str, An
         "preflight_contract",
         "seed",
     )
+    if previous.get("experiment_variant") == "full" or current.get("experiment_variant") == "full":
+        invariant_keys += ("static_transfer_lr", "future_branch_weight")
     mismatched = [key for key in invariant_keys if previous.get(key) != current.get(key)]
     if mismatched:
         raise ValueError(f"checkpoint training contract differs for: {', '.join(mismatched)}")
+
+
+def _validate_static_to_full_transfer(checkpoint: dict[str, Any], current: dict[str, Any]) -> None:
+    previous = checkpoint.get("arguments")
+    if not isinstance(previous, dict):
+        raise TypeError("checkpoint has no reproducible argument record")
+    if previous.get("experiment_variant") != "static-routing":
+        raise ValueError("static-to-full transfer requires a static-routing checkpoint")
+    if current.get("experiment_variant") != "full":
+        raise ValueError("static-to-full transfer requires the full variant")
+    if int(checkpoint.get("epoch", -1)) < 0 or checkpoint.get("progress") is not None:
+        raise ValueError("static-to-full transfer requires a completed epoch checkpoint")
+    invariant_keys = (
+        "label_mapping_sha256",
+        "prototype_sha256",
+        "spatial_frame_contract",
+        "horizons",
+        "source_pose_fps",
+        "min_observation_frame_coverage",
+        "min_observation_joint_coverage",
+        "min_root_coverage",
+        "min_median_confidence",
+        "min_active_hand_coverage",
+        "max_missing_frame_gap",
+        "dinov2_model",
+        "dinov2_source",
+        "dinov2_revision",
+        "x3d_checkpoint_sha256",
+        "train_calibration_manifest_sha256",
+        "val_calibration_manifest_sha256",
+        "train_usable_manifest_sha256",
+        "val_usable_manifest_sha256",
+        "preflight_contract",
+        "required_horizons",
+    )
+    previous = dict(previous)
+    current = dict(current)
+    for arguments in (previous, current):
+        if "horizons" in arguments:
+            arguments["horizons"] = tuple(float(value) for value in arguments["horizons"])
+    mismatched = [key for key in invariant_keys if previous.get(key) != current.get(key)]
+    if mismatched:
+        raise ValueError(
+            f"static checkpoint data/model contract differs for: {', '.join(mismatched)}"
+        )
+
+
+_STATIC_TRANSFER_PREFIXES = (
+    "scene_encoder.",
+    "local_video_encoder.",
+    "skeleton_encoder.",
+    "future_predictor.",
+    "object_router.",
+    "horizon_embedding.",
+    "fusion.",
+    "semantic_projector.",
+    "routed_semantic_projector.",
+)
+
+
+def _load_static_to_full_weights(
+    model: SkeletonFutureAnticipator, checkpoint_state: Mapping[str, torch.Tensor]
+) -> tuple[str, ...]:
+    """Load only parameters proven to have trained in the static checkpoint."""
+
+    target_state = model.state_dict()
+
+    def transferable(name: str) -> bool:
+        return name == "class_text_embeddings" or name.startswith(_STATIC_TRANSFER_PREFIXES)
+
+    expected = {name for name in target_state if transferable(name)}
+    missing = sorted(expected - checkpoint_state.keys())
+    if missing:
+        raise ValueError(f"static checkpoint is missing transferable tensors: {missing}")
+    incompatible = sorted(
+        name
+        for name in expected
+        if not isinstance(checkpoint_state[name], torch.Tensor)
+        or checkpoint_state[name].shape != target_state[name].shape
+        or checkpoint_state[name].dtype != target_state[name].dtype
+    )
+    if incompatible:
+        raise ValueError(f"static checkpoint tensor contracts differ for: {incompatible}")
+    transferred = {name: checkpoint_state[name] for name in sorted(expected)}
+    result = model.load_state_dict(transferred, strict=False)
+    if result.unexpected_keys or set(result.missing_keys) != set(target_state) - expected:
+        raise RuntimeError("static-to-full selective state load violated its allowlist")
+    return tuple(sorted(transferred))
 
 
 def _save_checkpoint(
@@ -923,18 +1147,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-usable-manifest", type=Path, required=True)
     parser.add_argument("--train-tracked-pose-dir", type=Path, required=True)
     parser.add_argument("--val-tracked-pose-dir", type=Path, required=True)
+    parser.add_argument("--train-future-pose-dir", type=Path)
+    parser.add_argument("--val-future-pose-dir", type=Path)
     parser.add_argument("--prototypes", type=Path, required=True)
     parser.add_argument("--train-interaction-targets", type=Path)
     parser.add_argument("--val-interaction-targets", type=Path)
     parser.add_argument("--output-dir", type=Path, default=runs_dir / "default")
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--transfer-static-to-full", action="store_true")
     parser.add_argument("--evaluate-only", action="store_true")
+    parser.add_argument("--evaluation-routing-alpha", type=float)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--ddp", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--annotations-per-gpu", type=int, default=1)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--static-transfer-lr", type=float, default=3e-5)
     parser.add_argument("--x3d-lr", type=float, default=3e-5)
     parser.add_argument("--freeze-x3d-epochs", type=int, default=3)
     parser.add_argument("--precision", choices=("fp32", "bf16"), default="bf16")
@@ -946,6 +1175,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grounding-weight", type=float, default=0.0)
+    parser.add_argument("--future-branch-weight", type=float, default=0.1)
+    parser.add_argument("--trajectory-weight", type=float, default=0.0)
+    parser.add_argument("--trajectory-beta", type=float, default=0.05)
+    parser.add_argument("--trajectory-scale", type=float, default=0.0758)
+    parser.add_argument("--transition-weight", type=float, default=0.1)
+    parser.add_argument("--transition-motion-threshold", type=float, default=0.15)
+    parser.add_argument("--min-future-pose-frame-coverage", type=float, default=0.99)
+    parser.add_argument("--static-routing-warmup-epochs", type=int, default=0)
+    parser.add_argument("--dynamic-routing-ramp-epochs", type=int, default=0)
     parser.add_argument("--source-pose-fps", type=float, default=15.0)
     parser.add_argument("--min-observation-frame-coverage", type=float, default=0.9)
     parser.add_argument("--min-observation-joint-coverage", type=float, default=0.5)
@@ -1077,6 +1315,44 @@ def _x3d_optimizer_parameters(
     return main + projection, backbone
 
 
+def _full_optimizer_parameters(
+    model: SkeletonFutureAnticipator,
+) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    """Partition Full parameters into new, transferred, and X3D-backbone groups."""
+
+    encoder = model.local_video_encoder
+    projection_ids = {
+        id(parameter)
+        for parameter in getattr(encoder, "output_projection", torch.nn.Identity()).parameters()
+    }
+    x3d_parameters = [
+        parameter
+        for parameter in encoder.parameters()
+        if parameter.requires_grad and id(parameter) not in projection_ids
+    ]
+    x3d_ids = {id(parameter) for parameter in x3d_parameters}
+    static_parameters = [
+        parameter
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+        and id(parameter) not in x3d_ids
+        and name.startswith(_STATIC_TRANSFER_PREFIXES)
+    ]
+    static_ids = {id(parameter) for parameter in static_parameters}
+    dynamic_parameters = [
+        parameter
+        for parameter in model.parameters()
+        if parameter.requires_grad
+        and id(parameter) not in x3d_ids
+        and id(parameter) not in static_ids
+    ]
+    expected = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    partitioned = dynamic_parameters + static_parameters + x3d_parameters
+    if len(partitioned) != len(expected) or len({id(p) for p in partitioned}) != len(expected):
+        raise RuntimeError("Full optimizer groups must partition trainable parameters")
+    return dynamic_parameters, static_parameters, x3d_parameters
+
+
 def _migrate_legacy_x3d_optimizer_state(
     state: dict[str, Any], projection_parameter_count: int
 ) -> dict[str, Any]:
@@ -1095,18 +1371,76 @@ def _migrate_legacy_x3d_optimizer_state(
     return {**state, "param_groups": groups}
 
 
-def _loss_options(experiment_variant: str, grounding_weight: float) -> dict[str, float]:
+def _loss_options(
+    experiment_variant: str,
+    grounding_weight: float,
+    trajectory_weight: float = 0.0,
+    trajectory_beta: float = 0.05,
+    trajectory_scale: float = 0.0758,
+    transition_weight: float = 0.1,
+    transition_motion_threshold: float = 0.15,
+    future_branch_weight: float = 0.1,
+) -> dict[str, float]:
+    if trajectory_weight and experiment_variant != "full":
+        raise ValueError(f"{experiment_variant} does not support trajectory supervision")
     if experiment_variant in {"rgb-only", "skeleton-only"}:
         if grounding_weight:
-            raise ValueError(f"{experiment_variant} does not support grounding supervision")
+            raise ValueError(
+                f"{experiment_variant} does not support grounding or trajectory supervision"
+            )
         return {
             "semantic_multiscale_weight": 0.0,
             "skeleton_weight": 0.0,
             "future_branch_weight": 0.0,
             "grounding_weight": 0.0,
             "smoothness_weight": 0.0,
+            "trajectory_weight": 0.0,
+            "transition_weight": 0.0,
         }
-    return {"grounding_weight": grounding_weight}
+    return {
+        "future_branch_weight": (future_branch_weight if experiment_variant == "full" else 0.5),
+        "grounding_weight": grounding_weight,
+        "trajectory_weight": trajectory_weight if experiment_variant == "full" else 0.0,
+        "trajectory_beta": trajectory_beta,
+        "trajectory_scale": trajectory_scale,
+        "transition_weight": transition_weight if experiment_variant == "full" else 0.0,
+        "transition_motion_threshold": transition_motion_threshold,
+    }
+
+
+def _dynamic_routing_alpha(epoch: int, warmup_epochs: int, ramp_epochs: int) -> float:
+    if min(epoch, warmup_epochs, ramp_epochs) < 0:
+        raise ValueError("routing schedule values must be non-negative")
+    if epoch < warmup_epochs:
+        return 0.0
+    if ramp_epochs == 0:
+        return 1.0
+    return min(1.0, (epoch - warmup_epochs + 1) / ramp_epochs)
+
+
+def _evaluation_dynamic_routing_alpha(
+    checkpoint: Mapping[str, Any],
+    experiment_variant: str,
+    override: float | None,
+) -> float:
+    """Recover the routing state that produced a saved checkpoint."""
+
+    if override is not None:
+        return override
+    if experiment_variant == "static-routing":
+        return 0.0
+    progress = checkpoint.get("progress")
+    epoch = (
+        int(progress["partial_epoch"])
+        if isinstance(progress, Mapping) and "partial_epoch" in progress
+        else int(checkpoint["epoch"])
+    )
+    checkpoint_arguments = checkpoint.get("arguments", {})
+    return _dynamic_routing_alpha(
+        epoch,
+        int(checkpoint_arguments.get("static_routing_warmup_epochs", 0)),
+        int(checkpoint_arguments.get("dynamic_routing_ramp_epochs", 0)),
+    )
 
 
 def _train_worker(args: argparse.Namespace) -> None:
@@ -1115,20 +1449,56 @@ def _train_worker(args: argparse.Namespace) -> None:
         or args.workers < 0
         or args.freeze_x3d_epochs < 0
         or args.checkpoint_every_batches < 0
+        or args.static_routing_warmup_epochs < 0
+        or args.dynamic_routing_ramp_epochs < 0
     ):
         raise ValueError(
             "epochs and annotations-per-gpu must be positive; workers and "
             "freeze-x3d-epochs and checkpoint-every-batches must be non-negative"
         )
     if (
-        min(args.lr, args.x3d_lr, args.source_pose_fps) <= 0
-        or min(args.weight_decay, args.grad_clip) < 0
+        min(
+            args.lr,
+            args.static_transfer_lr,
+            args.x3d_lr,
+            args.source_pose_fps,
+            args.trajectory_beta,
+            args.trajectory_scale,
+            args.transition_motion_threshold,
+        )
+        <= 0
+        or min(
+            args.weight_decay,
+            args.grad_clip,
+            args.future_branch_weight,
+            args.trajectory_weight,
+            args.transition_weight,
+        )
+        < 0
     ):
         raise ValueError("optimizer options are invalid")
+    if args.experiment_variant != "full" and (
+        args.static_routing_warmup_epochs or args.dynamic_routing_ramp_epochs
+    ):
+        raise ValueError("dynamic routing schedule is only supported by the full variant")
     if args.grounding_weight > 0 and args.train_interaction_targets is None:
         raise ValueError("positive grounding weight requires train interaction targets")
+    if (
+        args.experiment_variant == "full"
+        and (args.trajectory_weight > 0 or args.transition_weight > 0)
+        and (args.train_future_pose_dir is None or args.val_future_pose_dir is None)
+    ):
+        raise ValueError("future supervision requires train and validation future pose")
+    if args.transfer_static_to_full and args.resume is None:
+        raise ValueError("--transfer-static-to-full requires --resume")
+    if args.transfer_static_to_full and args.evaluate_only:
+        raise ValueError("static-to-full transfer starts a new run and cannot evaluate-only")
     if args.evaluate_only and args.resume is None:
         raise ValueError("--evaluate-only requires --resume")
+    if args.evaluation_routing_alpha is not None and (
+        not args.evaluate_only or not 0 <= args.evaluation_routing_alpha <= 1
+    ):
+        raise ValueError("evaluation routing alpha requires evaluate-only and must be in [0,1]")
     needs_dinov2, needs_x3d = backbone_requirements(args.experiment_variant)
     if needs_dinov2 and not args.dinov2_revision:
         raise ValueError("DINOv2 variants require --dinov2-revision or DINOV2_REVISION")
@@ -1141,6 +1511,8 @@ def _train_worker(args: argparse.Namespace) -> None:
     )
     if any(not 0 <= value <= 1 for value in pose_coverage):
         raise ValueError("observation pose coverage thresholds must be in [0, 1]")
+    if not 0 <= args.min_future_pose_frame_coverage <= 1:
+        raise ValueError("future pose frame coverage threshold must be in [0, 1]")
 
     horizons = tuple(sorted(float(value) for value in args.horizons))
     if horizons != REQUIRED_HORIZONS:
@@ -1245,6 +1617,35 @@ def _train_worker(args: argparse.Namespace) -> None:
     )
     if not train_samples or not val_samples:
         raise ValueError("no complete train/validation samples match the downloaded takes")
+    future_pose_coverage: dict[str, dict[str, Any]] = {}
+    if args.experiment_variant == "full" and (
+        args.trajectory_weight > 0 or args.transition_weight > 0
+    ):
+        for split, samples, directory in (
+            ("train", train_samples, args.train_future_pose_dir),
+            ("val", val_samples, args.val_future_pose_dir),
+        ):
+            if directory is None:
+                raise RuntimeError("future pose directory validation was bypassed")
+            identity_summary = _validate_future_pose_identity_artifacts(samples, directory)
+            coverage_summary = summarize_future_pose_coverage(
+                samples,
+                future_pose_dir=directory,
+                source_pose_fps=args.source_pose_fps,
+                transition_steps=config.future_transition_steps,
+            )
+            coverage_summary["identity_provenance"] = identity_summary
+            future_pose_coverage[split] = coverage_summary
+            failed = [
+                name
+                for name in ("frame_coverage", "routing_joint_coverage")
+                if coverage_summary[name] < args.min_future_pose_frame_coverage
+            ]
+            if failed:
+                raise ValueError(
+                    f"{split} future pose {', '.join(failed)} is below "
+                    f"{args.min_future_pose_frame_coverage:.4f}: {coverage_summary}"
+                )
     train_val_take_overlap = _validate_split_take_disjoint(train_samples, val_samples)
     train_label_ids = [sample.label_id for sample in train_samples]
     val_label_ids = [sample.label_id for sample in val_samples]
@@ -1304,6 +1705,8 @@ def _train_worker(args: argparse.Namespace) -> None:
         class_text_embeddings=prototypes,
         num_classes=config.num_classes,
         interaction_targets=train_targets,
+        future_pose_dir=args.train_future_pose_dir,
+        future_transition_steps=config.future_transition_steps,
         observation_frames=config.observation_frames,
         model_fps=config.fps,
         source_pose_fps=args.source_pose_fps,
@@ -1316,6 +1719,8 @@ def _train_worker(args: argparse.Namespace) -> None:
         class_text_embeddings=prototypes,
         num_classes=config.num_classes,
         interaction_targets=val_targets,
+        future_pose_dir=args.val_future_pose_dir,
+        future_transition_steps=config.future_transition_steps,
         observation_frames=config.observation_frames,
         model_fps=config.fps,
         source_pose_fps=args.source_pose_fps,
@@ -1347,7 +1752,6 @@ def _train_worker(args: argparse.Namespace) -> None:
             )
         )
     else:
-        steps_per_epoch = len(train_dataset) // global_batch_size
         train_sampler = NaturalDistributedAnnotationSampler(
             len(train_dataset),
             args.annotations_per_gpu,
@@ -1356,6 +1760,7 @@ def _train_worker(args: argparse.Namespace) -> None:
             distributed.world_size,
         )
         samples_per_rank = len(train_sampler)
+        steps_per_epoch = math.ceil(samples_per_rank / args.annotations_per_gpu)
     if steps_per_epoch < 1:
         raise ValueError("training set is smaller than one complete global annotation batch")
     optimizer_updates_per_epoch = (
@@ -1420,10 +1825,25 @@ def _train_worker(args: argparse.Namespace) -> None:
         local_video_encoder=local_video_encoder,
         class_text_embeddings=prototypes,
     ).to(device)
-    train_loss_options = _loss_options(args.experiment_variant, args.grounding_weight)
+    train_loss_options = _loss_options(
+        args.experiment_variant,
+        args.grounding_weight,
+        args.trajectory_weight,
+        args.trajectory_beta,
+        args.trajectory_scale,
+        args.transition_weight,
+        args.transition_motion_threshold,
+        args.future_branch_weight,
+    )
     val_loss_options = _loss_options(
         args.experiment_variant,
         args.grounding_weight if val_targets is not None else 0.0,
+        args.trajectory_weight,
+        args.trajectory_beta,
+        args.trajectory_scale,
+        args.transition_weight,
+        args.transition_motion_threshold,
+        args.future_branch_weight,
     )
     train_criterion = SkeletonFutureLoss(**train_loss_options).to(device)
     val_criterion = SkeletonFutureLoss(
@@ -1431,10 +1851,21 @@ def _train_worker(args: argparse.Namespace) -> None:
         distributed_backward=False,
     ).to(device)
 
-    main_parameters, x3d_parameters = _x3d_optimizer_parameters(model)
-    parameter_groups = [{"params": main_parameters, "lr": args.lr}]
+    if args.experiment_variant == "full":
+        dynamic_parameters, static_parameters, x3d_parameters = _full_optimizer_parameters(model)
+        parameter_groups = [
+            {"params": dynamic_parameters, "lr": args.lr, "name": "dynamic"},
+            {
+                "params": static_parameters,
+                "lr": args.static_transfer_lr,
+                "name": "static_transfer",
+            },
+        ]
+    else:
+        main_parameters, x3d_parameters = _x3d_optimizer_parameters(model)
+        parameter_groups = [{"params": main_parameters, "lr": args.lr, "name": "main"}]
     if x3d_parameters:
-        parameter_groups.append({"params": x3d_parameters, "lr": args.x3d_lr})
+        parameter_groups.append({"params": x3d_parameters, "lr": args.x3d_lr, "name": "x3d"})
     optimizer = torch.optim.AdamW(parameter_groups, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
@@ -1459,6 +1890,15 @@ def _train_worker(args: argparse.Namespace) -> None:
             ),
             "train_interaction_target_metadata": train_target_metadata,
             "val_interaction_target_metadata": val_target_metadata,
+            "train_future_pose_sha256": _artifact_directory_sha256(args.train_future_pose_dir),
+            "val_future_pose_sha256": _artifact_directory_sha256(args.val_future_pose_dir),
+            "future_pose_frame_coverage": future_pose_coverage,
+            "static_transfer_source": (str(args.resume) if args.transfer_static_to_full else None),
+            "static_transfer_source_sha256": (
+                file_sha256(args.resume)
+                if args.transfer_static_to_full and args.resume is not None
+                else None
+            ),
             "world_size": distributed.world_size,
             "annotations_per_gpu": args.annotations_per_gpu,
             "sampling_unit": "annotation",
@@ -1472,44 +1912,57 @@ def _train_worker(args: argparse.Namespace) -> None:
             "preflight_contract": current_contract.to_dict(),
             "spatial_frame_contract": DEFAULT_SPATIAL_FRAME_CONTRACT.to_dict(),
             "optimizer_updates_per_epoch": optimizer_updates_per_epoch,
-            "x3d_projection_optimizer_group": "main",
+            "x3d_projection_optimizer_group": (
+                "static_transfer" if args.experiment_variant == "full" else "main"
+            ),
             "train_val_take_overlap": train_val_take_overlap,
             "missing_val_step_unique_ids": missing_val_step_ids,
         }
     )
     start_epoch = 0
     best_top1 = -1.0
+    transferred_static_tensors: tuple[str, ...] = ()
     if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, dict):
             raise TypeError("checkpoint must contain a dictionary")
-        _validate_resume_arguments(checkpoint, argument_record)
-        model.load_state_dict(checkpoint["model"])
-        optimizer_state = checkpoint["optimizer"]
-        if checkpoint["arguments"].get("x3d_projection_optimizer_group") != "main":
-            projection = getattr(model.local_video_encoder, "output_projection", None)
-            projection_parameter_count = (
-                len(tuple(projection.parameters())) if projection is not None else 0
-            )
-            optimizer_state = _migrate_legacy_x3d_optimizer_state(
-                optimizer_state, projection_parameter_count
-            )
-        optimizer.load_state_dict(optimizer_state)
-        scheduler.load_state_dict(checkpoint["scheduler"])
-        if not isinstance(checkpoint.get("torch_rng_state"), torch.Tensor) or not isinstance(
-            checkpoint.get("python_random_state"), tuple
-        ):
-            raise ValueError("checkpoint is missing reproducible random-number states")
-        torch.set_rng_state(checkpoint["torch_rng_state"])
-        random.setstate(checkpoint["python_random_state"])
-        if torch.cuda.is_available() and checkpoint.get("cuda_rng_states"):
-            torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
-        if torch.backends.mps.is_available() and isinstance(
-            checkpoint.get("mps_rng_state"), torch.Tensor
-        ):
-            torch.mps.set_rng_state(checkpoint["mps_rng_state"])
-        start_epoch = int(checkpoint["epoch"]) + 1
-        best_top1 = float(checkpoint["best_top1"])
+        if args.transfer_static_to_full:
+            _validate_static_to_full_transfer(checkpoint, argument_record)
+            checkpoint_state = checkpoint.get("model")
+            if not isinstance(checkpoint_state, Mapping):
+                raise TypeError("checkpoint model state must be a mapping")
+            transferred_static_tensors = _load_static_to_full_weights(model, checkpoint_state)
+        else:
+            _validate_resume_arguments(checkpoint, argument_record)
+            model.load_state_dict(checkpoint["model"])
+            optimizer_state = checkpoint["optimizer"]
+            if checkpoint["arguments"].get("x3d_projection_optimizer_group") not in {
+                "main",
+                "static_transfer",
+            }:
+                projection = getattr(model.local_video_encoder, "output_projection", None)
+                projection_parameter_count = (
+                    len(tuple(projection.parameters())) if projection is not None else 0
+                )
+                optimizer_state = _migrate_legacy_x3d_optimizer_state(
+                    optimizer_state, projection_parameter_count
+                )
+            optimizer.load_state_dict(optimizer_state)
+            scheduler.load_state_dict(checkpoint["scheduler"])
+            if not isinstance(checkpoint.get("torch_rng_state"), torch.Tensor) or not isinstance(
+                checkpoint.get("python_random_state"), tuple
+            ):
+                raise ValueError("checkpoint is missing reproducible random-number states")
+            torch.set_rng_state(checkpoint["torch_rng_state"])
+            random.setstate(checkpoint["python_random_state"])
+            if torch.cuda.is_available() and checkpoint.get("cuda_rng_states"):
+                torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
+            if torch.backends.mps.is_available() and isinstance(
+                checkpoint.get("mps_rng_state"), torch.Tensor
+            ):
+                torch.mps.set_rng_state(checkpoint["mps_rng_state"])
+            start_epoch = int(checkpoint["epoch"]) + 1
+            best_top1 = float(checkpoint["best_top1"])
     model = _set_x3d_trainable(
         model,
         args.experiment_variant != "skeleton-only" and start_epoch >= args.freeze_x3d_epochs,
@@ -1553,6 +2006,12 @@ def _train_worker(args: argparse.Namespace) -> None:
                     "missing_val_step_unique_ids": missing_val_step_ids,
                     "train_val_take_overlap": train_val_take_overlap,
                     "train_sampling": args.train_sampling,
+                    "static_transfer_source": (
+                        str(args.resume) if args.transfer_static_to_full else None
+                    ),
+                    "static_transfer_tensors": len(transferred_static_tensors),
+                    "optimizer_reset_on_transfer": bool(args.transfer_static_to_full),
+                    "future_pose_frame_coverage": future_pose_coverage,
                     "train_usable_manifest": str(args.train_usable_manifest),
                     "val_usable_manifest": str(args.val_usable_manifest),
                     "grounding": train_targets is not None and args.grounding_weight > 0,
@@ -1572,11 +2031,18 @@ def _train_worker(args: argparse.Namespace) -> None:
         )
     if args.evaluate_only:
         eval_model = model.module if isinstance(model, DDP) else model
+        evaluation_routing_alpha = _evaluation_dynamic_routing_alpha(
+            checkpoint,
+            args.experiment_variant,
+            args.evaluation_routing_alpha,
+        )
+        eval_model.set_dynamic_routing_alpha(evaluation_routing_alpha)
         evaluation = {
             "checkpoint": str(args.resume),
             "checkpoint_sha256": file_sha256(args.resume),
             "checkpoint_epoch": start_epoch - 1,
             "split": "val",
+            "dynamic_routing_alpha": eval_model.dynamic_routing_alpha,
             "samples": len(val_dataset),
             "metrics": run_epoch(
                 eval_model,
@@ -1603,13 +2069,30 @@ def _train_worker(args: argparse.Namespace) -> None:
             args.experiment_variant != "skeleton-only" and epoch >= args.freeze_x3d_epochs,
             distributed,
         )
+        routing_alpha = _dynamic_routing_alpha(
+            epoch,
+            args.static_routing_warmup_epochs,
+            args.dynamic_routing_ramp_epochs,
+        )
+        checkpoint_model = model.module if isinstance(model, DDP) else model
+        checkpoint_model.set_dynamic_routing_alpha(routing_alpha)
+        if distributed.is_rank0:
+            print(
+                json.dumps(
+                    {
+                        "event": "routing_schedule",
+                        "epoch": epoch + 1,
+                        "dynamic_routing_alpha": routing_alpha,
+                    }
+                ),
+                flush=True,
+            )
         train_sampler.set_epoch(epoch)
         epoch_seed = deterministic_seed(args.seed, epoch, distributed.rank, "model_rng")
         random.seed(epoch_seed)
         torch.manual_seed(epoch_seed)
         if device.type == "cuda":
             torch.cuda.manual_seed_all(epoch_seed)
-        checkpoint_model = model.module if isinstance(model, DDP) else model
         step_checkpoint = functools.partial(
             _persist_step_checkpoint,
             args.output_dir,

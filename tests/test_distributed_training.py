@@ -49,6 +49,7 @@ def grounding_criterion() -> SkeletonFutureLoss:
         grounding_weight=1,
         grounding_mode_weight=0,
         smoothness_weight=0,
+        transition_weight=0,
     )
 
 

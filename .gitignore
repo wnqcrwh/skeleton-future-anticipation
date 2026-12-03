@@ -23,6 +23,24 @@ lab22_probe.json
 conversation-export-*.md
 *.pt
 *.pth
+
+# LaTeX build products and local submission bundles
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.snm
+*.synctex.gz
+*.toc
+*.vrb
+paper/*.zip
+paper/source_archive/
 experiments/ikea_asm_probe/data/*
 !experiments/ikea_asm_probe/data/.gitignore
 experiments/ego_exo4d_probe/data/*

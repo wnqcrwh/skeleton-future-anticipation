@@ -701,6 +701,11 @@ class FutureTransitionPredictor(nn.Module):
         self.part_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, num_parts))
         self.pose_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 2 * config.num_joints))
         nn.init.constant_(self.part_head[1].bias, -3.0)
+        # A fresh dynamic branch must reproduce the static last-pose route exactly.
+        # Direct trajectory supervision then learns a residual without injecting a
+        # random offset into the visual router on the first optimization step.
+        nn.init.zeros_(self.pose_head[1].weight)
+        nn.init.zeros_(self.pose_head[1].bias)
 
     def forward(
         self,
@@ -1019,6 +1024,9 @@ class SkeletonFutureAnticipator(nn.Module):
                 raise ValueError("class_text_embeddings must have shape [classes, semantic_dim]")
             config = SkeletonFutureConfig(num_classes=class_text_embeddings.shape[0])
         self.config = config
+        self.dynamic_routing_alpha = (
+            0.0 if self.config.experiment_variant == "static-routing" else 1.0
+        )
         self._validate_class_text_embeddings(class_text_embeddings)
         self.register_buffer(
             "class_text_embeddings",
@@ -1045,6 +1053,39 @@ class SkeletonFutureAnticipator(nn.Module):
             ),
             nn.GELU(),
         )
+        self.route_reliability_gate: nn.Module | None = None
+        self.motion_semantic_residual: nn.Module | None = None
+        self.motion_semantic_gate: nn.Module | None = None
+        if self.config.experiment_variant == "full":
+            transition_dim = 2 * (self.skeleton_encoder.num_parts + 1)
+            motion_descriptor_dim = transition_dim + 4 * self.skeleton_encoder.num_parts
+            self.route_reliability_gate = nn.Sequential(
+                nn.LayerNorm(transition_dim),
+                nn.Linear(transition_dim, 1),
+            )
+            self.motion_semantic_residual = nn.Sequential(
+                nn.LayerNorm(motion_descriptor_dim),
+                nn.Linear(motion_descriptor_dim, self.config.skeleton_dim),
+                nn.GELU(),
+                nn.Dropout(self.config.dropout),
+                nn.Linear(self.config.skeleton_dim, self.config.semantic_dim),
+            )
+            self.motion_semantic_gate = nn.Sequential(
+                nn.LayerNorm(motion_descriptor_dim),
+                nn.Linear(motion_descriptor_dim, 1),
+            )
+            nn.init.zeros_(self.route_reliability_gate[1].weight)
+            nn.init.constant_(
+                self.route_reliability_gate[1].bias,
+                math.log(0.05 / 0.95),
+            )
+            nn.init.zeros_(self.motion_semantic_gate[1].weight)
+            nn.init.constant_(
+                self.motion_semantic_gate[1].bias,
+                math.log(0.25 / 0.75),
+            )
+            nn.init.zeros_(self.motion_semantic_residual[-1].weight)
+            nn.init.zeros_(self.motion_semantic_residual[-1].bias)
         fusion_input = 2 * self.config.video_dim + 2 * self.config.skeleton_dim
         self.fusion = nn.Sequential(
             nn.LayerNorm(fusion_input),
@@ -1081,6 +1122,13 @@ class SkeletonFutureAnticipator(nn.Module):
         if mode:
             freeze_batchnorm_running_stats(self.local_video_encoder)
         return self
+
+    def set_dynamic_routing_alpha(self, alpha: float) -> None:
+        if not math.isfinite(alpha) or not 0 <= alpha <= 1:
+            raise ValueError("dynamic routing alpha must be in [0, 1]")
+        if self.config.experiment_variant == "static-routing" and alpha:
+            raise ValueError("static-routing cannot enable dynamic routing")
+        self.dynamic_routing_alpha = alpha
 
     def _validate_class_text_embeddings(self, embeddings: torch.Tensor) -> None:
         expected = (self.config.num_classes, self.config.semantic_dim)
@@ -1208,28 +1256,76 @@ class SkeletonFutureAnticipator(nn.Module):
             ),
             dim=-1,
         )
-        transition_embedding = self.transition_fusion(transition_descriptor)
+        # Forecast heads learn physical motion only from their explicit future
+        # supervision.  Action CE learns how to consume those predictions without
+        # changing the meaning of the forecast itself.
+        isolate_future_supervision = self.config.experiment_variant == "full"
+        routing_transition_descriptor = (
+            transition_descriptor.detach() if isolate_future_supervision else transition_descriptor
+        )
+        routing_part_activity = future_transition["part_activity"]
+        routing_pose_offsets = future_transition["future_pose_offsets"]
+        routing_onset_probabilities = future_transition["onset_probabilities"]
+        if isolate_future_supervision:
+            routing_part_activity = routing_part_activity.detach()
+            routing_pose_offsets = routing_pose_offsets.detach()
+            routing_onset_probabilities = routing_onset_probabilities.detach()
+        transition_embedding = self.transition_fusion(routing_transition_descriptor)
+        if self.config.experiment_variant == "static-routing":
+            dynamic_route_gate = transition_descriptor.new_zeros(
+                (transition_descriptor.shape[0], 1)
+            )
+        elif self.route_reliability_gate is None:
+            dynamic_route_gate = transition_descriptor.new_ones((transition_descriptor.shape[0], 1))
+        else:
+            dynamic_route_gate = torch.sigmoid(
+                self.route_reliability_gate(routing_transition_descriptor)
+            )
+        effective_dynamic_alpha = dynamic_route_gate * (
+            0.0
+            if self.config.experiment_variant == "static-routing"
+            else self.dynamic_routing_alpha
+        )
         route_query = (
             skeleton["intention"] + self.body_route_horizon(horizon) + transition_embedding
         )
         part_valid = skeleton["part_valid"]
+        static_route_logits = torch.zeros_like(part_valid, dtype=skeleton["part_features"].dtype)
         if self.config.experiment_variant == "static-routing":
-            route_logits = torch.zeros_like(part_valid, dtype=skeleton["part_features"].dtype)
+            dynamic_route_logits = static_route_logits
         else:
-            route_logits = torch.einsum(
+            dynamic_route_logits = torch.einsum(
                 "bd,btpd->btp", route_query, skeleton["part_features"]
             ) / math.sqrt(self.config.skeleton_dim)
-            route_logits = route_logits + self.config.transition_prior_weight * torch.log(
-                future_transition["part_activity"][
-                    :, None, : self.skeleton_encoder.num_parts
-                ].clamp_min(1e-6)
+            dynamic_route_logits = (
+                dynamic_route_logits
+                + self.config.transition_prior_weight
+                * torch.log(
+                    routing_part_activity[:, None, : self.skeleton_encoder.num_parts].clamp_min(
+                        1e-6
+                    )
+                )
             )
-        route_logits = route_logits.masked_fill(~part_valid, torch.finfo(route_logits.dtype).min)
         route_valid = part_valid.any(dim=-1)
-        route_logits = torch.where(
-            route_valid[..., None], route_logits, torch.zeros_like(route_logits)
+        static_route_logits = static_route_logits.masked_fill(
+            ~part_valid, torch.finfo(static_route_logits.dtype).min
         )
-        frame_part_weights = route_logits.softmax(dim=-1)
+        dynamic_route_logits = dynamic_route_logits.masked_fill(
+            ~part_valid, torch.finfo(dynamic_route_logits.dtype).min
+        )
+        static_route_logits = torch.where(
+            route_valid[..., None], static_route_logits, torch.zeros_like(static_route_logits)
+        )
+        dynamic_route_logits = torch.where(
+            route_valid[..., None], dynamic_route_logits, torch.zeros_like(dynamic_route_logits)
+        )
+        static_part_weights = static_route_logits.softmax(dim=-1)
+        dynamic_part_weights = dynamic_route_logits.softmax(dim=-1)
+        frame_part_weights = torch.lerp(
+            static_part_weights,
+            dynamic_part_weights.to(static_part_weights),
+            effective_dynamic_alpha[:, None].to(static_part_weights),
+        )
         frame_part_weights = torch.where(
             route_valid[..., None], frame_part_weights, torch.zeros_like(frame_part_weights)
         )
@@ -1287,12 +1383,21 @@ class SkeletonFutureAnticipator(nn.Module):
             last_joint_positions,
             torch.zeros_like(last_joint_positions),
         )
-        if self.config.experiment_variant == "static-routing":
-            future_pose2d = last_joint_positions[:, None].expand(
-                -1, self.config.future_transition_steps, -1, -1
-            )
-        else:
-            future_pose2d = last_joint_positions[:, None] + future_transition["future_pose_offsets"]
+        static_future_pose2d = last_joint_positions[:, None].expand(
+            -1, self.config.future_transition_steps, -1, -1
+        )
+        raw_future_pose2d = static_future_pose2d + future_transition["future_pose_offsets"]
+        routed_future_pose2d = static_future_pose2d + routing_pose_offsets
+        future_pose2d = torch.lerp(
+            static_future_pose2d,
+            routed_future_pose2d.to(static_future_pose2d),
+            effective_dynamic_alpha[:, None, None].to(static_future_pose2d),
+        )
+        raw_future_pose2d = torch.where(
+            routing_joint_mask[None, None, :, None],
+            raw_future_pose2d,
+            torch.zeros_like(raw_future_pose2d),
+        )
         future_pose2d = torch.where(
             routing_joint_mask[None, None, :, None],
             future_pose2d,
@@ -1314,12 +1419,32 @@ class SkeletonFutureAnticipator(nn.Module):
                 .to(future_pose2d.dtype)
             )
         else:
-            future_path_activity = (
-                future_transition["onset_probabilities"][
-                    :, :, : self.skeleton_encoder.num_parts
-                ].cumsum(dim=1)
+            dynamic_path_activity = (
+                routing_onset_probabilities[:, :, : self.skeleton_encoder.num_parts].cumsum(dim=1)
                 * observed_parts[:, None]
             )
+            static_path_activity = (
+                observed_parts[:, None].expand_as(dynamic_path_activity).to(future_pose2d.dtype)
+            )
+            future_path_activity = torch.lerp(
+                static_path_activity,
+                dynamic_path_activity.to(static_path_activity),
+                effective_dynamic_alpha[:, None].to(static_path_activity),
+            )
+
+        motion_offsets = torch.einsum(
+            "bpj,bkjc->bkpc",
+            supported_membership,
+            future_transition["future_pose_offsets"],
+        ) / supported_membership.sum(dim=-1)[:, None, :, None].clamp_min(1)
+        motion_descriptor = torch.cat(
+            (
+                routing_transition_descriptor,
+                motion_offsets.mean(dim=1).flatten(1).detach(),
+                motion_offsets[:, -1].flatten(1).detach(),
+            ),
+            dim=-1,
+        )
 
         scout_indices = scout_frame_indices(
             exo_video.shape[1], self.config.scout_frames, device=exo_video.device
@@ -1376,7 +1501,18 @@ class SkeletonFutureAnticipator(nn.Module):
             dim=-1,
         )
         fused_features = self.fusion(fused)
-        semantic_embedding = F.normalize(self.semantic_projector(fused_features), dim=-1)
+        semantic_features = self.semantic_projector(fused_features)
+        if self.motion_semantic_residual is None or self.motion_semantic_gate is None:
+            dynamic_semantic_gate = semantic_features.new_zeros((semantic_features.shape[0], 1))
+            dynamic_semantic_residual = torch.zeros_like(semantic_features)
+        else:
+            dynamic_semantic_gate = torch.sigmoid(self.motion_semantic_gate(motion_descriptor))
+            dynamic_semantic_residual = self.motion_semantic_residual(motion_descriptor)
+            semantic_features = (
+                semantic_features
+                + self.dynamic_routing_alpha * dynamic_semantic_gate * dynamic_semantic_residual
+            )
+        semantic_embedding = F.normalize(semantic_features, dim=-1)
         outputs: dict[str, Any] = {
             "class_text_embeddings": self.class_text_embeddings,
             "logits": semantic_embedding @ self.class_text_embeddings.transpose(0, 1),
@@ -1394,6 +1530,12 @@ class SkeletonFutureAnticipator(nn.Module):
             ],
             "future_root_activity": future_transition["part_activity"][:, -1],
             "expected_transition_phase": future_transition["expected_phase"],
+            "dynamic_route_gate": dynamic_route_gate.squeeze(-1),
+            "dynamic_semantic_gate": dynamic_semantic_gate.squeeze(-1),
+            "dynamic_semantic_residual_norm": dynamic_semantic_residual.norm(dim=-1),
+            "dynamic_semantic_effect_norm": (
+                self.dynamic_routing_alpha * dynamic_semantic_gate * dynamic_semantic_residual
+            ).norm(dim=-1),
             "frame_part_weights": frame_part_weights,
             "token_attention": skeleton["token_attention"],
             "token_attention_logits": skeleton["token_attention_logits"],
@@ -1407,6 +1549,7 @@ class SkeletonFutureAnticipator(nn.Module):
             "past_body_route_valid": route_valid,
             "past_body_route_supported": past_body_route_supported,
             "body_crop_scales": body_crop_scales,
+            "future_pose2d_raw": raw_future_pose2d,
             "future_pose2d": future_pose2d,
             "future_part_paths": future_part_paths,
             "future_path_activity": future_path_activity,

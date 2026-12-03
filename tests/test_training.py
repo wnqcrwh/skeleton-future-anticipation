@@ -9,13 +9,19 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from skeleton_future_anticipation.ego_exo4d import file_sha256
 from skeleton_future_anticipation.spatial import DEFAULT_SPATIAL_FRAME_CONTRACT
 from skeleton_future_anticipation.training import (
     DistributedContext,
     EpochWeightedAnnotationSampler,
     NaturalDistributedAnnotationSampler,
     StridedDistributedSampler,
+    _artifact_directory_sha256,
     _class_counts,
+    _dynamic_routing_alpha,
+    _evaluation_dynamic_routing_alpha,
+    _full_optimizer_parameters,
+    _load_static_to_full_weights,
     _loss_options,
     _make_progress_callback,
     _migrate_legacy_x3d_optimizer_state,
@@ -25,9 +31,11 @@ from skeleton_future_anticipation.training import (
     _resolve_pinned_dinov2_repo,
     _set_x3d_trainable,
     _sqrt_inverse_frequency_weights,
+    _validate_future_pose_identity_artifacts,
     _validate_prototype_collisions,
     _validate_resume_arguments,
     _validate_split_take_disjoint,
+    _validate_static_to_full_transfer,
     _validate_target_metadata,
     _validate_train_class_coverage,
     _validate_val_class_coverage,
@@ -56,8 +64,10 @@ def test_natural_sampler_is_disjoint_and_validation_has_no_padding() -> None:
     rank0 = NaturalDistributedAnnotationSampler(11, 2, 7, 0, 2)
     rank1 = NaturalDistributedAnnotationSampler(11, 2, 7, 1, 2)
     first, second = list(rank0), list(rank1)
-    assert len(first) == len(second) == 4
+    assert len(first) == len(second) == 5
     assert set(first).isdisjoint(second)
+    assert len(set(first) | set(second)) == 10
+    assert len(NaturalDistributedAnnotationSampler(11, 8, 7, 0, 1)) == 11
     assert sorted(
         list(StridedDistributedSampler(5, 0, 2)) + list(StridedDistributedSampler(5, 1, 2))
     ) == list(range(5))
@@ -250,6 +260,10 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
     }
     previous = dict(contract, data_root="/old/data")
     _validate_resume_arguments({"arguments": previous}, contract)
+    _validate_resume_arguments(
+        {"arguments": dict(previous, horizons=[0.5, 1.0, 2.0, 4.0])},
+        dict(contract, horizons=(0.5, 1.0, 2.0, 4.0)),
+    )
     with pytest.raises(ValueError, match="prototype_sha256"):
         _validate_resume_arguments(
             {"arguments": previous}, dict(contract, prototype_sha256="different")
@@ -265,6 +279,12 @@ def test_resume_rejects_changed_frozen_artifacts_but_not_paths() -> None:
     ):
         with pytest.raises(ValueError, match=key):
             _validate_resume_arguments({"arguments": previous}, dict(contract, **{key: value}))
+
+    static = dict(previous, experiment_variant="static-routing")
+    _validate_resume_arguments(
+        {"arguments": dict(static, static_transfer_lr=3e-4, future_branch_weight=0.5)},
+        dict(static, static_transfer_lr=3e-5, future_branch_weight=0.1),
+    )
 
 
 def test_github_dinov2_repo_is_pinned_to_full_commit() -> None:
@@ -283,8 +303,187 @@ def test_precision_and_baseline_loss_contracts() -> None:
     options = _loss_options("rgb-only", 0.0)
     assert options["future_branch_weight"] == 0
     assert options["smoothness_weight"] == 0
+    assert options["transition_weight"] == 0
+    assert _loss_options("full", 0.0)["transition_weight"] == 0.1
+    assert _loss_options("full", 0.0)["future_branch_weight"] == 0.1
     with pytest.raises(ValueError, match="does not support grounding"):
         _loss_options("skeleton-only", 0.1)
+    with pytest.raises(ValueError, match="trajectory"):
+        _loss_options("rgb-only", 0.0, trajectory_weight=0.2)
+
+
+def test_full_optimizer_separates_dynamic_static_and_x3d_parameters() -> None:
+    class LocalVideo(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = nn.Linear(2, 2)
+            self.output_projection = nn.Linear(2, 2)
+
+    class FullModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.local_video_encoder = LocalVideo()
+            self.skeleton_encoder = nn.Linear(2, 2)
+            self.future_transition = nn.Linear(2, 2)
+
+    model = FullModel()
+    dynamic, static, x3d = _full_optimizer_parameters(model)
+    assert {id(parameter) for parameter in dynamic} == {
+        id(parameter) for parameter in model.future_transition.parameters()
+    }
+    assert {id(parameter) for parameter in x3d} == {
+        id(parameter) for parameter in model.local_video_encoder.backbone.parameters()
+    }
+    assert {id(parameter) for parameter in static} == {
+        id(parameter) for parameter in model.skeleton_encoder.parameters()
+    } | {id(parameter) for parameter in model.local_video_encoder.output_projection.parameters()}
+
+
+def test_dynamic_routing_schedule_has_two_static_epochs_and_two_step_ramp() -> None:
+    assert [_dynamic_routing_alpha(epoch, 2, 2) for epoch in range(5)] == [
+        0.0,
+        0.0,
+        0.5,
+        1.0,
+        1.0,
+    ]
+
+
+def test_evaluation_routing_restores_static_and_partial_epoch_state() -> None:
+    arguments = {
+        "static_routing_warmup_epochs": 0,
+        "dynamic_routing_ramp_epochs": 4,
+    }
+    completed = {"epoch": 0, "arguments": arguments, "progress": None}
+    partial = {
+        "epoch": 0,
+        "arguments": arguments,
+        "progress": {"partial_epoch": 1, "batches_completed": 50},
+    }
+
+    assert _evaluation_dynamic_routing_alpha(completed, "static-routing", None) == 0.0
+    assert _evaluation_dynamic_routing_alpha(completed, "full", None) == 0.25
+    assert _evaluation_dynamic_routing_alpha(partial, "full", None) == 0.5
+    assert _evaluation_dynamic_routing_alpha(partial, "full", 0.0) == 0.0
+
+
+def test_future_pose_identity_sidecar_is_required_and_frozen(tmp_path: Path) -> None:
+    core = tmp_path / "core.npz"
+    core.write_bytes(b"frozen core")
+    directory = tmp_path / "future"
+    directory.mkdir()
+    artifact = directory / "take.npz"
+    artifact.write_bytes(b"future teacher")
+    sidecar = artifact.with_suffix(".npz.json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "artifact_sha256": file_sha256(artifact),
+                "take_uid": "take",
+                "passed": True,
+                "future_teacher_passed": True,
+                "quality_profile": "future_teacher_v1",
+                "identity_anchor_artifact_sha256": file_sha256(core),
+                "intervals_sha256": "a" * 64,
+                "identity_anchor_qc": {
+                    "passed": True,
+                    "intervals": [
+                        {
+                            "passed": True,
+                            "matched_anchor_frames": 5,
+                            "median_bbox_iou": 0.9,
+                            "median_normalized_pose_distance": 0.01,
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    segment = SimpleNamespace(take_uid="take")
+    sample = SimpleNamespace(
+        horizons=(
+            SimpleNamespace(
+                window=SimpleNamespace(segment=segment),
+                tracked_pose=core,
+                tracked_pose_sha256=file_sha256(core),
+            ),
+        )
+    )
+
+    summary = _validate_future_pose_identity_artifacts([sample], directory)
+    assert summary == {
+        "identity_anchored_artifacts": 1,
+        "intervals_sha256": "a" * 64,
+    }
+    first_hash = _artifact_directory_sha256(directory)
+    assert first_hash is not None
+
+    metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+    metadata["identity_anchor_qc"]["passed"] = False
+    sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="identity provenance"):
+        _validate_future_pose_identity_artifacts([sample], directory)
+
+    metadata["identity_anchor_qc"]["passed"] = True
+    metadata["passed"] = False
+    sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="identity provenance"):
+        _validate_future_pose_identity_artifacts([sample], directory)
+    _artifact_directory_sha256.cache_clear()
+    assert _artifact_directory_sha256(directory) != first_hash
+
+
+def test_completed_static_epoch_can_start_a_fresh_full_routing_run() -> None:
+    previous = {
+        "experiment_variant": "static-routing",
+        "static_routing_warmup_epochs": 0,
+        "dynamic_routing_ramp_epochs": 0,
+        "freeze_x3d_epochs": 1,
+        "horizons": [0.5, 1.0, 2.0, 4.0],
+    }
+    current = {
+        **previous,
+        "experiment_variant": "full",
+        "static_routing_warmup_epochs": 2,
+        "dynamic_routing_ramp_epochs": 2,
+        "horizons": (0.5, 1.0, 2.0, 4.0),
+    }
+    checkpoint = {"epoch": 1, "arguments": previous}
+    _validate_static_to_full_transfer(checkpoint, current)
+    _validate_static_to_full_transfer(checkpoint, {**current, "freeze_x3d_epochs": 0, "lr": 6e-4})
+    with pytest.raises(ValueError, match="completed epoch"):
+        _validate_static_to_full_transfer({**checkpoint, "progress": {"batch": 10}}, current)
+    with pytest.raises(ValueError, match="horizons"):
+        _validate_static_to_full_transfer(checkpoint, {**current, "horizons": (0.5, 1.0, 2.0, 3.0)})
+
+
+def test_static_transfer_loads_only_the_trained_allowlist() -> None:
+    class TransferFixture(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("class_text_embeddings", torch.zeros(2, 3))
+            self.scene_encoder = nn.Linear(3, 3)
+            self.future_transition = nn.Linear(3, 3)
+            self.transition_fusion = nn.Linear(3, 3)
+            self.body_route_horizon = nn.Linear(3, 3)
+
+    source = TransferFixture()
+    with torch.no_grad():
+        for value in source.state_dict().values():
+            value.fill_(1)
+    target = TransferFixture()
+    dynamic_before = target.future_transition.weight.detach().clone()
+    transferred = _load_static_to_full_weights(target, source.state_dict())
+
+    assert set(transferred) == {
+        "class_text_embeddings",
+        "scene_encoder.bias",
+        "scene_encoder.weight",
+    }
+    assert torch.equal(target.scene_encoder.weight, torch.ones_like(target.scene_encoder.weight))
+    assert torch.equal(target.future_transition.weight, dynamic_before)
+    assert not torch.equal(target.future_transition.weight, source.future_transition.weight)
 
 
 def test_ablation_variants_only_load_backbones_they_use() -> None:

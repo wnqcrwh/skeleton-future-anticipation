@@ -1,0 +1,692 @@
+% Experimental evidence chapter for direct inclusion in the ARIN7600 report.
+% It intentionally separates the fixed E8 endpoint comparison from the A E1
+% same-checkpoint alpha audit.
+
+% =============================================================================
+\section{Experimental Design}
+\label{sec:experiments}
+
+\subsection{Questions, hypotheses, and evidence boundary}
+
+The experiments were designed to answer a deliberately narrow research question:
+within the frozen project dataset, does the integrated, directly forecast-supervised
+dynamic pathway improve exocentric future-action classification relative to the
+archived Static system?  Three
+forms of evidence were kept separate.  First, a fixed-endpoint comparison tests
+whether the completed Full system is stronger than the archived Static system after
+eight epochs.  Second, a same-checkpoint inference intervention compares classification
+scores with the joint dynamic pathway enabled and disabled while the learned weights
+and evaluation samples are held fixed.  Third, epoch-level diagnostics test whether the
+new gates and residuals move away from their conservative initialization without
+numerical failure.  Keeping these analyses separate is essential: an endpoint
+comparison answers whether one complete training recipe performed better, whereas an
+inference intervention asks what one trained checkpoint does when a pathway is
+disabled.
+
+The corresponding hypotheses were:
+\begin{description}[leftmargin=2.8em,style=nextline]
+  \item[H1: endpoint benefit.] At the fixed E8 reporting checkpoints, Run A Full is
+  numerically higher than Static E8 in overall Top-1, Top-5, and mean recall, and
+  the direction is not confined to one anticipation horizon.
+  \item[H2: same-checkpoint alpha difference.] On one checkpoint selected without
+  consulting the $\alpha=0$ result, evaluation with $\alpha=1$ is better overall
+  than evaluation with $\alpha=0$ on the same 612 validation annotations.
+  \item[H3: learned dynamic pathway.] During Full training, the route gate and
+  motion--semantic residual exhibit non-constant, finite behaviour rather than
+  remaining at initialization or producing NaN/Inf failures.
+\end{description}
+These are project-level hypotheses, not population-level statistical hypotheses.
+Only seed 7 was run, and no confidence interval or significance test is reported.
+Accordingly, ``improves'' below denotes an observed numerical difference in this
+frozen experiment; it does not denote proven seed-independent superiority.
+The report therefore emphasizes exact denominators, endpoint rules, and paired
+controls rather than attaching inferential language to one run.  This distinction is
+not merely stylistic: with a single initialization, ordinary training variance could
+change the ordering or the size of a small margin.  Releasing hashes and complete
+horizon tables lets a reader verify what happened, while repetition is still needed
+to establish how reliably it happens.
+
+\subsection{Frozen task universe and leakage controls}
+
+All comparisons use the frozen task universe defined in \cref{sec:data}: 2,335
+training annotations, the same 612-annotation validation split, the same 67-class
+mapping, and the same four anticipation horizons.  The take-disjoint split, past-only
+inference contract, masked and censored pseudo-teacher targets, and preflight coverage
+checks were fixed before the endpoint comparison.  The relevant artefact hashes and
+coverage values are preserved in \cref{sec:reproducibility,app:manifest}.  These
+controls make the two reported analyses comparable and prevent direct take or
+timestamp leakage; they do not convert the repeatedly inspected validation split
+into a sequestered test set.
+
+\subsection{Compared systems and training contract}
+
+The primary baseline is the archived Static E8 checkpoint.  Static uses the same
+causal observation universe, DINOv2 revision, X3D-S initialization, pose quality
+contract, and action prototypes as Full.  Its routing is anchored to observed rather
+than predicted motion.  Run A transfers 922 compatible tensors from Static E4 into
+the Full architecture, resets the optimizer state, and trains the future offset,
+hazard, geometric-routing, and motion--semantic pathways jointly for eight Full
+epochs.  Each epoch has 292 optimizer updates and one complete pass through the
+612-annotation validation split.  Both systems use seed 7, BF16, eight annotations
+per GPU, two data-loader workers, AdamW with weight decay $10^{-4}$, and gradient
+clipping at 1.0.
+
+\Cref{tab:system-contract} records differences that matter for interpretation.  The
+Static run uses square-root class-balanced sampling, an X3D learning rate of
+$3\times10^{-5}$, and freezes X3D for its first epoch.  Full uses natural annotation
+sampling, a $3\times10^{-4}$ learning rate for newly introduced parameters,
+$3\times10^{-5}$ for transferred parameters, and $3\times10^{-6}$ for X3D, with no
+X3D freeze.  Full also adds directly supervised future losses.  Therefore, the main
+comparison is a system-level comparison of two frozen recipes.  It must not be
+described as a single-variable proof that the future branch alone caused the entire
+difference.
+
+\begin{table}[htbp]
+\centering
+\caption{Training contract for the primary endpoint systems.  Shared entries are
+listed to make the reproduction boundary explicit; differing entries are potential
+confounders in component-level causal attribution.}
+\label{tab:system-contract}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.25\textwidth}YY@{}}
+\toprule
+Setting & Static endpoint run & Full Run A \\
+\midrule
+Evaluation endpoint & E8 of a 12-epoch run & E8 of an 8-epoch Full run \\
+Initialization & Standard model initialization & 922 tensors transferred from Static E4 \\
+Sampling unit / policy & Annotation / square-root balanced & Annotation / natural \\
+Main learning rate & $3\times10^{-4}$ & $3\times10^{-4}$ for new dynamic parameters \\
+Transferred-parameter LR & Not applicable & $3\times10^{-5}$ \\
+X3D learning rate & $3\times10^{-5}$ & $3\times10^{-6}$ \\
+X3D freeze & First epoch & None \\
+Future branch / trajectory / hazard weights & Not present & $0.10/0.20/0.10$ \\
+Trajectory calibration & Not applicable & scale 0.06026466475265795, Smooth-L1 $\beta=0.05$ \\
+Precision, batch, workers, seed & BF16, 8, 2, 7 & BF16, 8, 2, 7 \\
+DINOv2 revision & \multicolumn{2}{c}{\texttt{7764ea0f912e53c92e82eb78a2a1631e92725fc8}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Metrics and fixed endpoint rule}
+
+Top-1 is the proportion of horizon predictions whose highest-scoring class is the
+target.  Top-5 counts the target as correct when it appears among the five highest
+scores.  Mean recall (MR) first computes recall per class and then averages classes,
+making it less dominated by frequent actions.  Higher is better for all three.  A
+uniform 67-class predictor has expected Top-1 of approximately 1.49\% and Top-5 of
+7.46\%; these chance values are context, not experimental baselines.  Overall scores
+pool the four horizon predictions under the frozen evaluator, while horizon-resolved
+scores expose lead-time heterogeneity.
+
+The primary comparison uses E8 for both systems because E8 was the fixed reporting
+endpoint.  It is not a post-hoc best-checkpoint comparison.  Loss is retained as an
+optimization diagnostic, but Static and Full optimize different composite
+objectives.  Their scalar losses are consequently not placed in an ordered ``better
+than'' comparison, even though both values are recorded for provenance.
+
+\subsection{Same-checkpoint alpha audit}
+
+The alpha audit was specified as a separate analysis after Run A completed.  Run A
+checkpoints were ranked using only their normal $\alpha=1$ validation result: Top-1
+was primary, with Top-5, MR, and loss as tie-breakers.  This rule selected A E1; E1
+and E8 tied on overall Top-1, while E1 had the stronger tie-break metrics.  The exact
+E1 checkpoint was then evaluated twice on the same 612 validation annotations.
+$\alpha=1$ retained both learned geometric routing and the motion--semantic residual,
+whereas $\alpha=0$ disabled both dynamic terms.  No weights, data order, or
+checkpoint changed between the two evaluations.
+
+This design controls checkpoint identity and samples, but its scope remains narrow.
+It is an inference-time intervention, not a separately trained, compute-matched
+no-dynamic-pathway architecture.  Moreover, selection and reporting both use the
+validation split.  The audit can report aggregate classification-score differences
+for this checkpoint; it cannot estimate a multi-seed effect or attribute the
+change separately to the geometric gate and semantic residual because alpha controls
+both.
+
+% =============================================================================
+\clearpage
+\section{Results}
+\label{sec:results}
+
+\noindent\textbf{Primary finding.} At the fixed E8 reporting endpoint, Full A is
+higher than Static E8 in overall Top-1, Top-5, and MR, and in all twelve
+horizon--metric cells.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/main_results.pdf}
+  \caption{Overall Static E8 versus Full A E8 validation performance and the
+  Full-minus-Static difference at every horizon.  The right panel shows that all
+  twelve horizon--metric cells are positive, while also preserving the unequal
+  magnitude of the changes.}
+  \label{fig:main-results}
+\end{figure}
+
+\subsection{Primary fixed-endpoint comparison}
+
+\Cref{tab:main-results} gives the principal result.  At E8, Static reaches 8.6193\%
+Top-1, 29.1667\% Top-5, and 9.2386\% MR.  Run A Full reaches 10.2533\%, 30.8415\%,
+and 10.3125\%.  The observed differences are therefore $+1.6340\pp$ Top-1,
+$+1.6748\pp$ Top-5, and $+1.0738\pp$ MR.  All three directions support H1 at the
+fixed endpoint.  Relative to Static, the Top-1 change is about 19\% of the Static
+score, but the percentage-point difference is the more transparent quantity and is
+used throughout the report.
+
+\begin{table}[htbp]
+\centering
+\caption{Primary frozen validation endpoint comparison on 612 annotations.  Values
+are percentages and higher is better.  This is a system-level, one-seed comparison.}
+\label{tab:main-results}
+\begin{tabular}{lrrr}
+\toprule
+System & Top-1 & Top-5 & MR \\
+\midrule
+Static E8 & 8.6193 & 29.1667 & 9.2386 \\
+Full A E8 & \textbf{10.2533} & \textbf{30.8415} & \textbf{10.3125} \\
+\midrule
+Full $-$ Static & $+1.6340$ & $+1.6748$ & $+1.0738$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The complete horizon table in \cref{tab:horizon-results} is stronger descriptive
+evidence than the overall average alone.  Full is numerically higher in all twelve
+horizon--metric cells: three metrics at each of 0.5, 1, 2, and 4 seconds.  At 0.5 s,
+the changes are $+2.6144\pp$ Top-1, $+0.9804\pp$ Top-5, and $+2.2833\pp$ MR.  At
+1 s they are $+1.1438$, $+1.3072$, and $+0.1718\pp$.  At 2 s they are $+0.9804$,
+$+2.2876$, and $+0.0692\pp$.  At 4 s they are $+1.7974$, $+2.1242$, and
+$+1.7711\pp$.  Thus the directional improvement is broad, while its magnitude is
+not uniform: the 1- and 2-second MR margins are especially small.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact horizon-resolved endpoint metrics and Full-minus-Static differences,
+in percentage points.  Every displayed difference is positive.}
+\label{tab:horizon-results}
+\small
+\setlength{\tabcolsep}{9pt}
+\begin{tabular}{llrrr}
+\toprule
+Horizon & System & Top-1 & Top-5 & MR \\
+\midrule
+\multirow{3}{*}{0.5 s} & Static E8 & 8.1699 & 29.5752 & 8.6750 \\
+ & Full A E8 & 10.7843 & 30.5556 & 10.9584 \\
+ & Difference & $+2.6144$ & $+0.9804$ & $+2.2833$ \\
+\midrule
+\multirow{3}{*}{1.0 s} & Static E8 & 9.8039 & 30.0654 & 10.7137 \\
+ & Full A E8 & 10.9477 & 31.3726 & 10.8855 \\
+ & Difference & $+1.1438$ & $+1.3072$ & $+0.1718$ \\
+\midrule
+\multirow{3}{*}{2.0 s} & Static E8 & 8.8235 & 28.4314 & 9.8082 \\
+ & Full A E8 & 9.8039 & 30.7190 & 9.8774 \\
+ & Difference & $+0.9804$ & $+2.2876$ & $+0.0692$ \\
+\midrule
+\multirow{3}{*}{4.0 s} & Static E8 & 7.6797 & 28.5948 & 7.7577 \\
+ & Full A E8 & 9.4771 & 30.7190 & 9.5287 \\
+ & Difference & $+1.7974$ & $+2.1242$ & $+1.7711$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The composite validation losses were 7.5106 for Static E8 and 6.7912 for Full A E8.
+These numbers are not treated as a $-0.7194$ improvement because the objectives have
+different terms and weights.  Within Run A, however, loss remains meaningful as a
+diagnostic of its own trajectory.
+
+\subsection{Same-checkpoint dynamic-pathway audit}
+
+\Cref{tab:alpha-results} reports the separate alpha audit on Full A E1.  With the
+dynamic pathway enabled, the checkpoint obtains 10.2533\% Top-1, 31.6585\% Top-5,
+10.5512\% MR, and loss 6.7371.  With the dynamic pathway disabled, it obtains 9.9265\%,
+31.0458\%, 10.1099\%, and loss 6.7457.  The aggregate changes are therefore
+$+0.3268\pp$ Top-1, $+0.6127\pp$ Top-5, $+0.4414\pp$ MR, and $-0.0086$ loss.
+This supports H2 for this checkpoint.
+
+The horizon detail prevents an over-strong interpretation.  At 2 s, alpha adds
+$1.4706\pp$ Top-1, $0.6536\pp$ Top-5, and $1.7567\pp$ MR; at 4 s all three
+changes are also positive.  At 0.5 s, Top-5 increases but Top-1 and MR are slightly
+lower.  At 1 s, all three differences are slightly negative.  The overall benefit is
+therefore driven mainly by the 2-second result, supported by smaller 4-second and
+metric-dependent 0.5-second effects.  It is not accurate to describe the dynamic
+pathway as uniformly beneficial at every horizon.
+
+\begin{table}[htbp]
+\centering
+\caption{Paired inference audit on the identical A E1 checkpoint and validation
+samples.  Metric differences are $\alpha=1$ minus $\alpha=0$ in percentage points.}
+\label{tab:alpha-results}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Scope & Setting & Loss & Top-1 & Top-5 & MR \\
+\midrule
+\multirow{3}{*}{Overall}
+ & $\alpha=1$ & 6.7371 & 10.2533 & 31.6585 & 10.5512 \\
+ & $\alpha=0$ & 6.7457 & 9.9265 & 31.0458 & 10.1099 \\
+ & Difference & $-0.0086$ & $+0.3268$ & $+0.6127$ & $+0.4414$ \\
+\midrule
+0.5 s & Difference & -- & $-0.1634$ & $+0.9804$ & $-0.0445$ \\
+1.0 s & Difference & -- & $-0.3268$ & $-0.1634$ & $-0.1979$ \\
+2.0 s & Difference & -- & $+1.4706$ & $+0.6536$ & $+1.7567$ \\
+4.0 s & Difference & -- & $+0.3268$ & $+0.9804$ & $+0.2511$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/alpha_audit.pdf}
+  \caption{A E1 same-checkpoint audit, shown as $\alpha=1$ minus $\alpha=0$.
+  Aggregate changes are positive, but the horizon pattern is heterogeneous and the
+  largest positive difference occurs at 2 seconds.}
+  \label{fig:alpha-audit}
+\end{figure}
+
+\subsection{Training dynamics}
+
+Run A remained numerically stable through E8: the logs contain no current-run NaN,
+Inf, out-of-memory, or worker-failure event.  Training Top-1 rises from 20.9422\% at
+E1 to 29.3255\% at E8.  Validation Top-1, in contrast, starts at 10.2533\%, falls as
+low as 8.4559\% at E3, and returns to 10.2533\% at E8.  The E8 train--validation
+gap is therefore approximately 19.07 percentage points.  The trajectory shows that
+the optimizer continues fitting the training set after validation accuracy has
+largely plateaued.  This is a warning of generalization pressure, not proof of
+classical overfitting from one run, because training and validation observations also
+differ in augmentation and sampling context.
+
+The dynamic diagnostics move substantially.  The epoch-end validation mean route
+gate decreases from 0.03516 at E1 to 0.01282 at E8, while the mean norm of the gated
+semantic effect increases from 0.1647 to 1.4028.  The pathway is thus not dormant:
+the geometry route becomes more selective while the learned semantic residual grows.
+These statistics satisfy H3 at the level of finite, non-constant behaviour.  They do
+not establish that a larger residual is inherently better or that either diagnostic
+alone causes the classification gain.
+
+\begin{table}[htbp]
+\centering
+\caption{Run A epoch-end dynamics recovered from the frozen training log.  Gate and
+effect values are validation means; classification values are percentages.}
+\label{tab:training-dynamics}
+\small
+\begin{tabular}{rrrrr}
+\toprule
+Full epoch & Train Top-1 & Val Top-1 & Route gate & Semantic effect norm \\
+\midrule
+1 & 20.9422 & 10.2533 & 0.035156 & 0.164668 \\
+2 & 23.8972 & 10.2533 & 0.025146 & 0.368632 \\
+3 & 25.2463 & 8.4559 & 0.018311 & 0.259399 \\
+4 & 26.1670 & 9.9673 & 0.015869 & 0.498886 \\
+5 & 26.9914 & 10.0082 & 0.013611 & 0.773609 \\
+6 & 28.2013 & 9.8448 & 0.013263 & 1.182884 \\
+7 & 28.9507 & 9.8856 & 0.012850 & 1.360678 \\
+8 & 29.3255 & 10.2533 & 0.012824 & 1.402760 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/training_dynamics.pdf}
+  \caption{Run A dynamics.  Training accuracy continues to rise while validation
+  accuracy remains near a plateau.  Simultaneously, the mean route gate becomes more
+  selective and the gated semantic effect grows from its near-zero start.}
+  \label{fig:training-dynamics}
+\end{figure}
+
+% =============================================================================
+\section{Critical Analysis and Discussion}
+\label{sec:discussion}
+
+\subsection{Answer to the research question}
+
+The available evidence gives a qualified positive answer.  Under the frozen
+single-seed validation protocol, the Full A system that learns future whole-body
+offsets and transition hazards and consumes them through conservative visual and
+semantic routes is stronger at E8 than the archived Static E8 system.  The evidence
+is not limited to one aggregate: all twelve horizon--metric cells move in the same
+direction.  On the separately selected Full A E1 checkpoint, disabling the dynamic pathway while
+holding weights and data fixed reduces all three overall metrics.  Training logs also
+show that the dynamic statistics depart from initialization without instability.
+Together, these observations support the classification utility of the integrated
+Full A recipe and its joint alpha-controlled terms; they do not validate forecast
+correctness or isolate a component effect.
+
+The conclusion should not be enlarged beyond that statement.  The experiment does
+not prove that motion forecasting is universally superior to static routing, that
+every class benefits, or that the geometric route alone is responsible.  It also
+does not establish official Ego-Exo4D benchmark performance.  The measured endpoint
+is on a custom 67-class validation subset, and the maximum defensible claim is about
+this controlled project setting.
+
+\subsection{Magnitude and practical meaning}
+
+The overall gain is meaningful relative to the Static score but modest in absolute
+terms.  Full A E8 improves Top-1 by 1.6340 percentage points, yet its absolute Top-1
+remains 10.2533\%.  Top-5 reaches 30.8415\%, meaning the target appears in the five
+highest scores for fewer than one third of predictions.  The system is clearly above
+uniform chance, but it is not ready for a safety-critical or autonomous deployment.
+The most appropriate interpretation is that the integrated Full A recipe is
+numerically stronger than Static E8 in this difficult setting; it does not solve the task.
+
+Mean recall is especially important because the label distribution is imbalanced.
+Its $+1.0738\pp$ overall change indicates that the result is not explained solely by
+more correct predictions on frequent actions.  However, the tiny MR margins at 1 s
+and 2 s show that the class-balanced advantage is uneven.  A future class-level
+confusion analysis should identify whether rare actions with similar hand paths still
+collapse to common verbs, and whether the larger 0.5- and 4-second MR gains arise from
+particular action families.
+
+\subsection{Sensitivity to Static maturity}
+
+A non-primary sensitivity comparison uses the later Static E12 checkpoint rather
+than the fixed Static E8 reporting endpoint.  Against Static E12, Full A E8 is
+$-0.1634\pp$ in overall Top-1, $+1.8791\pp$ in Top-5, and $-0.4873\pp$ in MR.
+Full therefore does not dominate a more mature Static checkpoint on every aggregate
+metric.  This comparison was not the fixed primary endpoint: Static E12 received four
+additional Static epochs and is not training-age matched to Full A E8.  It neither
+replaces nor reverses the designated primary Static E8 comparison, but it prevents a
+universal claim that Full is superior to Static at every training maturity and
+identifies initialization and baseline maturity as an important sensitivity.
+
+\subsection{Interpreting horizon behaviour}
+
+The endpoint pattern does not follow a simple ``shorter is easier'' rule.  Full's
+largest Top-1 and MR improvements occur at 0.5 s, where the body is close to the
+interaction and predicted routing can exploit localized visual evidence.  The
+4-second improvements are also substantial, consistent with a structured body prior
+helping when direct appearance cues are temporally remote.  At 1 and 2 seconds,
+Top-1 and Top-5 improve but MR changes little.  One plausible explanation is that the
+model improves ranking for frequent or visually distinctive classes without broadly
+raising per-class recall.  This explanation is a hypothesis; the aggregate tables do
+not provide class-level proof.
+
+The alpha audit has a different horizon signature.  Its strongest effect is at 2 s,
+while 1 s is slightly worse with alpha enabled.  This difference is not a
+contradiction because the two analyses answer different questions and use different
+checkpoints.  The endpoint table compares two training systems at E8; the alpha audit
+perturbs A E1.  Their horizon patterns should not be merged into one claim that the
+dynamic pathway explains every endpoint difference.  Instead, the endpoint result
+shows a broad system advantage and the audit reports a narrower same-checkpoint
+alpha contrast.
+
+\subsection{What the learned gates do and do not show}
+
+The final design deliberately starts conservatively.  Transferred Static features
+remain usable while the dynamic pathway is initially weak.  During training, the mean
+route gate becomes smaller rather than larger, but the semantic-effect norm grows.
+This combination suggests specialization: the geometric path is admitted selectively
+while the semantic pathway learns a stronger residual when activated.  It also
+explains why gate magnitude alone is not a measure of usefulness.  A small scalar can
+still route high-value evidence, and the relevant test is the paired alpha result.
+
+Nevertheless, alpha simultaneously controls the geometry route and motion--semantic
+residual.  The audit cannot say which one matters more or whether their interaction
+is necessary.  Disabling a pathway only at evaluation can additionally create a
+distribution shift because the remaining network was optimized with alpha enabled.
+A stronger component attribution would retrain parameter- and compute-matched
+variants with only geometric routing, only semantic residual, and neither, each over
+multiple seeds.  That experiment was outside the available schedule and is listed as
+future work rather than implied by the current data.
+
+\subsection{Optimization and generalization}
+
+Run A's training Top-1 rises by more than eight percentage points from E1 to E8 while
+validation Top-1 ends exactly where it began.  E1 also wins the ranking specified
+before consulting the $\alpha=0$ result because its Top-5 and MR are stronger
+tie-breakers than E8.  This
+is evidence of a validation plateau and a widening train--validation gap.  The fixed
+E8 endpoint remains appropriate for the main comparison because it was the fixed
+reporting endpoint, but it should not be described as the best Run A checkpoint.
+
+The pattern motivates early stopping or stronger regularization in future work, but
+those adjustments cannot be evaluated retrospectively on the same validation set
+without increasing selection bias.  A more rigorous follow-up would define an inner
+development split for stopping and retain a sequestered test set for one final
+evaluation.  Multi-seed repetition would then distinguish a stable plateau from
+ordinary stochastic variation.
+
+\subsection{Threats to validity and limitations}
+
+The first limitation is replication.  One seed provides no empirical distribution,
+confidence interval, or significance test.  The 612 annotations are repeatedly
+evaluated during training and used again for checkpoint selection and reporting.
+They are take-disjoint from training, which prevents direct take leakage, but they
+are a development validation set rather than an untouched test set.  The alpha
+selection rule avoids looking at alpha=0, yet selecting E1 on alpha=1 validation and
+reporting the same split remains optimistic relative to external generalization.
+
+Second, Static versus Full is not a controlled architecture ablation.  It changes the
+model, auxiliary objectives, training initialization, class-sampling policy, X3D
+learning rate, and X3D freeze schedule.  Its 12-of-12 directional result supports the
+integrated Full recipe, not a causal decomposition.  Different composite objectives
+also make their scalar losses incomparable.  Any wording that assigns the full gain
+to the trajectory loss, hazard loss, router, or semantic residual alone would exceed
+the evidence.  The total stage histories are also not compute-matched: Run A begins
+from Static E4 and then completes eight Full epochs, whereas Static E8 contains eight
+Static epochs.  The endpoint table is therefore a frozen system comparison at the
+fixed reporting checkpoints, not evidence that the gain is independent of the
+additional Full-stage optimisation budget.
+
+Third, future pose is pseudo-labelled by RTMW rather than manually annotated ground
+truth.  Exact-frame coverage and identity anchoring reduce missing data and obvious
+track switches, while confidence and geometry masks prevent many unreliable joints
+from contributing.  They cannot remove systematic estimator bias under occlusion,
+unusual viewpoints, or fine hand--object contact.  The current report measures
+teacher availability, not its pixel-level error.  Importantly, future pose is
+training-only; any teacher error affects learned supervision rather than leaking
+future information into inference.
+
+Fourth, the experiment uses a custom frozen subset of Ego-Exo4D rather than an
+official leaderboard protocol.  It has 67 classes and a project-specific grouping of
+four horizons.  Results should not be labelled state of the art or compared directly
+with studies using different actions, splits, inputs, or evaluation units.  The
+backbones are also reused research components: DINOv2, X3D-S, RTMW, and the sentence
+encoder are not claimed as novel contributions.
+
+Finally, the quantitative evidence does not demonstrate that predicted paths
+spatially overlap the true manipulated object.  There is no human-labelled object
+box or contact-point evaluation in the final run.  Improved action metrics and the
+alpha audit are consistent with classification utility for the integrated pathway,
+but ``the model finds the true
+object'' would require a separate grounding benchmark.  Similarly, robustness to
+camera motion, missing pose, domain shift, and adversarial occlusion was not measured.
+
+\subsection{Most informative next experiments}
+
+The priority is not a larger architecture.  The smallest study that would strengthen
+the paper is a three- or five-seed reproduction of Static and Full under one matched
+sampling, optimizer, X3D, and loss contract, evaluated once on a sequestered test
+split.  A second study should train alpha-equivalent component variants rather than
+only disabling them at inference.  A third should stratify results by class frequency,
+horizon, pose coverage, and action family and manually inspect a small, pre-specified
+set of route visualizations.  These experiments would address statistical stability,
+causal attribution, and interpretability without adding another module.
+
+% =============================================================================
+\section{Reproducibility, Project Workflow, and Integrity}
+\label{sec:integrity}
+
+\subsection{Immutable evidence record}
+\label{sec:reproducibility}
+
+Reported numbers were recovered from frozen JSONL logs, evaluation outputs,
+configurations, and checkpoint files rather than copied from screenshots or memory.
+\Cref{tab:artefacts} lists the core digests.  The Static E8 and Full A E8 hashes bind
+the main table to exact weights; the A E1 hash binds both alpha evaluations to one
+checkpoint.  The Run A configuration and future-interval plan bind the optimizer,
+data, and pseudo-teacher contracts.  Long server paths are operational details and
+are kept in the artifact manifest rather than treated as identifiers.
+
+The maintained implementation, tests, experiment utilities, report source, and oral
+presentation source are available in the project repository at
+\url{https://github.com/wnqcrwh/skeleton-future-anticipation}.  Large licensed videos,
+derived pose artefacts, checkpoints, run logs, and credentials are intentionally
+excluded.  Consequently, repository access provides the executable source and frozen
+protocol definitions, while reproduction still requires authorised access to the
+underlying Ego-Exo4D data and the immutable artefacts identified below.
+
+\begin{table}[htbp]
+\centering
+\caption{Immutable artefacts supporting the reported evidence.}
+\label{tab:artefacts}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.26\textwidth}Y@{}}
+\toprule
+Artefact & SHA-256 \\
+\midrule
+Static E8 checkpoint & \texttt{\seqsplit{61ee6156830f08c856bd31f0925407ae994bab392b771bee9f043c6590155e21}} \\
+Full A E8 checkpoint & \texttt{\seqsplit{219cebbb87c0fbd8790aded33c3d3cada0d1186c82c4e75b01025fbde0584f08}} \\
+A E1 alpha-audit checkpoint & \texttt{\seqsplit{9511c54ae61487661c115f5e6e3f32c6fd5d4211b1bb9bc8b69a27670482fb0b}} \\
+Run A configuration & \texttt{\seqsplit{d0b5c3f09bb80080a7da3d0f3cea90a3fd1bda9f0ae54bf17ee831228288c438}} \\
+$\alpha=1$ evaluation log & \texttt{\seqsplit{d3ed5575e3cee150ed03c838f10160dfe8260b9aa58d8ba1ecf1135eb3071998}} \\
+$\alpha=0$ evaluation log & \texttt{\seqsplit{74aabeef3e4fbbc89952ac3b1d031e723930888cf3149dc8e2cd66e5bd0214a2}} \\
+Future-interval plan & \texttt{\seqsplit{0fdeafdceb0284b09fe6dd8ce4f2346e70d6de15d26133512e8ecbbef28e916c}} \\
+Label mapping & \texttt{\seqsplit{06aea04fbf000f98c7eee2a41f19264367262f7d7d083c6b77c77e42f6799e77}} \\
+Action prototypes & \texttt{\seqsplit{f06d026333061c884cfd552bbf706c738237b6ba17ed396ef2807111ca5bd4f4}} \\
+X3D-S initialization & \texttt{\seqsplit{26b95f1605d49650b54049db40ba3a56e023b86b58c3b3e0e10e0992a9c8682f}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The final source archive should include the repository HEAD, the tracked source diff,
+environment export, launch command, configuration, log, evaluation outputs,
+checkpoints, and a machine-generated checksum file.  A commit identifier alone is
+insufficient if the experiment used uncommitted tracked changes.  The report should
+therefore not claim bit-for-bit reproducibility from a clean Git tag unless the
+corresponding patch is also archived.  The configuration pins DINOv2 to revision
+\texttt{7764ea0f912e53c92e82eb78a2a1631e92725fc8}, records the X3D digest, and records
+the sentence-transformer prototype revision in its metadata.
+
+\subsection{Reproduction and verification procedure}
+
+A reproduction should proceed in fail-closed order.  First, verify all file hashes,
+the 67-class mapping, prototype metadata, required horizons, and zero take overlap.
+Second, verify the observation-pose and future-teacher sidecars, exact-frame coverage,
+identity anchoring, and calibrated trajectory scale 0.06026466475265795.  Third,
+instantiate the requested variant and inspect optimizer groups so that new dynamic,
+transferred, and X3D parameters receive their recorded learning rates.  Fourth, run a
+small gradient-contract smoke test to confirm that future offset and hazard heads
+receive their direct losses while action classification does not rewrite them through
+an unintended shortcut.  Only then should full training begin.
+
+Evaluation must load one named checkpoint, enumerate exactly 612 validation
+annotations, and emit overall and per-horizon Top-1, Top-5, and MR.  The main result
+requires the two E8 checkpoint hashes in \cref{tab:artefacts}.  The alpha audit must
+load the A E1 hash twice and change only the evaluation coefficient.  A script should
+then regenerate \cref{fig:main-results,fig:alpha-audit,fig:training-dynamics} from the
+frozen values and assert equality with the LaTeX tables before compilation.  The
+compiled PDF should be visually inspected for clipped tables, incorrect signs, and
+unresolved draft notes.
+
+\subsection{Draft, oral, and final-submission workflow}
+
+This document is the detailed pre-oral draft.  The final report must be produced
+after the oral presentation and must incorporate supervisor comments rather than
+silently replacing the reviewed version.  \Cref{tab:workflow} defines a minimal audit
+trail.  A comment-response log should record each substantive comment, the action
+taken, and the affected section.  New numerical results may be added only if their
+run is complete, frozen, and audited under the same evidence rules.  In particular,
+an unfinished B trajectory must not become a final claim merely because a later
+checkpoint exists at editing time.
+
+\begin{table}[htbp]
+\centering
+\caption{Report and integrity workflow.  Status must be updated from evidence rather
+than predicted before final submission.}
+\label{tab:workflow}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.18\textwidth}p{0.18\textwidth}YY@{}}
+\toprule
+Stage & Owner & Required evidence & Current status \\
+\midrule
+Pre-oral draft & Li Shiyi & Compiled PDF, source, word count, frozen result manifest & Completed; ready for supervisor review \\
+Supervisor review & Supervisors & Consolidated written comments & Pending \\
+Oral presentation & Li Shiyi & Final deck and record of questions/feedback & Pending \\
+Revision & Li Shiyi & Comment-response log and revised source/PDF & Pending \\
+Originality check & Li Shiyi & Moodle Turnitin report with measured similarity below 15\% & Pending \\
+Final submission & Li Shiyi & Final report, Turnitin output, individual contribution declaration, source archive & Pending \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The complete report is limited to 20,000 words.  The declared count should be
+measured from the final compiled source under the programme's counting convention,
+not estimated from this draft.  Results tables, captions, appendices, and references
+should be handled consistently with that convention.
+
+\subsection{Use of generative artificial intelligence}
+\label{sec:ai-disclosure}
+
+Generative-AI tools, including OpenAI ChatGPT and Codex, were used during planning,
+argument development, software work, experiment monitoring, and report writing.
+\Cref{tab:ai-use} states where and how they were used.  During planning, the tools
+helped decompose tasks, propose validation checklists, and structure experiment
+monitoring.  During argument development, they challenged claim scope, proposed
+alternative explanations, and identified missing controls.  During software work,
+they assisted with code review, debugging suggestions, test cases, and candidate
+patches.  During writing, they proposed outlines and language revisions and checked
+consistency among terminology, tables, and frozen artifacts.
+
+\begin{table}[htbp]
+\centering
+\caption{Declared use of generative AI and corresponding human controls.}
+\label{tab:ai-use}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.22\textwidth}YY@{}}
+\toprule
+Stage & AI assistance & Author verification and responsibility \\
+\midrule
+Planning & Task decomposition, test plans, monitoring checklists & The author chose the design and authorized each experiment \\
+Argument development & Counter-arguments, limitation checks, claim-boundary review & Claims were checked against code, literature, logs, and available controls \\
+Software and monitoring & Review suggestions, candidate patches, tests, log parsing & Accepted code was inspected and tested; process and artifact identity were checked \\
+Report writing & Outline, wording, consistency, and table checks & The author edited and approved the final prose, numbers, and citations \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+AI output was not treated as experimental evidence.  Numerical results were copied
+from frozen machine-generated logs and checkpoints and independently checked by the
+author.  Citation metadata and technical claims were checked against the original
+publications.  Generated text and code remain subject to author review, and Li Shiyi
+accepts responsibility for every submitted statement, implementation decision, and
+result.  Exact model-version identifiers were not recorded consistently during the
+project, so this report discloses the tools at product level and does not infer or
+invent version information.  No claim about confidential-data handling is included
+without verification.
+
+\subsection{Originality and Turnitin}
+
+The final report and its Moodle Turnitin report must be submitted together, with the
+required similarity index below 15\%.  That threshold is a measured submission
+condition, not a score that can be promised in advance.  The pre-oral draft should be
+checked early enough to resolve accidentally copied phrasing, missing quotation
+marks, or incomplete citation, and the final post-oral version must be checked again
+after revisions.  Correct practice is to write from project evidence, quote sparingly,
+cite sources, and interpret each matched passage in context.  Mechanical paraphrasing
+or exclusion of legitimate references to manipulate a detector score is not an
+acceptable integrity strategy.  The actual similarity value should be inserted only
+after the institutional workflow has run.
+
+\subsection{Solo contribution}
+
+This is an individual project.  The sole student completed 100\% of the listed
+student work; supervisor guidance is acknowledged separately and is not counted as
+student labour.  The contribution record follows the same individual-project format
+used in the interim report; no additional signature column is added here.
+
+\begin{table}[htbp]
+\centering
+\caption{Division of labour for the solo project.}
+\label{tab:contribution}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.16\textwidth}p{0.16\textwidth}Y C{0.10\textwidth}@{}}
+\toprule
+Student & Student ID & Contributions & Share \\
+\midrule
+Li Shiyi & 3035844405 & Problem formulation; literature review; data and
+provenance pipeline; model and loss design; implementation; experiment design and
+execution; evaluation; critical analysis; visualization; report revision; oral
+presentation. & 100\% \\
+\bottomrule
+\end{tabularx}
+\end{table}

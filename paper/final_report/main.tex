@@ -1,0 +1,187 @@
+\documentclass[11pt,a4paper]{article}
+
+% ARIN7600 Final Report -- pre-oral draft
+\usepackage[a4paper,left=32mm,right=32mm,top=25mm,bottom=25mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\IfFileExists{newtxtext.sty}{\usepackage{newtxtext,newtxmath}}{\usepackage{lmodern}}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{pdflscape}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+\usepackage{url}
+\usepackage{seqsplit}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{accent}{HTML}{275D8C}
+\definecolor{lightaccent}{HTML}{EAF1F7}
+\definecolor{draftgrey}{HTML}{F2F2F2}
+\setstretch{1.15}
+\setlength{\parindent}{1.5em}
+\setlength{\parskip}{0.25em}
+\captionsetup{font=small,labelfont=bf}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Skeleton Future Anticipation: Whole-Body Forecast-Guided Visual Routing for Multi-Horizon Action Anticipation},
+  pdfauthor={Li Shiyi},
+  pdfsubject={ARIN7600 Artificial Intelligence Project -- Final Report Draft}
+}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.7em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\itshape}{\thesubsubsection}{0.7em}{}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcommand{\SFA}{\textsc{SFA}}
+\newcommand{\pp}{\,pp}
+
+% Draft notes remain available in source but are suppressed in the submitted draft.
+\newif\ifdraftnotes
+\draftnotesfalse
+\newcommand{\draftnote}[1]{%
+  \ifdraftnotes
+  \begin{center}
+  \fcolorbox{accent}{draftgrey}{\parbox{0.92\linewidth}{\small\textbf{Draft note.} #1}}
+  \end{center}
+  \fi
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small ARIN7600 Final Report Draft}
+\fancyhead[R]{\small Li Shiyi}
+\fancyfoot[C]{\thepage}
+\setlength{\headheight}{14pt}
+
+\begin{document}
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+\thispagestyle{empty}
+\centering
+\vspace*{1.8cm}
+{\Large The University of Hong Kong\par}
+\vspace{0.4cm}
+{\large ARIN7600 Artificial Intelligence Project\par}
+\vspace{2.2cm}
+{\LARGE\bfseries Skeleton Future Anticipation:\par}
+\vspace{0.35cm}
+{\LARGE\bfseries Whole-Body Forecast-Guided Visual Routing\par}
+\vspace{0.35cm}
+{\LARGE\bfseries for Multi-Horizon Action Anticipation\par}
+\vspace{1.1cm}
+{\large Final Report -- Draft for Oral Presentation\par}
+\vfill
+\begin{tabular}{rl}
+Student: & Li Shiyi \\
+Student ID: & 3035844405 \\
+Supervisors: & Prof. Jun Liu and Dr. Yi Tang \\
+Submission stage: & Pre-oral draft \\
+Date: & December 2026 \\
+Declared word count: & 15,651 words (TeXCount total, excluding bibliography) \\
+\end{tabular}
+\vfill
+{\small This draft is prepared for supervisor review before the oral presentation.\\
+The finalized report will incorporate approved minor revisions after the presentation.\par}
+\end{titlepage}
+\hypersetup{pageanchor=true}
+
+\pagenumbering{roman}
+
+\section*{Report Status and Author Declaration}
+\addcontentsline{toc}{section}{Report Status and Author Declaration}
+This document is the pre-oral draft of the ARIN7600 final report. It reports only
+results recovered from frozen logs, configurations, evaluation artefacts, and
+checkpoint hashes. The primary quantitative claim compares the archived Static E8
+baseline with Full A E8 on the same frozen validation split. Full A was initialised
+from Static E4 and then received eight Full-training epochs, so this is a frozen
+system comparison rather than an equal-budget component ablation. A separate
+inference audit uses the fixed Full A E1 checkpoint and changes only the evaluation
+routing coefficient, which jointly scales forecast-guided geometry and the semantic residual.
+These two analyses are kept distinct throughout the report.
+
+I declare that I am the sole student contributor to this project and accept
+responsibility for the technical decisions, experiments, interpretation, citations,
+and final wording. Assistance from generative AI tools is disclosed in
+\cref{sec:ai-disclosure}; every submitted quantitative and bibliographic claim is
+subject to human verification.
+
+\begin{abstract}
+Future action anticipation must infer an upcoming interaction from observations that
+end before the action begins. This project develops Skeleton Future Anticipation
+(\SFA), a strictly past-only multimodal system that predicts future whole-body motion from past
+exocentric RGB and 2D pose, then uses the prediction to route visual evidence towards
+plausible interaction regions. The final design combines multi-scale skeleton
+encoding, horizon-conditioned future offset and transition-hazard supervision,
+frozen DINOv2 scene tokens, shared X3D route encoders, and a conservative
+motion--semantic residual. Evaluation uses a frozen 67-class Ego-Exo4D subset with
+2,335 training and 612 validation annotations, four anticipation horizons, and
+take-disjoint splits. At the fixed reporting checkpoints, Full A E8 improves over
+the archived Static E8 baseline by 1.6340 percentage points in Top-1, 1.6748 points in Top-5, and 1.0738
+points in mean recall, and is numerically higher in all twelve horizon--metric cells.
+A same-checkpoint Full A E1 audit additionally finds positive aggregate score
+differences when the learned dynamic pathway is enabled. These results place the
+forecast-supervised pathway within the stronger Full A recipe and record a positive
+aggregate score contrast for its joint alpha-controlled terms in this
+controlled project setting; it does not independently validate forecast accuracy or
+route localisation. The study is limited to one random seed, a custom subset, and a
+repeatedly inspected validation split; it therefore does not claim population-level
+or benchmark-wide superiority.
+\end{abstract}
+
+\section*{Acknowledgements}
+\addcontentsline{toc}{section}{Acknowledgements}
+I thank Prof. Jun Liu and Dr. Yi Tang for their supervision and feedback throughout
+the project. I also acknowledge the authors and maintainers of Ego-Exo4D and the
+open research models and software used in this work.
+
+\section*{Abbreviations}
+\addcontentsline{toc}{section}{Abbreviations}
+\begin{tabularx}{\textwidth}{@{}p{0.18\textwidth}Y@{}}
+\textbf{SFA} & Skeleton Future Anticipation \\
+\textbf{MR} & Mean recall across action classes \\
+\textbf{RTMW} & Real-Time Multi-person Whole-body pose estimator \\
+\textbf{RGB} & Red, green, and blue image channels \\
+\textbf{BF16} & Brain floating-point 16-bit precision \\
+\textbf{SHA-256} & Secure Hash Algorithm 256-bit digest \\
+\end{tabularx}
+
+\tableofcontents
+\clearpage
+\listoffigures
+\listoftables
+\clearpage
+
+\pagenumbering{arabic}
+
+\input{sections/01_introduction}
+\input{drafts/related_evolution}
+\input{drafts/data_method}
+\input{drafts/experiments_results_discussion}
+\clearpage
+\input{sections/05_conclusion}
+
+\clearpage
+\appendix
+\input{sections/appendices}
+
+\clearpage
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\end{document}

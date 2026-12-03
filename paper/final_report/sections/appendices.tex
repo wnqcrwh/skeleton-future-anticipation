@@ -1,0 +1,215 @@
+\section{Exact Quantitative Results}
+\label{app:exact-results}
+
+This appendix preserves the values used to construct the figures and rounded tables
+in the main report. Percentages are reported in percentage points rather than
+fractions. The endpoint table and alpha audit answer different questions and use
+different Full checkpoints; they must not be combined as though they describe one
+evaluation run.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact horizon-resolved endpoint values for Static E8 and Full A E8. Higher
+is better for Top-1, Top-5, and mean recall (MR).}
+\label{tab:appendix-endpoint}
+\begin{tabular}{llrrr}
+\toprule
+System & Horizon & Top-1 & Top-5 & MR \\
+\midrule
+Static E8 & 0.5 s & 8.169935 & 29.575163 & 8.675040 \\
+Full A E8 & 0.5 s & 10.784314 & 30.555555 & 10.958356 \\
+Static E8 & 1.0 s & 9.803922 & 30.065361 & 10.713710 \\
+Full A E8 & 1.0 s & 10.947713 & 31.372550 & 10.885470 \\
+Static E8 & 2.0 s & 8.823530 & 28.431374 & 9.808156 \\
+Full A E8 & 2.0 s & 9.803922 & 30.718955 & 9.877399 \\
+Static E8 & 4.0 s & 7.679739 & 28.594771 & 7.757656 \\
+Full A E8 & 4.0 s & 9.477124 & 30.718955 & 9.528709 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Full-minus-Static differences are positive in every row and metric column. At
+0.5 seconds the differences are $+2.614379$ Top-1, $+0.980392$ Top-5, and
+$+2.283316$ MR. At 1 second they are $+1.143791$, $+1.307189$, and $+0.171760$.
+At 2 seconds they are $+0.980392$, $+2.287581$, and $+0.069243$. At 4 seconds
+they are $+1.797385$, $+2.124184$, and $+1.771053$. The small positive MR margins
+at 1 and 2 seconds are retained rather than rounded into a stronger claim.
+
+\begin{table}[htbp]
+\centering
+\caption{Same-checkpoint alpha audit on the selected Full A E1 checkpoint. Deltas
+are $\alpha=1$ minus $\alpha=0$ in percentage points.}
+\label{tab:appendix-alpha}
+\begin{tabular}{lrrr}
+\toprule
+Horizon & $\Delta$Top-1 & $\Delta$Top-5 & $\Delta$MR \\
+\midrule
+0.5 s & $-0.1634$ & $+0.9804$ & $-0.0445$ \\
+1.0 s & $-0.3268$ & $-0.1634$ & $-0.1979$ \\
+2.0 s & $+1.4706$ & $+0.6536$ & $+1.7567$ \\
+4.0 s & $+0.3268$ & $+0.9804$ & $+0.2511$ \\
+\midrule
+Overall & $+0.3268$ & $+0.6127$ & $+0.4414$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The audit's aggregate score difference is positive, but its horizon-level differences are
+heterogeneous. In particular, Top-1 and MR do not improve at 0.5 or 1 second. The
+largest positive difference occurs at 2 seconds. This is why the main report uses
+the audit to report a narrow aggregate alpha contrast, not to state that the
+inference-time toggle improves every condition. The broader 12-of-12 consistency
+claim belongs only to the separately trained Static E8 versus Full A E8 endpoint
+comparison.
+
+For completeness, \cref{tab:appendix-static-e12} preserves the later Static E12
+maturity reference used only for sensitivity analysis. It is reported only as a
+non-primary sensitivity reference and does not replace the archived Static E8 baseline.
+
+\begin{table}[htbp]
+\centering
+\caption{Non-primary Static E12 maturity reference on the same validation universe.
+The overall row is compared with Full A E8 only in the sensitivity analysis.}
+\label{tab:appendix-static-e12}
+\begin{tabular}{lrrr}
+\toprule
+Scope & Top-1 & Top-5 & MR \\
+\midrule
+0.5 s & 10.7843 & 29.5752 & 10.9002 \\
+1.0 s & 10.4575 & 30.0654 & 10.8755 \\
+2.0 s & 10.7843 & 28.9216 & 11.5193 \\
+4.0 s & 9.6405 & 27.2876 & 9.9041 \\
+\midrule
+Overall & 10.4167 & 28.9624 & 10.7998 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Full A Training Trajectory}
+\label{app:trajectory}
+
+\begin{table}[htbp]
+\centering
+\caption{Validation trajectory of Run A. The fixed endpoint analysis uses E8; the
+separate alpha audit selection rule chose E1.}
+\label{tab:appendix-training}
+\begin{tabular}{lrrrr}
+\toprule
+Full epoch & Validation loss & Top-1 & Top-5 & MR \\
+\midrule
+1 & 6.7371 & 10.253 & 31.658 & 10.551 \\
+2 & 6.7771 & 10.253 & 31.087 & 10.154 \\
+3 & 6.7828 & 8.456 & 31.087 & 8.641 \\
+4 & 6.8194 & 9.967 & 30.515 & 10.004 \\
+5 & 6.7776 & 10.008 & 31.332 & 9.929 \\
+6 & 6.8083 & 9.845 & 30.719 & 9.984 \\
+7 & 6.7892 & 9.886 & 30.719 & 9.993 \\
+8 & 6.7912 & 10.253 & 30.842 & 10.312 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training Top-1 increases from approximately 20.94\% to 29.33\% across these Full
+epochs, while validation Top-1 fluctuates around a plateau. The gap indicates that
+later optimisation continues fitting the training distribution without a corresponding
+monotonic validation gain. It does not invalidate the predefined E8 endpoint, but it
+does motivate future regularisation, repeated seeds, and a separate test evaluation.
+The gate traces provide additional information: the geometric route gate becomes
+more selective while the norm of the semantic residual effect grows. The dynamic
+branch therefore does not remain at its near-Static initialisation even though the
+aggregate validation metrics plateau.
+
+\section{Immutable Artefact Manifest}
+\label{app:manifest}
+
+\begin{table}[htbp]
+\centering
+\caption{Principal immutable artefacts cited in the report.}
+\label{tab:appendix-hashes}
+\begin{tabularx}{\textwidth}{@{}p{0.28\textwidth}Y@{}}
+\toprule
+Artefact & SHA-256 or immutable identifier \\
+\midrule
+Static E8 checkpoint & \texttt{\seqsplit{61ee6156830f08c856bd31f0925407ae994bab392b771bee9f043c6590155e21}} \\
+Full A E8 checkpoint & \texttt{\seqsplit{219cebbb87c0fbd8790aded33c3d3cada0d1186c82c4e75b01025fbde0584f08}} \\
+Alpha-audit checkpoint & \texttt{\seqsplit{9511c54ae61487661c115f5e6e3f32c6fd5d4211b1bb9bc8b69a27670482fb0b}} \\
+Run A configuration & \texttt{\seqsplit{d0b5c3f09bb80080a7da3d0f3cea90a3fd1bda9f0ae54bf17ee831228288c438}} \\
+Future-interval plan & \texttt{\seqsplit{0fdeafdceb0284b09fe6dd8ce4f2346e70d6de15d26133512e8ecbbef28e916c}} \\
+Static E4 transfer source & \texttt{\seqsplit{6eda2d36e684d597091315451fc49abf63de9e38629d56db12056262298c6c63}} \\
+Static E12 maturity reference & \texttt{\seqsplit{563f88070ed918d55ba7d146eda58b1caf23e5e3ab8d82358337a0928d718e82}} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The alpha-audit checkpoint is the same for both evaluations, and both evaluations
+contain the same 612 annotations. Their intended routing coefficients are one and
+zero. The Full A alpha-one result reproduces the validation result associated with the
+selected checkpoint. The final archive should contain not only these hashes but also
+the exact configuration, evaluation JSON files, dependency list, command history,
+tracked Git diff, and checksum manifest. A commit identifier alone is insufficient
+when an experiment used a working tree containing reviewed but uncommitted changes.
+
+Teacher coverage is also part of the data contract. Valid future-pose frame coverage
+is approximately 0.99747 in training and 1.0 in validation; routing coverage is
+approximately 0.99747 and 0.99999, respectively. High coverage reduces missing-target
+bias but does not turn RTMW output into manual ground truth. Confidence, geometry,
+identity, and censoring masks remain necessary.
+
+\section{Curated Design-Decision Ledger}
+\label{app:decision-ledger}
+
+\begin{table}[htbp]
+\centering
+\caption{Selected decisions that materially shaped the final model.}
+\label{tab:appendix-decisions}
+\begin{tabularx}{\textwidth}{@{}p{0.20\textwidth}YY Y@{}}
+\toprule
+Question & Evidence & Decision & Consequence \\
+\midrule
+How should visual evidence be selected? & Similar preparatory motions require
+different object context. & Use predicted motion as a prior over past RGB regions. &
+The route connects teacher-supervised pose anticipation to semantic disambiguation. \\
+Should future paths be latent? & Indirect action supervision permits semantic
+shortcuts and weak target alignment. & Add direct trajectory and hazard targets and
+detach action gradients from forecast outputs. & Forecast heads retain a
+target-defined training interpretation. \\
+How should the new branch enter a transferred model? & Random dynamic evidence can
+destabilise a useful Static representation. & Low-initialise route/semantic gates,
+zero-initialise the residual output, and use differential learning rates. & Full
+begins close to Static and adopts dynamic evidence gradually. \\
+Which joints and histories matter? & Manipulation includes fine hand/foot evidence
+and horizon-dependent temporal cues. & Use WholeBody133, ten anatomical groups, and
+8/30/60-frame causal scales. & The model can select body-part and temporal evidence
+without future inputs. \\
+How should claims be evaluated? & Endpoint and inference-toggle questions are
+different. & Report Static E8 versus Full A E8, then a separate Full A E1
+same-checkpoint alpha audit. & The system claim and alpha-contrast claim remain distinguishable. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The ledger is intentionally curated. Many routine debugging checks were necessary to
+make the system run, but not every failed job is a scientific result. The entries above
+are retained because they changed the hypothesis, model contract, objective, or
+interpretation. This distinction keeps the report from confusing engineering history
+with controlled ablation evidence while still using the project's trial process to
+explain why the final design differs from the interim proposal.
+
+\section{Final Submission Checklist}
+\label{app:checklist}
+
+\begin{enumerate}[leftmargin=2.2em]
+  \item Remove all draft notes and confirm that every table and figure matches the
+  immutable evaluation artefacts.
+  \item Confirm the student number and declared final word count, and keep the
+  contribution declaration consistent with the individual-project format used in the
+  interim report.
+  \item Compile the LaTeX source from a clean directory and visually inspect every
+  report and oral-presentation page.
+  \item Submit the pre-oral draft to the supervisors, retain consolidated comments,
+  and record the accepted post-presentation revisions.
+  \item Run the institutional Moodle Turnitin workflow, inspect the actual report in
+  context, and attach it to the final submission. Do not estimate the score in advance.
+  \item Archive the report source, bibliography, figures, oral deck, speaker notes,
+  experiment manifest, and AI-use disclosure together with the final PDF.
+\end{enumerate}

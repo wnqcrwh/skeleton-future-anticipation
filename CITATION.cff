@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: >-
+  If you use this repository, please cite the project report and this software release.
+title: >-
+  Skeleton Future Anticipation: Whole-Body Forecast-Guided Visual Routing for
+  Multi-Horizon Action Anticipation
+type: software
+authors:
+  - family-names: Li
+    given-names: Shiyi
+version: 0.1.0
+date-released: 2026-12-03
+repository-code: https://github.com/wnqcrwh/skeleton-future-anticipation
+url: https://github.com/wnqcrwh/skeleton-future-anticipation
+keywords:
+  - action anticipation
+  - future pose forecasting
+  - visual routing
+  - whole-body pose
+  - Ego-Exo4D

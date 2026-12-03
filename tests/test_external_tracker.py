@@ -4,12 +4,21 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from experiments.ego_exo4d_probe.plan_future_pose_intervals import (
+    _add_identity_anchors,
+    _tracker_interval_times,
+)
 from experiments.ego_exo4d_probe.run_rtmw_tracker import (
+    _apply_future_teacher_quality_contract,
+    _load_interval_plan_metadata,
     _onnx_sha256,
     _upgrade_legacy_model_hashes,
+    _validate_identity_anchor_intervals,
     parse_args,
 )
+from skeleton_future_anticipation.ego_exo4d import file_sha256
 from skeleton_future_anticipation.external_pose import EXTERNAL_POSE_FORMAT_VERSION
 from skeleton_future_anticipation.external_tracker import (
     PoseCandidates,
@@ -77,6 +86,69 @@ def test_primary_track_stays_with_one_identity_when_candidate_order_changes() ->
     assert track.link_scores[1:].min() > 0.5
 
 
+def test_frozen_anchor_constrains_future_track_to_the_same_person() -> None:
+    frozen = _person(55, confidence=0.7)
+    distractor = _person(110, confidence=0.99)
+    frames = [
+        _candidates(distractor, frozen),
+        _candidates(_person(112, confidence=0.99), _person(57, confidence=0.7)),
+    ]
+
+    unanchored = select_primary_track((10, 11), frames, (100, 220))
+    anchored = select_primary_track(
+        (10, 11),
+        frames,
+        (100, 220),
+        anchors={10: _candidates(frozen)},
+        require_anchor_per_segment=True,
+    )
+
+    assert unanchored.bboxes[0].mean() > anchored.bboxes[0].mean()
+    assert anchored.selected_indices.tolist() == [1, 1]
+
+
+def test_frozen_anchor_fails_closed_when_no_candidate_matches() -> None:
+    with pytest.raises(ValueError, match="frozen identity"):
+        select_primary_track(
+            (10,),
+            [_candidates(_person(40), _person(80))],
+            (100, 220),
+            anchors={10: _candidates(_person(190))},
+            require_anchor_per_segment=True,
+        )
+
+
+def test_future_interval_plan_adds_eight_recent_core_anchor_frames() -> None:
+    anchored = _add_identity_anchors(
+        [(20, 25), (40, 45)],
+        set(range(12, 20)) | set(range(32, 40)),
+        source_fps=15,
+    )
+    assert anchored == [[12, 25], [32, 45]]
+
+    start, end = _tracker_interval_times(143, 166, 15)
+    assert np.ceil(start * 15 - 1e-9) == 143
+    assert np.floor(end * 15 + 1e-9) == 166
+
+
+def test_identity_qc_is_enforced_for_each_interval() -> None:
+    person = _person(60)
+    frame_ids = list(range(10, 22))
+    candidates = [_candidates(person) for _ in frame_ids]
+    anchors = {frame: _candidates(person) for frame in range(10, 15)}
+    track = select_primary_track(frame_ids, candidates, (100, 220))
+
+    with pytest.raises(ValueError, match="identity anchor QC failed"):
+        _validate_identity_anchor_intervals(
+            [(10 / 15, 14 / 15, "train"), (17 / 15, 21 / 15, "train")],
+            tracker_fps=15,
+            frame_ids=frame_ids,
+            candidates=candidates,
+            track=track,
+            anchors=anchors,
+        )
+
+
 def test_missing_detection_is_preserved_and_fails_strict_coverage() -> None:
     empty = PoseCandidates(
         np.zeros((0, 133, 2), dtype=np.float32),
@@ -90,6 +162,37 @@ def test_missing_detection_is_preserved_and_fails_strict_coverage() -> None:
     assert track.selected_indices.tolist() == [0, -1, -1, 0]
     assert track_quality(track)["detected_frame_fraction"] == 0.5
     assert not track_passes(track)
+
+
+def test_masked_future_teacher_does_not_reuse_causal_input_gap_limit() -> None:
+    metadata = {
+        "passed": False,
+        "quality": {
+            "reliable_body_frame_coverage": 0.5,
+            "overall_joint_coverage": 0.92,
+            "root_support_coverage": 0.92,
+            "median_confidence": 0.93,
+            "active_hand_joint_coverage": 0.92,
+            "identity_median_link_score": 0.97,
+            "max_missing_frame_gap": 10.0,
+        },
+        "identity_anchor_qc": {"passed": True},
+    }
+
+    assert _apply_future_teacher_quality_contract(metadata)
+    assert metadata["generic_pose_passed"] is False
+    assert metadata["future_teacher_passed"] is True
+    assert metadata["quality_profile"] == "future_teacher_v1"
+    assert metadata["passed"] is True
+    assert (
+        metadata["future_teacher_quality_contract"]["minimum_reliable_body_frame_coverage"] == 0.5
+    )
+    assert metadata["future_teacher_quality_contract"]["maximum_missing_frame_gap"] is None
+
+    metadata["quality"]["reliable_body_frame_coverage"] = 0.49
+    assert _apply_future_teacher_quality_contract(metadata)
+    assert metadata["future_teacher_passed"] is False
+    assert metadata["passed"] is False
 
 
 def test_artifact_and_sidecar_freeze_model_and_video_provenance(tmp_path: Path) -> None:
@@ -160,3 +263,22 @@ def test_rtmw_summary_can_be_written_outside_the_artifact_directory() -> None:
     )
 
     assert args.summary_output == Path("refill/tracker_summary.json")
+
+
+def test_future_interval_metadata_is_bound_to_the_csv_hash(tmp_path: Path) -> None:
+    intervals = tmp_path / "future.csv"
+    intervals.write_text("split,interval_id,take_uid,start_time,end_time\n", encoding="utf-8")
+    metadata = intervals.with_suffix(".csv.metadata.json")
+    metadata.write_text(
+        json.dumps(
+            {
+                "stage": "future_pose_interval_plan",
+                "intervals_sha256": file_sha256(intervals),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_interval_plan_metadata(intervals)["stage"] == "future_pose_interval_plan"
+    intervals.write_text("drift", encoding="utf-8")
+    with pytest.raises(ValueError, match="metadata has drifted"):
+        _load_interval_plan_metadata(intervals)

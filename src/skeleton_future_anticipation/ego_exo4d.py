@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
@@ -52,6 +53,9 @@ class AnticipationWindow:
 
 
 REQUIRED_HORIZONS = (0.5, 1.0, 2.0, 4.0)
+FUTURE_POSE_TRANSITION_STEPS = 15
+FUTURE_POSE_PRE_ACTION_SECONDS = 0.5
+FUTURE_POSE_POST_ACTION_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -992,6 +996,193 @@ def build_observation_timestamps(
     return timestamps
 
 
+def build_future_pose_timestamps(
+    action_start: float,
+    action_end: float,
+    *,
+    transition_steps: int = FUTURE_POSE_TRANSITION_STEPS,
+    pre_action_seconds: float = FUTURE_POSE_PRE_ACTION_SECONDS,
+    post_action_seconds: float = FUTURE_POSE_POST_ACTION_SECONDS,
+) -> tuple[float, ...]:
+    """Build the shared privileged-teacher axis without changing causal inputs."""
+
+    values = (action_start, action_end, pre_action_seconds, post_action_seconds)
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("future-pose timing values must be finite")
+    if action_start < 0 or action_end <= action_start:
+        raise ValueError("future-pose action times are invalid")
+    if transition_steps < 2 or min(pre_action_seconds, post_action_seconds) < 0:
+        raise ValueError("future-pose transition geometry is invalid")
+    first = max(0.0, action_start - pre_action_seconds)
+    last = action_start + post_action_seconds
+    if last <= first:
+        raise ValueError("future-pose teacher interval is empty")
+    stride = (last - first) / (transition_steps - 1)
+    return tuple(first + index * stride for index in range(transition_steps))
+
+
+def summarize_future_pose_coverage(
+    samples: Sequence[EgoExo4DAnnotationSample | EgoExo4DSample],
+    *,
+    future_pose_dir: str | Path,
+    source_pose_fps: float = 15.0,
+    min_pose_confidence: float = 0.2,
+    transition_steps: int = FUTURE_POSE_TRANSITION_STEPS,
+) -> dict[str, Any]:
+    """Summarize exact-frame teacher coverage without decoding future RGB.
+
+    Joint coverage applies the same body-geometry rejection as the Dataset, then
+    measures routing-joint confidence before spatial and observed-support masks.
+    """
+
+    if not samples:
+        raise ValueError("future-pose coverage requires at least one sample")
+    future_pose_dir = Path(future_pose_dir)
+    if not future_pose_dir.is_dir():
+        raise ValueError("future_pose_dir must be an existing directory")
+    if not math.isfinite(source_pose_fps) or source_pose_fps <= 0:
+        raise ValueError("source_pose_fps must be finite and positive")
+    if not math.isfinite(min_pose_confidence) or not 0 <= min_pose_confidence <= 1:
+        raise ValueError("min_pose_confidence must be in [0,1]")
+    if transition_steps < 2:
+        raise ValueError("transition_steps must be at least two")
+
+    from .external_pose import EXTERNAL_POSE_FORMAT_VERSION, body_geometry_frame_valid
+    from .parts import WHOLEBODY133_NUM_JOINTS, WHOLEBODY133_ROUTING_JOINTS
+
+    track_cache: dict[Path, tuple[dict[int, int], np.ndarray, np.ndarray]] = {}
+
+    def load_track(path: Path) -> tuple[dict[int, int], np.ndarray, np.ndarray]:
+        cached = track_cache.get(path)
+        if cached is not None:
+            return cached
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        with np.load(path, allow_pickle=False) as artifact:
+            required = {
+                "format_version",
+                "frame_ids",
+                "source_fps",
+                "keypoints",
+                "scores",
+                "bboxes",
+            }
+            if not required.issubset(artifact.files):
+                raise ValueError(f"future-pose coverage artifact fields are invalid: {path}")
+            version = np.asarray(artifact["format_version"])
+            frame_ids = np.asarray(artifact["frame_ids"])
+            artifact_fps = np.asarray(artifact["source_fps"])
+            keypoints = np.asarray(artifact["keypoints"])
+            scores = np.asarray(artifact["scores"])
+            bboxes = np.asarray(artifact["bboxes"])
+        if version.shape != () or int(version) != EXTERNAL_POSE_FORMAT_VERSION:
+            raise ValueError(f"future-pose coverage artifact version is unsupported: {path}")
+        if artifact_fps.shape != () or not math.isclose(
+            float(artifact_fps), source_pose_fps, rel_tol=0, abs_tol=1e-6
+        ):
+            raise ValueError(f"future-pose coverage artifact FPS does not match: {path}")
+        if (
+            frame_ids.ndim != 1
+            or not np.issubdtype(frame_ids.dtype, np.integer)
+            or frame_ids.size == 0
+            or np.any(frame_ids < 0)
+            or np.any(frame_ids[1:] <= frame_ids[:-1])
+        ):
+            raise ValueError(f"future-pose coverage frame axis is invalid: {path}")
+        if (
+            keypoints.shape != (frame_ids.size, WHOLEBODY133_NUM_JOINTS, 2)
+            or scores.shape != (frame_ids.size, WHOLEBODY133_NUM_JOINTS)
+            or bboxes.shape != (frame_ids.size, 4)
+            or not np.issubdtype(keypoints.dtype, np.floating)
+            or not np.issubdtype(scores.dtype, np.floating)
+            or not np.issubdtype(bboxes.dtype, np.floating)
+            or not all(np.isfinite(value).all() for value in (keypoints, scores, bboxes))
+            or np.any((scores < 0) | (scores > 1))
+        ):
+            raise ValueError(f"future-pose coverage pose arrays are invalid: {path}")
+        geometry_valid = body_geometry_frame_valid(
+            keypoints,
+            scores,
+            bboxes,
+            min_confidence=min_pose_confidence,
+        )
+        result = (
+            {int(frame): index for index, frame in enumerate(frame_ids)},
+            scores,
+            geometry_valid,
+        )
+        track_cache[path] = result
+        return result
+
+    annotations: dict[str, EgoExo4DSample] = {}
+    for item in samples:
+        sample = item.horizons[0] if isinstance(item, EgoExo4DAnnotationSample) else item
+        key = annotation_key(sample.window.segment)
+        previous = annotations.setdefault(key, sample)
+        if previous.tracked_pose != sample.tracked_pose:
+            raise ValueError("one annotation refers to inconsistent core pose artifacts")
+
+    supervised_bins = 0
+    covered_bins = 0
+    routing_joint_slots = 0
+    covered_routing_joint_slots = 0
+    annotations_with_any_teacher = 0
+    annotations_fully_covered = 0
+    routing = np.asarray(WHOLEBODY133_ROUTING_JOINTS, dtype=np.int64)
+    for sample in annotations.values():
+        if sample.tracked_pose is None:
+            raise ValueError("future-pose coverage requires every core pose artifact")
+        core_rows, core_scores, core_geometry_valid = load_track(Path(sample.tracked_pose))
+        refill_path = future_pose_dir / f"{sample.window.segment.take_uid}.npz"
+        refill = load_track(refill_path) if refill_path.is_file() else None
+        timestamps = build_future_pose_timestamps(
+            sample.window.segment.start_time,
+            sample.window.segment.end_time,
+            transition_steps=transition_steps,
+        )
+        annotation_bins = 0
+        annotation_covered = 0
+        for timestamp in timestamps:
+            frame = timestamp_to_frame(timestamp, source_pose_fps)
+            if frame / source_pose_fps > sample.window.segment.end_time + 1e-9:
+                continue
+            annotation_bins += 1
+            supervised_bins += 1
+            routing_joint_slots += routing.size
+            row = core_rows.get(frame)
+            scores = core_scores
+            geometry_valid = core_geometry_valid
+            if row is None and refill is not None:
+                refill_rows, refill_scores, refill_geometry_valid = refill
+                row = refill_rows.get(frame)
+                scores = refill_scores
+                geometry_valid = refill_geometry_valid
+            if row is None or not geometry_valid[row]:
+                continue
+            covered_bins += 1
+            annotation_covered += 1
+            covered_routing_joint_slots += int((scores[row, routing] >= min_pose_confidence).sum())
+        annotations_with_any_teacher += int(annotation_covered > 0)
+        annotations_fully_covered += int(annotation_covered == annotation_bins)
+
+    return {
+        "coverage_scope": (
+            "exact_frame_geometry_and_raw_routing_confidence_before_spatial_and_observed_support"
+        ),
+        "annotations": len(annotations),
+        "annotations_with_any_teacher": annotations_with_any_teacher,
+        "annotations_fully_covered": annotations_fully_covered,
+        "supervised_bins": supervised_bins,
+        "covered_bins": covered_bins,
+        "frame_coverage": covered_bins / supervised_bins if supervised_bins else 0.0,
+        "routing_joint_slots": routing_joint_slots,
+        "covered_routing_joint_slots": covered_routing_joint_slots,
+        "routing_joint_coverage": (
+            covered_routing_joint_slots / routing_joint_slots if routing_joint_slots else 0.0
+        ),
+    }
+
+
 def merge_timestamp_groups(
     groups: Sequence[Sequence[float]],
 ) -> tuple[tuple[float, ...], tuple[torch.Tensor, ...]]:
@@ -1402,6 +1593,8 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         class_text_embeddings: torch.Tensor,
         num_classes: int,
         interaction_targets: Mapping[str, Mapping[str, Any]] | None = None,
+        future_pose_dir: str | Path | None = None,
+        future_transition_steps: int = FUTURE_POSE_TRANSITION_STEPS,
         observation_frames: int = 60,
         model_fps: float = 15.0,
         source_pose_fps: float = 15.0,
@@ -1414,6 +1607,10 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
     ) -> None:
         if min(num_classes, observation_frames, scout_frames, interaction_patch_size) < 1:
             raise ValueError("Dataset class and frame dimensions must be positive")
+        if future_transition_steps < 2:
+            raise ValueError("future_transition_steps must be at least two")
+        if future_pose_dir is not None and not Path(future_pose_dir).is_dir():
+            raise ValueError("future_pose_dir must be an existing directory")
         if not all(math.isfinite(value) and value > 0 for value in (model_fps, source_pose_fps)):
             raise ValueError("Dataset frame rates must be finite and positive")
         if not math.isfinite(min_pose_confidence) or not 0 <= min_pose_confidence <= 1:
@@ -1436,6 +1633,8 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
                 raise ValueError("sample label does not match the experiment label mapping")
         self.samples = tuple(samples)
         self.interaction_targets = interaction_targets
+        self.future_pose_dir = Path(future_pose_dir) if future_pose_dir is not None else None
+        self.future_transition_steps = future_transition_steps
         self.observation_frames = observation_frames
         self.model_fps = model_fps
         self.source_pose_fps = source_pose_fps
@@ -1514,13 +1713,54 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             raise ValueError("every training sample requires an external WholeBody133 track")
         from .external_pose import load_wholebody_track
 
-        merged_pose = load_wholebody_track(
+        future_times = (
+            build_future_pose_timestamps(
+                first.window.segment.start_time,
+                first.window.segment.end_time,
+                transition_steps=self.future_transition_steps,
+            )
+            if self.future_pose_dir is not None
+            else None
+        )
+        if future_times is None:
+            pose_times = merged_times
+            observation_pose_indices = torch.arange(len(merged_times), dtype=torch.long)
+            future_pose_indices = None
+        else:
+            pose_times, (observation_pose_indices, future_pose_indices) = merge_timestamp_groups(
+                (merged_times, future_times)
+            )
+        all_core_pose = load_wholebody_track(
             first.tracked_pose,
-            merged_times,
+            pose_times,
             source_fps=self.source_pose_fps,
             spatial_transform=spatial_transform,
             image_size=source_image_size,
             min_confidence=self.min_pose_confidence,
+        )
+        merged_pose = SampledPose(
+            values=all_core_pose.values.index_select(0, observation_pose_indices),
+            valid=all_core_pose.valid.index_select(0, observation_pose_indices),
+            source_frames=tuple(
+                all_core_pose.source_frames[index] for index in observation_pose_indices.tolist()
+            ),
+        )
+        future_pose = (
+            self._complete_future_pose(
+                first,
+                future_times,
+                SampledPose(
+                    values=all_core_pose.values.index_select(0, future_pose_indices),
+                    valid=all_core_pose.valid.index_select(0, future_pose_indices),
+                    source_frames=tuple(
+                        all_core_pose.source_frames[index] for index in future_pose_indices.tolist()
+                    ),
+                ),
+                spatial_transform=spatial_transform,
+                image_size=source_image_size,
+            )
+            if future_times is not None and future_pose_indices is not None
+            else None
         )
         results = []
         for sample, times, indices in zip(item.horizons, observation_groups, gather_indices):
@@ -1536,6 +1776,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
                     exo_video.index_select(0, indices),
                     pose,
                     scene_patch_valid,
+                    future_pose,
                 )
             )
         return results
@@ -1569,13 +1810,54 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             raise ValueError("every training sample requires an external WholeBody133 track")
         from .external_pose import load_wholebody_track
 
-        tracked_pose = load_wholebody_track(
+        future_times = (
+            build_future_pose_timestamps(
+                sample.window.segment.start_time,
+                sample.window.segment.end_time,
+                transition_steps=self.future_transition_steps,
+            )
+            if self.future_pose_dir is not None
+            else None
+        )
+        if future_times is None:
+            pose_times = observation_times
+            observation_pose_indices = torch.arange(len(observation_times), dtype=torch.long)
+            future_pose_indices = None
+        else:
+            pose_times, (observation_pose_indices, future_pose_indices) = merge_timestamp_groups(
+                (observation_times, future_times)
+            )
+        all_core_pose = load_wholebody_track(
             sample.tracked_pose,
-            observation_times,
+            pose_times,
             source_fps=self.source_pose_fps,
             spatial_transform=spatial_transform,
             image_size=source_image_size,
             min_confidence=self.min_pose_confidence,
+        )
+        tracked_pose = SampledPose(
+            values=all_core_pose.values.index_select(0, observation_pose_indices),
+            valid=all_core_pose.valid.index_select(0, observation_pose_indices),
+            source_frames=tuple(
+                all_core_pose.source_frames[index] for index in observation_pose_indices.tolist()
+            ),
+        )
+        future_pose = (
+            self._complete_future_pose(
+                sample,
+                future_times,
+                SampledPose(
+                    values=all_core_pose.values.index_select(0, future_pose_indices),
+                    valid=all_core_pose.valid.index_select(0, future_pose_indices),
+                    source_frames=tuple(
+                        all_core_pose.source_frames[index] for index in future_pose_indices.tolist()
+                    ),
+                ),
+                spatial_transform=spatial_transform,
+                image_size=source_image_size,
+            )
+            if future_times is not None and future_pose_indices is not None
+            else None
         )
 
         return self._assemble_sample(
@@ -1584,7 +1866,70 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             exo_video,
             tracked_pose,
             scene_patch_valid,
+            future_pose,
         )
+
+    def _complete_future_pose(
+        self,
+        sample: EgoExo4DSample,
+        timestamps: Sequence[float],
+        core_pose: SampledPose,
+        *,
+        spatial_transform: ExoSpatialTransform | None,
+        image_size: tuple[int, int],
+    ) -> SampledPose:
+        """Fill only absent exact target frames from the isolated future artifact."""
+
+        if self.future_pose_dir is None:
+            raise RuntimeError("future pose completion requires future_pose_dir")
+        future_path = self.future_pose_dir / f"{sample.window.segment.take_uid}.npz"
+        if future_path.is_file():
+            from .external_pose import load_wholebody_track
+
+            refill_pose = load_wholebody_track(
+                future_path,
+                timestamps,
+                source_fps=self.source_pose_fps,
+                spatial_transform=spatial_transform,
+                image_size=image_size,
+                min_confidence=self.min_pose_confidence,
+                max_frame_delta=0,
+            )
+        else:
+            refill_pose = SampledPose(
+                values=torch.zeros_like(core_pose.values),
+                valid=torch.zeros_like(core_pose.valid),
+                source_frames=(None,) * len(timestamps),
+            )
+        target_frames = [timestamp_to_frame(value, self.source_pose_fps) for value in timestamps]
+        core_present = torch.tensor(
+            [frame == target for frame, target in zip(core_pose.source_frames, target_frames)],
+            dtype=torch.bool,
+        )
+        refill_present = torch.tensor(
+            [frame is not None for frame in refill_pose.source_frames], dtype=torch.bool
+        )
+        use_refill = ~core_present & refill_present
+        values = torch.where(use_refill[:, None, None], refill_pose.values, core_pose.values)
+        valid = torch.where(use_refill[:, None], refill_pose.valid, core_pose.valid)
+        available = core_present | refill_present
+        timeline_valid = torch.tensor(
+            [
+                timestamp_to_frame(value, self.source_pose_fps) / self.source_pose_fps
+                <= sample.window.segment.end_time + 1e-9
+                for value in timestamps
+            ],
+            dtype=torch.bool,
+        )
+        valid = valid & available[:, None] & timeline_valid[:, None]
+        values = torch.where(valid[..., None], values, torch.zeros_like(values))
+        source_frames = tuple(
+            refill if use else core
+            for use, core, refill in zip(
+                use_refill.tolist(), core_pose.source_frames, refill_pose.source_frames
+            )
+        )
+        return SampledPose(values=values, valid=valid, source_frames=source_frames)
 
     def _assemble_sample(
         self,
@@ -1593,6 +1938,7 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
         exo_video: torch.Tensor,
         tracked_pose: SampledPose,
         scene_patch_valid: torch.Tensor,
+        future_pose: SampledPose | None = None,
     ) -> dict[str, Any]:
         result = {
             "sample_key": interaction_target_key(sample),
@@ -1602,6 +1948,19 @@ class EgoExo4DAnticipationDataset(Dataset[dict[str, Any]]):
             "horizon": torch.tensor(sample.window.horizon, dtype=torch.float32),
             "target": torch.tensor(sample.label_id, dtype=torch.long),
         }
+        if future_pose is not None:
+            from .parts import WHOLEBODY133_ROUTING_JOINTS
+
+            routing = torch.zeros(future_pose.valid.shape[-1], dtype=torch.bool)
+            routing[list(WHOLEBODY133_ROUTING_JOINTS)] = True
+            observed_support = tracked_pose.valid.any(dim=0)
+            teacher_valid = future_pose.valid & observed_support[None] & routing[None]
+            result["future_pose2d_target"] = torch.where(
+                teacher_valid[..., None],
+                future_pose.values[..., :2],
+                torch.zeros_like(future_pose.values[..., :2]),
+            )
+            result["future_pose2d_valid"] = teacher_valid
         if self.interaction_targets is None:
             return result
 

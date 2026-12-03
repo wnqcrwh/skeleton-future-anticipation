@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -149,18 +149,33 @@ def _box_iou(left: np.ndarray, right: np.ndarray) -> float:
     return intersection_area / max(left_area + right_area - intersection_area, 1e-6)
 
 
-def _pose_similarity(
+def candidate_identity_metrics(
     left: PoseCandidates, left_index: int, right: PoseCandidates, right_index: int
-) -> float:
+) -> tuple[float, float]:
+    """Return bbox IoU and bbox-normalized body-joint displacement."""
+
+    iou = _box_iou(left.bboxes[left_index], right.bboxes[right_index])
     valid = (left.scores[left_index, :17] >= 0.2) & (right.scores[right_index, :17] >= 0.2)
     if valid.sum() < 3:
-        return 0.0
+        return iou, math.inf
     displacement = np.linalg.norm(
         left.keypoints[left_index, :17][valid] - right.keypoints[right_index, :17][valid],
         axis=-1,
     )
     diagonal = np.linalg.norm(right.bboxes[right_index, 2:] - right.bboxes[right_index, :2])
-    return math.exp(-4 * float(np.median(displacement)) / max(float(diagonal), 1))
+    return iou, float(np.median(displacement)) / max(float(diagonal), 1)
+
+
+def _identity_similarity(
+    left: PoseCandidates, left_index: int, right: PoseCandidates, right_index: int
+) -> float:
+    iou, normalized_displacement = candidate_identity_metrics(left, left_index, right, right_index)
+    pose_similarity = (
+        0.0
+        if not math.isfinite(normalized_displacement)
+        else math.exp(-4 * normalized_displacement)
+    )
+    return 0.55 * iou + 0.45 * pose_similarity
 
 
 def _emission(candidate: PoseCandidates, image_size: tuple[int, int]) -> np.ndarray:
@@ -191,6 +206,9 @@ def select_primary_track(
     image_size: tuple[int, int],
     *,
     max_link_gap: int = 3,
+    anchors: Mapping[int, PoseCandidates] | None = None,
+    min_anchor_similarity: float = 0.7,
+    require_anchor_per_segment: bool = False,
 ) -> SelectedTrack:
     """Use segment-wise dynamic programming to avoid per-frame identity switching."""
 
@@ -201,6 +219,14 @@ def select_primary_track(
         raise ValueError("frame_ids must be strictly increasing non-negative integers")
     if max_link_gap < 0:
         raise ValueError("max_link_gap must be non-negative")
+    if not math.isfinite(min_anchor_similarity) or not 0 <= min_anchor_similarity <= 1:
+        raise ValueError("min_anchor_similarity must be in [0,1]")
+    anchors = {} if anchors is None else dict(anchors)
+    frame_id_set = {int(value) for value in frame_ids_array}
+    if not set(anchors) <= frame_id_set:
+        raise ValueError("anchor frames must be present in the tracked frame axis")
+    if any(anchor.keypoints.shape[0] != 1 for anchor in anchors.values()):
+        raise ValueError("every anchor frame must contain exactly one frozen identity")
 
     selected = np.full(len(candidates), -1, dtype=np.int64)
     links = np.zeros(len(candidates), dtype=np.float32)
@@ -210,7 +236,34 @@ def select_primary_track(
     def solve(indices: list[int]) -> None:
         if not indices:
             return
-        scores = _emission(candidates[indices[0]], image_size)
+        if require_anchor_per_segment and not any(
+            int(frame_ids_array[index]) in anchors for index in indices
+        ):
+            raise ValueError("every independently linked segment requires an identity anchor")
+
+        def anchored_emission(index: int) -> np.ndarray:
+            emission = _emission(candidates[index], image_size)
+            anchor = anchors.get(int(frame_ids_array[index]))
+            if anchor is None:
+                return emission
+            similarities = np.asarray(
+                [
+                    _identity_similarity(anchor, 0, candidates[index], candidate_index)
+                    for candidate_index in range(candidates[index].keypoints.shape[0])
+                ],
+                dtype=np.float64,
+            )
+            if similarities.size == 0 or float(similarities.max()) < min_anchor_similarity:
+                raise ValueError(
+                    f"no RTMW candidate matches the frozen identity at frame "
+                    f"{int(frame_ids_array[index])}"
+                )
+            selected_anchor = int(similarities.argmax())
+            constrained = np.full(emission.shape, -np.inf, dtype=np.float64)
+            constrained[selected_anchor] = emission[selected_anchor]
+            return constrained
+
+        scores = anchored_emission(indices[0])
         backpointers: list[np.ndarray] = []
         for previous_frame, current_frame in pairwise(indices):
             previous = candidates[previous_frame]
@@ -218,12 +271,10 @@ def select_primary_track(
             transition = np.empty((previous.keypoints.shape[0], current.keypoints.shape[0]))
             for left in range(previous.keypoints.shape[0]):
                 for right in range(current.keypoints.shape[0]):
-                    transition[left, right] = 0.55 * _box_iou(
-                        previous.bboxes[left], current.bboxes[right]
-                    ) + 0.45 * _pose_similarity(previous, left, current, right)
+                    transition[left, right] = _identity_similarity(previous, left, current, right)
             combined = scores[:, None] + 1.5 * transition
             pointer = combined.argmax(axis=0)
-            scores = _emission(current, image_size) + combined[pointer, np.arange(pointer.size)]
+            scores = anchored_emission(current_frame) + combined[pointer, np.arange(pointer.size)]
             backpointers.append(pointer)
         state = int(scores.argmax())
         selected[indices[-1]] = state
@@ -233,9 +284,7 @@ def select_primary_track(
         for previous_frame, current_frame in pairwise(indices):
             left = int(selected[previous_frame])
             right = int(selected[current_frame])
-            links[current_frame] = 0.55 * _box_iou(
-                candidates[previous_frame].bboxes[left], candidates[current_frame].bboxes[right]
-            ) + 0.45 * _pose_similarity(
+            links[current_frame] = _identity_similarity(
                 candidates[previous_frame], left, candidates[current_frame], right
             )
 
