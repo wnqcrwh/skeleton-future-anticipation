@@ -167,10 +167,11 @@ approximately 0.99747 and 0.99999, respectively. High coverage reduces missing-t
 bias but does not turn RTMW output into manual ground truth. Confidence, geometry,
 identity, and censoring masks remain necessary.
 
+\clearpage
 \section{Curated Design-Decision Ledger}
 \label{app:decision-ledger}
 
-\begin{table}[htbp]
+\begin{table}[H]
 \centering
 \caption{Selected decisions that materially shaped the final model.}
 \label{tab:appendix-decisions}
@@ -208,21 +209,59 @@ interpretation. This distinction keeps the report from confusing engineering his
 with controlled ablation evidence while still using the project's trial process to
 explain why the final design differs from the interim proposal.
 
-\section{Final Submission Checklist}
-\label{app:checklist}
+\clearpage
+\section{Use of Generative Artificial Intelligence}
+\label{app:ai-disclosure}
 
-\begin{enumerate}[leftmargin=2.2em]
-  \item Remove all draft notes and confirm that every table and figure matches the
-  immutable evaluation artefacts.
-  \item Confirm the student number and declared final word count, and keep the
-  contribution declaration consistent with the individual-project format used in the
-  interim report.
-  \item Compile the LaTeX source from a clean directory and visually inspect every
-  report and oral-presentation page.
-  \item Submit the report to the supervisors, retain consolidated comments,
-  and record the accepted post-presentation revisions.
-  \item Run the institutional Moodle Turnitin workflow, inspect the actual report in
-  context, and attach it to the final submission. Do not estimate the score in advance.
-  \item Archive the report source, bibliography, figures, oral deck, speaker notes,
-  experiment manifest, and AI-use disclosure together with the final PDF.
-\end{enumerate}
+OpenAI ChatGPT and Codex assisted with planning, argument review, software work,
+experiment monitoring, writing, and figure preparation. \Cref{tab:ai-use} records
+the assistance and the corresponding human controls.
+
+\begin{table}[H]
+\centering
+\caption{Declared use of generative AI and corresponding human controls.}
+\label{tab:ai-use}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.22\textwidth}YY@{}}
+\toprule
+Stage & AI assistance & Author verification and responsibility \\
+\midrule
+Planning & Task decomposition, test plans, monitoring checklists & The author chose the design and authorised each experiment \\
+Argument development & Counter-arguments, limitation checks, claim-boundary review & Claims were checked against code, literature, logs, and available controls \\
+Software and monitoring & Review suggestions, candidate patches, tests, log parsing & Accepted code was inspected and tested; process and artefact identity were checked \\
+Report writing & Outline, wording, consistency, and table checks & The author edited and approved the final prose, numbers, and citations \\
+Figures and plots & Diagram layout, plotting-code review, and visual consistency checks & The author verified captions, data values, provenance, and schematic status \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+AI output was not treated as experimental evidence. Numerical results were recovered
+from frozen machine-generated logs and checkpoints, and citation metadata and
+technical claims were checked against the original publications. Exact model-version
+identifiers were not recorded consistently, so no version identifiers are inferred.
+Li Shiyi reviewed the submitted text and code and accepts responsibility for every
+statement, implementation decision, and result.
+
+\clearpage
+\section{Individual Contribution Declaration}
+\label{app:contribution}
+
+This is an individual project completed by the sole student author. The contribution
+record in \cref{tab:contribution} accounts for 100\% of the student work.
+
+\begin{table}[H]
+\centering
+\caption{Division of labour for the individual project.}
+\label{tab:contribution}
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.16\textwidth}p{0.16\textwidth}Y C{0.10\textwidth}@{}}
+\toprule
+Student & Student ID & Contributions & Share \\
+\midrule
+Li Shiyi & 3035844405 & Problem formulation; literature review; data and
+provenance pipeline; model and loss design; implementation; experiment design and
+execution; evaluation; critical analysis; visualization; report revision; oral
+presentation. & 100\% \\
+\bottomrule
+\end{tabularx}
+\end{table}

@@ -50,6 +50,7 @@
 \newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
 \newcommand{\SFA}{\textsc{SFA}}
 \newcommand{\pp}{\,pp}
+\setcounter{tocdepth}{1}
 
 % Author notes remain available in source but are suppressed in the submitted report.
 \newif\ifdraftnotes
@@ -93,31 +94,13 @@
 \hypersetup{pageanchor=true}
 
 \pagenumbering{roman}
+\pagestyle{plain}
 
-\section*{Report Status and Author Declaration}
-\addcontentsline{toc}{section}{Report Status and Author Declaration}
-This document is the ARIN7600 final report submitted before the oral presentation.
-In accordance with the course workflow, only approved minor revisions arising from
-supervisor feedback or the presentation may be incorporated afterward. It reports only
-results recovered from frozen logs, configurations, evaluation artefacts, and
-checkpoint hashes. The primary quantitative claim compares the archived Static E8
-baseline with Full E4 on the same frozen validation split. Full E4 follows Static E4,
-so both systems have received eight cumulative stage passes at the reporting point.
-This retrospective reporting rule is deterministic and independent of validation
-score; it removes the obvious 12-versus-8 pass imbalance without claiming matched
-FLOPs or a single-variable ablation. Full E8 is retained as a secondary
-extended-training endpoint. A separate
-inference audit uses the fixed Full E1 checkpoint and changes only the evaluation
-routing coefficient, which jointly scales forecast-guided geometry and the semantic residual.
-These two analyses are kept distinct throughout the report.
-
-I declare that I am the sole student contributor to this project and accept
-responsibility for the technical decisions, experiments, interpretation, citations,
-and final wording. Assistance from generative AI tools is disclosed in
-\cref{sec:ai-disclosure}; every submitted quantitative and bibliographic claim is
-subject to human verification.
-
-\begin{abstract}
+\begin{center}
+{\large\bfseries Abstract}
+\end{center}
+\addcontentsline{toc}{section}{Abstract}
+\noindent
 Future action anticipation must infer an upcoming interaction from observations that
 end before the action begins. This project develops Skeleton Future Anticipation
 (\SFA), a strictly past-only multimodal system that predicts future whole-body motion from past
@@ -139,13 +122,18 @@ controlled project setting; it does not independently validate forecast accuracy
 route localisation. The study is limited to one random seed, a custom subset, and a
 repeatedly inspected validation split; it therefore does not claim population-level
 or benchmark-wide superiority.
-\end{abstract}
+\clearpage
 
-\section*{Acknowledgements}
-\addcontentsline{toc}{section}{Acknowledgements}
-I thank Prof. Jun Liu and Dr. Yi Tang for their supervision and feedback throughout
-the project. I also acknowledge the authors and maintainers of Ego-Exo4D and the
-open research models and software used in this work.
+\tableofcontents
+\clearpage
+
+\listoffigures
+\addcontentsline{toc}{section}{List of Figures}
+\clearpage
+
+\listoftables
+\addcontentsline{toc}{section}{List of Tables}
+\clearpage
 
 \section*{Abbreviations}
 \addcontentsline{toc}{section}{Abbreviations}
@@ -157,14 +145,10 @@ open research models and software used in this work.
 \textbf{BF16} & Brain floating-point 16-bit precision \\
 \textbf{SHA-256} & Secure Hash Algorithm 256-bit digest \\
 \end{tabularx}
-
-\tableofcontents
-\clearpage
-\listoffigures
-\listoftables
 \clearpage
 
 \pagenumbering{arabic}
+\pagestyle{fancy}
 
 \input{sections/01_introduction}
 \input{drafts/related_evolution}

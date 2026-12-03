@@ -565,7 +565,7 @@ set of route visualizations.  These experiments would address statistical stabil
 causal attribution, and interpretability without adding another module.
 
 % =============================================================================
-\section{Reproducibility, Project Workflow, and Integrity}
+\section{Reproducibility}
 \label{sec:integrity}
 
 \subsection{Immutable evidence record}
@@ -615,12 +615,11 @@ X3D-S initialization & \texttt{\seqsplit{26b95f1605d49650b54049db40ba3a56e023b86
 \end{tabularx}
 \end{table}
 
-The final source archive should include the repository HEAD, the tracked source diff,
-environment export, launch command, configuration, log, evaluation outputs,
-checkpoints, and a machine-generated checksum file.  A commit identifier alone is
-insufficient if the experiment used uncommitted tracked changes.  The report should
-therefore not claim bit-for-bit reproducibility from a clean Git tag unless the
-corresponding patch is also archived.  The configuration pins DINOv2 to revision
+Exact reproduction requires the repository HEAD, tracked source diff, environment
+export, launch command, configuration, log, evaluation outputs, checkpoints, and a
+machine-generated checksum file. A commit identifier alone is insufficient when an
+experiment used uncommitted tracked changes; the corresponding patch is part of the
+experimental state. The configuration pins DINOv2 to revision
 \texttt{7764ea0f912e53c92e82eb78a2a1631e92725fc8}, records the X3D digest, and records
 the sentence-transformer prototype revision in its metadata.
 
@@ -644,118 +643,3 @@ then regenerate \cref{fig:main-results,fig:alpha-audit,fig:training-dynamics} fr
 frozen values and assert equality with the LaTeX tables before compilation.  The
 compiled PDF should be visually inspected for clipped tables, incorrect signs, and
 unresolved draft notes.
-
-\subsection{Draft, oral, and final-submission workflow}
-
-This document is the detailed report version submitted before the oral presentation.
-The final archived version must be produced after the oral presentation and must
-incorporate supervisor comments rather than silently replacing the reviewed version.
-\Cref{tab:workflow} defines a minimal audit
-trail.  A comment-response log should record each substantive comment, the action
-taken, and the affected section.  New numerical results may be added only if their
-run is complete, frozen, and audited under the same evidence rules.  In particular,
-an unfinished B trajectory must not become a final claim merely because a later
-checkpoint exists at editing time.
-
-\begin{table}[htbp]
-\centering
-\caption{Report and integrity workflow.  Status must be updated from evidence rather
-than predicted before final submission.}
-\label{tab:workflow}
-\small
-\begin{tabularx}{\textwidth}{@{}p{0.18\textwidth}p{0.18\textwidth}YY@{}}
-\toprule
-Stage & Owner & Required evidence & Current status \\
-\midrule
-Pre-oral draft & Li Shiyi & Compiled PDF, source, word count, frozen result manifest & Completed; ready for supervisor review \\
-Supervisor review & Supervisors & Consolidated written comments & Pending \\
-Oral presentation & Li Shiyi & Final deck and record of questions/feedback & Pending \\
-Revision & Li Shiyi & Comment-response log and revised source/PDF & Pending \\
-Originality check & Li Shiyi & Moodle Turnitin report with measured similarity below 15\% & Pending \\
-Final submission & Li Shiyi & Final report, Turnitin output, individual contribution declaration, source archive & Pending \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-The complete report is limited to 20,000 words.  The declared count should be
-measured from the final compiled source under the programme's counting convention,
-not estimated from this draft.  Results tables, captions, appendices, and references
-should be handled consistently with that convention.
-
-\subsection{Use of generative artificial intelligence}
-\label{sec:ai-disclosure}
-
-Generative-AI tools, including OpenAI ChatGPT and Codex, were used during planning,
-argument development, software work, experiment monitoring, and report writing.
-\Cref{tab:ai-use} states where and how they were used.  During planning, the tools
-helped decompose tasks, propose validation checklists, and structure experiment
-monitoring.  During argument development, they challenged claim scope, proposed
-alternative explanations, and identified missing controls.  During software work,
-they assisted with code review, debugging suggestions, test cases, and candidate
-patches.  During writing, they proposed outlines and language revisions and checked
-consistency among terminology, tables, and frozen artifacts.
-
-\begin{table}[htbp]
-\centering
-\caption{Declared use of generative AI and corresponding human controls.}
-\label{tab:ai-use}
-\small
-\begin{tabularx}{\textwidth}{@{}p{0.22\textwidth}YY@{}}
-\toprule
-Stage & AI assistance & Author verification and responsibility \\
-\midrule
-Planning & Task decomposition, test plans, monitoring checklists & The author chose the design and authorized each experiment \\
-Argument development & Counter-arguments, limitation checks, claim-boundary review & Claims were checked against code, literature, logs, and available controls \\
-Software and monitoring & Review suggestions, candidate patches, tests, log parsing & Accepted code was inspected and tested; process and artifact identity were checked \\
-Report writing & Outline, wording, consistency, and table checks & The author edited and approved the final prose, numbers, and citations \\
-Figures and plots & Diagram layout, plotting-code review, and visual consistency checks & The author verified captions, data values, provenance, and schematic status \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-AI output was not treated as experimental evidence.  Numerical results were copied
-from frozen machine-generated logs and checkpoints and independently checked by the
-author.  Citation metadata and technical claims were checked against the original
-publications.  Generated text and code remain subject to author review, and Li Shiyi
-accepts responsibility for every submitted statement, implementation decision, and
-result.  Exact model-version identifiers were not recorded consistently during the
-project, so this report discloses the tools at product level and does not infer or
-invent version information.  No claim about confidential-data handling is included
-without verification.
-
-\subsection{Originality and Turnitin}
-
-The final report and its Moodle Turnitin report must be submitted together, with the
-required similarity index below 15\%.  That threshold is a measured submission
-condition, not a score that can be promised in advance.  The pre-oral submission should be
-checked early enough to resolve accidentally copied phrasing, missing quotation
-marks, or incomplete citation, and the final post-oral version must be checked again
-after revisions.  Correct practice is to write from project evidence, quote sparingly,
-cite sources, and interpret each matched passage in context.  Mechanical paraphrasing
-or exclusion of legitimate references to manipulate a detector score is not an
-acceptable integrity strategy.  The actual similarity value should be inserted only
-after the institutional workflow has run.
-
-\subsection{Solo contribution}
-
-This is an individual project.  The sole student completed 100\% of the listed
-student work; supervisor guidance is acknowledged separately and is not counted as
-student labour.  The contribution record follows the same individual-project format
-used in the interim report; no additional signature column is added here.
-
-\begin{table}[htbp]
-\centering
-\caption{Division of labour for the solo project.}
-\label{tab:contribution}
-\small
-\begin{tabularx}{\textwidth}{@{}p{0.16\textwidth}p{0.16\textwidth}Y C{0.10\textwidth}@{}}
-\toprule
-Student & Student ID & Contributions & Share \\
-\midrule
-Li Shiyi & 3035844405 & Problem formulation; literature review; data and
-provenance pipeline; model and loss design; implementation; experiment design and
-execution; evaluation; critical analysis; visualization; report revision; oral
-presentation. & 100\% \\
-\bottomrule
-\end{tabularx}
-\end{table}

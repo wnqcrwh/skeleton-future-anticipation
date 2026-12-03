@@ -2,9 +2,9 @@
 
 ## Final report
 
-- `final_report/main.pdf`: 55-page final report submission version.
+- `final_report/main.pdf`: 53-page final report submission version.
 - `final_report/main.tex`: LaTeX entry point.
-- Declared TeXCount `Sum count`: 16,500 (including TeXCount's 167 math tokens and
+- Declared TeXCount `Sum count`: 15,721 (including TeXCount's 167 math tokens and
   excluding references).
 - `final_report/README.md`: build and submission notes.
 
