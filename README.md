@@ -7,10 +7,9 @@ future RGB nor teacher pose is an inference-time input.
 
 ## Project outputs
 
-- Final-report source and build instructions: [`paper/final_report/`](paper/final_report/)
-- Compiled final report: [`paper/final_report/main.pdf`](paper/final_report/main.pdf)
-- Forty-minute oral-presentation source and slides: [`paper/oral_presentation/`](paper/oral_presentation/)
 - Public source repository: <https://github.com/wnqcrwh/skeleton-future-anticipation>
+- Assessment documents are retained locally and are not included in the public repository during
+  submission and marking.
 
 The repository intentionally excludes licensed videos, derived pose artifacts, checkpoints,
 training logs, frozen data-derived metadata, credentials and machine-specific secrets.
@@ -20,32 +19,6 @@ metadata inputs, and regeneration of the remaining derived artifacts described b
 GitHub exposes the repository's machine-readable citation through [`CITATION.cff`](CITATION.cff).
 No open-source licence is granted by this repository at present; contact the author before reusing
 or redistributing the implementation beyond permitted academic review.
-
-## Reported result
-
-The report's primary comparison uses one fixed validation split and seed 7. Higher is better for
-all three metrics.
-
-| Reporting endpoint | Top-1 (%) | Top-5 (%) | Mean recall (%) |
-| --- | ---: | ---: | ---: |
-| Static E8 | 8.6193 | 29.1667 | 9.2386 |
-| Full E4 | 9.9673 | 30.5147 | 10.0036 |
-| Full E4 - Static E8 (percentage points) | +1.3480 | +1.3480 | +0.7650 |
-
-Static E8 contains eight Static epochs; Full E4 contains four Static epochs followed by four Full
-epochs. The primary comparison therefore aligns eight cumulative training epochs. Full E4 is
-numerically higher in 10 of 12 horizon-by-metric cells and improves Top-1 and Top-5 at every
-horizon. Mean recall is lower by 0.1546 points at 1 second and 0.2997 points at 2 seconds, which
-shows that the ranking gains are uneven across classes. A class-level cause cannot be assigned
-without a per-class audit and more seeds.
-
-This remains a **single-seed, validation-set, system-level comparison**, not a compute-matched
-component ablation: the two recipes differ in sampling, optimisation, X3D scheduling and auxiliary
-supervision, and their FLOPs were not equated. Full E8 is retained only as the original extended
-endpoint; it adds 0.2860 Top-1, 0.3268 Top-5 and 0.3089 mean-recall points over Full E4. A separate
-same-checkpoint audit uses Full E1 and changes only the joint inference-time routing coefficient;
-it must not be conflated with the epoch-aligned comparison. See the report for the complete
-horizon table and limitations.
 
 ## Experiment configuration
 
@@ -91,8 +64,6 @@ truth. Grounding masks are optional training-only supervision and are never requ
 - `experiments/ego_exo4d_probe/`: Lab22 selection/download and RTMW production scripts.
 - `deploy/`: machine-specific environment templates. Secrets belong in an ignored `.env` file.
 - `tests/`: CPU contract and regression tests.
-- `paper/final_report/`: LaTeX report, generated figures and compiled pre-oral PDF.
-- `paper/oral_presentation/`: Beamer deck, compiled slides and speaker notes for the 40-minute oral.
 
 Large videos, tracker artifacts, model weights, runs and secrets must not be committed.
 
@@ -357,8 +328,8 @@ python train.py \
 ```
 
 The command below is the formal Full recipe template. Set `STATIC_E4_CHECKPOINT` to the verified
-`epoch_004.pt` from that Static run; the final report records the immutable experiment contract and
-hashes. Paths remain environment-specific and are deliberately not hard-coded in this repository.
+`epoch_004.pt` from that Static run. Paths remain environment-specific and are deliberately not
+hard-coded in this repository.
 
 ```bash
 python train.py \

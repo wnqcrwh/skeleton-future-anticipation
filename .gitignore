@@ -43,6 +43,9 @@ notes/
 paper/*.zip
 paper/source_archive/
 paper/final_report/tmp/
+
+# Local report and presentation materials (do not publish before submission)
+paper/
 experiments/ikea_asm_probe/data/*
 !experiments/ikea_asm_probe/data/.gitignore
 experiments/ego_exo4d_probe/data/*
